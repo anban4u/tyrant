@@ -1,7 +1,7 @@
 use crate::{
     agents::{self, Jobs},
     connect,
-    goals::{self, Edit, Goal, NewTask, Runner},
+    goals::{self, Decided, Edit, Goal, NewTask, Runner, Which},
     library::{Library, Organization, Session},
     tree::Stat,
 };
@@ -112,8 +112,20 @@ fn commands(v: &Value) -> Result<Vec<String>, String> {
     }
     Ok(list)
 }
+/// "ask", or the name of the other choice.
+fn choice(v: &Value, name: &str) -> Result<Option<bool>, String> {
+    match v.as_str() {
+        None if v.is_null() => Ok(None),
+        Some("ask") => Ok(Some(false)),
+        Some(s) if s == name => Ok(Some(true)),
+        _ => Err("Invalid goal settings".into()),
+    }
+}
 fn numbers(v: &Value) -> Result<Vec<i64>, String> {
     serde_json::from_value(v.clone()).map_err(|_| "Invalid task numbers".into())
+}
+fn counted(d: &Decided) -> Value {
+    json!({"done":d.done,"skipped":d.skipped})
 }
 fn model(v: &Value) -> Result<&str, String> {
     let model = string(v, "model").trim();
@@ -406,9 +418,11 @@ impl App {
             )
         }
         inbox.sort_by_key(|i| i["at"].as_i64());
-        v["inboxTotal"] = json!(v["inboxTotal"].as_u64().unwrap_or(0) + inbox.len() as u64);
+        for key in ["inboxTotal", "inboxTasks"] {
+            v[key] = json!(v[key].as_u64().unwrap_or(0) + inbox.len() as u64)
+        }
         inbox.extend(v["inbox"].as_array().into_iter().flatten().cloned());
-        inbox.truncate(50);
+        inbox.truncate(goals::INBOX_SIZE);
         v["inbox"] = json!(inbox);
         Ok(v)
     }
@@ -542,6 +556,15 @@ impl App {
                 .map(|v| text(v, 0, 2000, "Use a check of up to 2,000 characters"))
                 .transpose()?,
             commands: some("commands").map(commands).transpose()?,
+            decide: choice(&b["decide"], "decide")?,
+            follow: choice(&b["follow"], "run")?,
+            approve: choice(&b["approve"], "auto")?,
+            budget: some("budget")
+                .map(|v| {
+                    let n = v.as_i64().filter(|n| (1..=10_000).contains(n));
+                    n.ok_or("Allow 1–10,000 tasks per goal")
+                })
+                .transpose()?,
         })
     }
     fn goal_action(&self, b: &Value) -> Result<Value, String> {
@@ -569,6 +592,10 @@ impl App {
                     runners: e.runners.ok_or("Choose at least one agent")?,
                     check: e.check.unwrap_or_default(),
                     commands: e.commands.unwrap_or_default(),
+                    decide: e.decide.unwrap_or(false),
+                    follow: e.follow.unwrap_or(false),
+                    approve: e.approve.unwrap_or(false),
+                    budget: e.budget.unwrap_or(200),
                     ..Default::default()
                 };
                 let tasks = match &b["tasks"] {
@@ -591,8 +618,9 @@ impl App {
                 if !b["after"].is_null() {
                     t.after = numbers(&b["after"])?
                 }
+                let rule = text(&b["rule"], 0, 500, "Use a rule of up to 500 characters")?;
                 return store
-                    .add_task(id, &t)
+                    .add_task(id, &t, &rule)
                     .map(|n| json!({"n":n}))
                     .map_err(|e| e.to_string());
             }
@@ -601,20 +629,37 @@ impl App {
                 s @ ("active" | "paused" | "done") => store.set_state(id, s),
                 _ => return Err("Unknown goal state".into()),
             },
-            "answer" => {
-                let answer = text(
-                    &b["answer"],
-                    1,
-                    8000,
-                    "Enter an answer of 1–8,000 characters",
-                )?;
-                store.decide(id, number()?, action, &answer).map(|_| ())
-            }
-            "retry" | "cancel" | "accept" => store.decide(id, number()?, action, "").map(|runs| {
-                for run in runs {
+            "answer" | "retry" | "cancel" | "accept" => {
+                let error = "Enter an answer of 1–8,000 characters";
+                let answer = match action {
+                    "answer" => text(&b["answer"], 1, 8000, error)?,
+                    _ => String::new(),
+                };
+                let ns;
+                let which = if !b["ns"].is_null() {
+                    ns = numbers(&b["ns"])?;
+                    Which::These(&ns)
+                } else if b["all"] == true {
+                    Which::Group(number()?, string(b, "key"))
+                } else {
+                    Which::One(number()?)
+                };
+                let one = matches!(which, Which::One(_));
+                let mut out = store
+                    .decide(id, which, action, &answer)
+                    .map_err(|e| e.to_string())?;
+                for run in out.runs.drain(..) {
                     crate::worker::stop(self.data_dir.join("runs").join(run))
                 }
-            }),
+                return Ok(if one { json!({"id":id}) } else { counted(&out) });
+            }
+            "finish" => {
+                let ids: Vec<String> =
+                    serde_json::from_value(b["ids"].clone()).map_err(|_| "Unknown goal")?;
+                let out = store.close(&ids).map_err(|e| e.to_string())?;
+                return Ok(counted(&out));
+            }
+            "seen-assumptions" => store.seen_assumptions(id),
             "approve-plan" => {
                 let ns = match &b["ns"] {
                     Value::Null => None,

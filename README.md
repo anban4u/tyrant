@@ -36,6 +36,17 @@ build step.
 
 Stop it with Ctrl-C. Closing the browser tab stops nothing.
 
+## Two pages
+
+| | Command | Sessions |
+| --- | --- | --- |
+| For | Steering | Reading |
+| Shows | Your goals and one inbox of decisions | Every agent conversation, live and past |
+| Covers | Work you gave Tyrant as a goal | Everything on this machine, however it was started |
+
+Agents that work on a goal stay out of your session list. Find them under "Goal
+workers", or press "Open transcript" on a task.
+
 ## Goals: many agents, one outcome
 
 A **goal** is an outcome you want, with a brief and a board of tasks. You manage
@@ -92,8 +103,20 @@ without asking", such as `cargo test`. Codex follows its own sandbox.
 Agents are read-only unless you allow edits for that goal. Goals are saved in
 `~/.tyrant/tyrant.db`, and running agents carry on if Tyrant restarts.
 
-When you answer a question, your decision is shared with every later agent on
-that goal, so you are not asked the same thing twice.
+### Built so that you are not the bottleneck
+
+- **One card per matter.** If 40 agents ask the same question or fail for the same
+  reason, you see one card and answer once.
+- **Never twice.** Your answer is shared with every later agent on that goal, and
+  the same question is answered for you if it comes up again.
+- **While you are away.** For each goal, choose whether Tyrant asks you about
+  everything, starts plans and follow-up tasks by itself, or also decides open
+  questions. In the last mode agents take the option that is easiest to undo and
+  list it under **Assumptions**, where you can correct it later. A limit on the
+  number of tasks keeps this in bounds.
+- **Always yours:** merging into your branch and raising that limit.
+- **Notifications.** Press the bell to be told about new decisions while the
+  Tyrant page is open in the background.
 
 ### Limits look after themselves
 
@@ -280,8 +303,8 @@ cargo build --release && python3 tests/smoke.py
 
 `tests/smoke.py` runs the release binary against a temporary home directory with
 fake `codex`, `claude`, `rex` and `ssh` executables. It never contacts a real
-agent. Its parts run side by side; `python3 tests/smoke.py limits` runs one of
-them. The browser check needs Playwright on `NODE_PATH`:
+agent. Several of its parts run at a time; `python3 tests/smoke.py limits` runs
+one of them. The browser check needs Playwright on `NODE_PATH`:
 
 ```sh
 python3 tests/smoke.py node tests/browser.cjs

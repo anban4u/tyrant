@@ -1044,8 +1044,8 @@ $('rex').onclick = async () => {
 };
 refresh(null, true);
 setInterval(() => {
-  if (document.hidden || mode !== 'sessions') return;
-  if (!document.querySelector('dialog[open]') && !frozen) refresh();
+  if (mode !== 'sessions' || resting()) return;
+  if (!document.hidden && !document.querySelector('dialog[open]') && !frozen) refresh();
   loadOverview();
 }, 3500);
 document.addEventListener('visibilitychange', () => {

@@ -4,6 +4,12 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2026-12-31
 
+- 20:46 Equal questions and failures share one inbox card; answers are reused; goals
+  can start plans and follow-ups or decide by themselves, with a task budget and
+  a list of assumptions; browser notifications; Claude limits are also learned
+  from interactive sessions.
+- 20:46 Tests: at most half the cores' worth of parts at once, so that results do
+  not depend on the load.
 - 19:57 Goal agents run on other machines over SSH: add a machine on Command, tick
   its agents in a goal. Work travels through Git, agents survive a lost
   connection, and accounts are tracked per machine (`src/machine.rs`,

@@ -164,6 +164,8 @@ fn main() -> Result<(), Error> {
             let store = goals.clone();
             thread::spawn(move || worker::watch_codex(&store, &hits));
         }
+        let (store, lib, data) = (goals.clone(), shared.clone(), dir.clone());
+        thread::spawn(move || worker::watch_claude(&store, &data, &lib));
     }
     let app = Arc::new(web::App {
         host: host.clone(),

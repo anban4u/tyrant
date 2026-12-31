@@ -74,12 +74,16 @@ function sync(box, items) {
     made._html = html;
     fill(made);
     if (el) {
+      if (el.querySelector('details[open]')) made.querySelector('details')?.setAttribute('open', '');
       const active = document.activeElement;
       const twin =
         el === active
           ? made
           : el.contains(active) &&
-            [...made.querySelectorAll('a, button')].find((b) => b.textContent === active.textContent);
+            // The text of a summary counts what it folds.
+            (active.matches('summary')
+              ? made.querySelector('summary')
+              : [...made.querySelectorAll('a, button')].find((b) => b.textContent === active.textContent));
       el.replaceWith(made);
       if (twin) twin.focus({ preventScroll: true });
     }
@@ -92,20 +96,39 @@ function sync(box, items) {
   });
 }
 
-/* Where we are: #/command, #/goal/ID or #/sessions. An empty hash is the default place. */
+/* Where we are: #/command, #/goal/ID or #/sessions. An empty hash is the default place.
+   #/goal/ID/12 opens a task there, and #/goal/ID/assumptions that tab. */
 
-let goalId = '';
+let goalId = '',
+  goalPart = '';
 function place() {
-  const [, name, id = ''] = /^#\/(command|sessions|goal(?=\/))(?:\/([\w-]+))?$/.exec(location.hash) || [];
-  if (name) return [name, name === 'goal' ? id : ''];
+  const [, name, id = '', part = ''] =
+    /^#\/(command|sessions|goal(?=\/))(?:\/([\w-]+))?(?:\/(\d+|assumptions))?$/.exec(location.hash) || [];
+  if (name) return name === 'goal' ? [name, id, part] : [name, '', ''];
   if (!overview) return null;
-  return [overview.goals.length || overview.inbox.length ? 'command' : 'sessions', ''];
+  return [overview.goals.length || overview.inbox.length ? 'command' : 'sessions', '', ''];
+}
+function showPart() {
+  if (goalPart === 'assumptions') side = 'assumptions';
+  else if (goalPart) openTask = reveal = Number(goalPart);
+}
+/** The human went on from what the address names, so the same link leads there again. */
+function leavePart() {
+  if (!goalPart) return;
+  goalPart = '';
+  history.replaceState(null, '', '#/goal/' + goalId);
 }
 function route() {
   const next = place();
-  if (!next || (next[0] === mode && next[1] === goalId)) return;
+  if (!next) return;
+  if (next[0] === mode && next[1] === goalId) {
+    if (next[2] === goalPart) return;
+    goalPart = next[2];
+    showPart();
+    return renderGoal();
+  }
   const left = document.activeElement;
-  [mode, goalId] = next;
+  [mode, goalId, goalPart] = next;
   $('library').hidden = $('search').hidden = mode !== 'sessions';
   $('command').hidden = mode !== 'command';
   $('goalView').hidden = mode !== 'goal';
@@ -126,6 +149,7 @@ function route() {
     $(mode === 'goal' ? 'goalView' : 'command').focus({ preventScroll: true });
   if (mode === 'goal') {
     showGoal();
+    showPart();
     loadGoal();
   } else renderCommand();
   loadOverview();
@@ -170,6 +194,7 @@ async function loadOverview() {
   connected();
   document.title = (overview.inboxTotal ? '(' + overview.inboxTotal + ') ' : '') + 'Tyrant';
   noteVisit(overview.digest);
+  noteCards();
   if (!mode) route();
   else if (mode === 'command') renderCommand();
 }
@@ -220,12 +245,17 @@ $('digest').onclick = (e) => {
 
 const goalAction = (action, data) =>
   api('goal-action', { action, request: crypto.randomUUID(), ...data });
-const about = (action) => (t) => goalAction(action, { id: t.goal, n: t.n });
+/** The tasks behind a card. A list that is cut off stands for everything that shares the card. */
+const members = (t) =>
+  !(t.count > 1) ? { n: t.n } : t.count > t.tasks.length ? { n: t.n, all: true, key: t.key } : { ns: t.tasks };
+const about = (action) => (t) => goalAction(action, { id: t.goal, ...members(t) });
 const setState = (state) => (t) => goalAction('state', { id: t.goal, state });
 const decideApproval = (action) => (t) =>
   api('action', { action, id: t.session, version: t.version, request: crypto.randomUUID() });
 const changes = {
-  answer: (t, answer) => goalAction('answer', { id: t.goal, n: t.n, answer }),
+  // Everyone who asks the same by now gets the answer from a card.
+  answer: (t, answer) =>
+    goalAction('answer', { id: t.goal, n: t.n, answer, ...(t.key && { all: true, key: t.key }) }),
   retry: about('retry'),
   accept: about('accept'),
   cancel: about('cancel'),
@@ -235,6 +265,10 @@ const changes = {
   active: setState('active'),
   paused: setState('paused'),
   done: setState('done'),
+  finish: (t) => goalAction('finish', { ids: t.ids }),
+  // More than there are, however many the human added.
+  'more-tasks': (t) =>
+    goalAction('update', { id: t.goal, budget: Math.min(MOST, Math.max(t.budget, t.used) + 100) }),
   merge: (t) => goalAction('merge', { id: t.goal }),
   allow: decideApproval('accept'),
   decline: decideApproval('decline'),
@@ -245,7 +279,7 @@ const changes = {
   'remove-machine': ({ name }) => goalAction('remove-machine', { name }),
 };
 const questions = {
-  cancel: (t) => 'Cancel the task “' + t.title + '”?',
+  cancel: (t) => (t.count > 1 ? 'Cancel these ' + t.count + ' tasks?' : 'Cancel the task “' + t.title + '”?'),
   'reject-plan': (t) => 'Reject all proposed tasks of “' + t.goalTitle + '”?',
   'remove-machine': (t) => 'Remove “' + t.name + '”? Goals that use only this machine will wait.' +
     // Running tasks prevent this, so what is left was cancelled.
@@ -259,6 +293,7 @@ const visits = {
     openGoal(t.goal);
     openTaskDialog(t.goal);
   },
+  correct: (t) => openTaskDialog(t.goal, t),
   settings: () => openGoalDialog(board.goal),
   diff: (t) => openDiff(t.goal, t.n, t.n ? '#' + t.n + ' ' + t.title : t.goalTitle),
   session: (t) => openSession(t.session, 'all'),
@@ -316,16 +351,44 @@ const answerForm = (title) =>
 
 /* Command: the inbox */
 
+const MOST = 10000;
+const CHEVRON =
+  '<svg class="chevron" aria-hidden="true" width="10" height="10" viewBox="0 0 10 10"><path d="M3.5 2l3 3-3 3"/></svg>';
 let inbox = new Map();
 const cardKey = (i) =>
   i.kind === 'approval'
     ? ['approval', i.session, i.version].join(':')
-    : // A question asked again is a new card, so a half-typed answer cannot reach the wrong one.
-      [i.kind, i.goal, i.task, i.kind === 'ask' ? i.at : ''].join(':');
+    : // The same for the same question or failure, whichever tasks it is about.
+      [i.kind, i.goal, i.key].join(':');
+/** The tasks that share a card, folded. */
+const memberList = (i, label) =>
+  i.count > 1
+    ? '<details class="members"><summary>' +
+      CHEVRON +
+      label +
+      '</summary><div>' +
+      i.tasks.map((n) => '<a href="#/goal/' + esc(i.goal) + '/' + n + '">#' + n + '</a>').join('') +
+      (i.count > i.tasks.length ? '<span>and ' + (i.count - i.tasks.length) + ' more</span>' : '') +
+      '</div></details>'
+    : '';
+/** A link to what a goal assumed, if the human has not looked yet. */
+function assumedLink(id, key = '') {
+  const n = overview.goals.find((g) => g.id === id)?.assumptions;
+  return n
+    ? '<a class="assumed" data-key="assumed' +
+        key +
+        '" href="#/goal/' +
+        esc(id) +
+        '/assumptions">' +
+        plural(n, 'assumption') +
+        ' to check</a>'
+    : '';
+}
 const cards = {
   ask: (i) => ({
     pill: pill('s0', 'Question'),
     main: i.text,
+    fold: memberList(i, 'Asked by ' + i.count + ' tasks'),
     more: i.waiting ? plural(i.waiting, 'task waits', 'tasks wait') + ' on this one' : '',
     change: optionButtons(i.options) + answerForm(i.title),
   }),
@@ -341,13 +404,53 @@ const cards = {
       last: actButton('reject-plan', 'Reject'),
     };
   },
-  failed: (i) => ({
-    pill: pill('s4', 'Failed'),
-    main: i.count < 3 ? 'The work could not be landed' : 'Gave up after 3 attempts',
-    more: i.text,
-    change: actButton('retry', 'Retry'),
-    visit: actButton('open-task', 'Open task'),
-    last: actButton('cancel', 'Cancel task'),
+  budget: (i) => ({
+    pill: pill('s0', 'Task limit'),
+    main: 'This goal reached its limit of ' + plural(i.budget, 'task'),
+    more: plural(i.count, 'proposed task waits', 'proposed tasks wait') + ' for more room.',
+    change: i.budget < MOST ? actButton('more-tasks', 'Allow 100 more', 'primary') : '',
+    visit: actButton('open', 'Open'),
+  }),
+  failed: (i) =>
+    i.count > 1
+      ? {
+          pill: pill('s4', 'Failed'),
+          main: i.count + ' tasks failed the same way',
+          more: i.text,
+          fold: memberList(i, 'Show the tasks'),
+          change: actButton('retry', 'Retry all ' + i.count),
+          last: actButton('cancel', 'Cancel all ' + i.count),
+        }
+      : {
+          pill: pill('s4', 'Failed'),
+          main: i.attempts < 3 ? 'The work could not be landed' : 'Gave up after 3 attempts',
+          more: i.text,
+          change: actButton('retry', 'Retry'),
+          visit: actButton('open-task', 'Open task'),
+          last: actButton('cancel', 'Cancel task'),
+        },
+  'finished-many': (i) => ({
+    pill: pill('s2', 'Finished'),
+    main: i.count + ' goals are finished',
+    list:
+      '<ul class="ended">' +
+      i.goals
+        .map(
+          (g) =>
+            '<li><a href="#/goal/' +
+            esc(g.id) +
+            '">' +
+            esc(g.title) +
+            '</a> <small>' +
+            esc(g.text) +
+            '</small> ' +
+            assumedLink(g.id, g.id) +
+            '</li>',
+        )
+        .join('') +
+      '</ul>',
+    more: i.count > i.goals.length ? 'and ' + (i.count - i.goals.length) + ' more' : '',
+    change: actButton('finish', 'Mark all done', 'primary'),
   }),
   finished: (i) =>
     i.changes
@@ -355,6 +458,7 @@ const cards = {
           pill: pill('s2', 'Goal finished'),
           main: changeText(i.changes),
           more: i.text,
+          list: assumedLink(i.goal),
           change: i.base ? actButton('merge', 'Merge into ' + esc(i.base), 'primary') : '',
           visit: actButton('diff', 'Show changes'),
           last: actButton('done', 'Mark goal done') + actButton('open', 'Open'),
@@ -362,6 +466,7 @@ const cards = {
       : {
           pill: pill('s2', 'Goal finished'),
           main: i.text,
+          list: assumedLink(i.goal),
           change: actButton('done', 'Mark goal done', 'primary'),
           visit: actButton('open', 'Open'),
           last: actButton('add-task', 'Add a task'),
@@ -383,13 +488,16 @@ function cardMarkup(i) {
     '<span class="where">' +
     (i.goal
       ? '<a href="#/goal/' + esc(i.goal) + '">' + esc(i.goalTitle) + '</a>'
-      : '<span>' + esc(i.title) + '</span>') +
-    (i.task ? '<i aria-hidden="true">›</i><span>#' + i.task + ' ' + esc(i.title) + '</span>' : '') +
+      : i.session
+        ? '<span>' + esc(i.title) + '</span>'
+        : '') +
+    (i.task && i.count === 1 ? '<i aria-hidden="true">›</i><span>#' + i.task + ' ' + esc(i.title) + '</span>' : '') +
     '</span></div>' +
     (c.main ? '<p class="main">' + esc(c.main) + '</p>' : '') +
     (c.code ? '<code>' + esc(c.code) + '</code>' : '') +
     (c.list || '') +
     (c.more ? '<p class="soft">' + esc(c.more) + '</p>' : '') +
+    (c.fold || '') +
     (actions ? '<div class="acts">' + actions + '</div>' : '') +
     '</article>'
   );
@@ -426,6 +534,70 @@ function renderInbox() {
             : 'No agents are running.') +
           '</p></div>',
   );
+}
+
+/* Notifications: one for the cards that arrived while the human looked elsewhere */
+
+const SOON = 10000;
+const loaded = Date.now();
+let ringing = localStorage.tyrantNotify === 'on',
+  fresh = new Set(),
+  ring = 0,
+  // What the last overview showed. A finished goal is not news when it moves to a shared card.
+  noted = null;
+const allowed = () => window.Notification?.permission;
+const watching = () => ringing && allowed() === 'granted';
+const looking = () => !document.hidden && document.hasFocus();
+// Nobody would see an update.
+const resting = () => document.hidden && !watching();
+function renderBell() {
+  const why = {
+    undefined: 'This browser has no notifications',
+    denied: 'Notifications are blocked for this page. Allow them in the settings of your browser.',
+  }[allowed()];
+  $('bell').setAttribute('aria-pressed', watching());
+  $('bell').title = why || (watching() ? 'Notifications are on' : 'Notify me when something needs a decision');
+  return why;
+}
+$('bell').onclick = async () => {
+  ringing = !watching();
+  if (ringing && allowed() === 'default') await Notification.requestPermission();
+  const why = renderBell();
+  if (ringing && why) toast(why);
+  ringing = watching();
+  localStorage.tyrantNotify = ringing ? 'on' : 'off';
+};
+renderBell();
+function noteCards() {
+  const known = noted;
+  noted = new Set(
+    overview.inbox.flatMap((i) => [cardKey(i), ...(i.ids || []).map((id) => cardKey({ kind: 'finished', goal: id }))]),
+  );
+  if (!known) return;
+  // What only moved up in a long list was there before. Approvals are always at its top.
+  for (const i of overview.inbox)
+    if (!known.has(cardKey(i)) && (i.session || i.at >= loaded)) fresh.add(cardKey(i));
+  if (looking() || !watching()) fresh.clear();
+  if (fresh.size && !ring) ring = setTimeout(tell, SOON);
+}
+function tell() {
+  ring = 0;
+  const news = looking() ? [] : overview.inbox.filter((i) => fresh.has(cardKey(i)));
+  fresh.clear();
+  if (!news.length || !watching()) return;
+  const [i] = news,
+    { main, code } = cards[i.kind](i),
+    text = news.length > 1 ? plural(news.length, 'new decision') : main || code;
+  const n = new Notification(text.length > 120 ? text.slice(0, 119) + '…' : text, {
+    body: news.length > 1 ? '' : i.goalTitle || (i.session ? i.title : ''),
+    icon: '/logo.svg',
+    tag: 'tyrant',
+  });
+  n.onclick = () => {
+    window.focus();
+    go('#/command');
+    n.close();
+  };
 }
 listen($('inbox'), (b) => {
   const el = b.closest('.card'),
@@ -595,7 +767,8 @@ function goalPill(g) {
   if (g.state === 'paused') return pill('s3', 'Paused');
   if (g.state === 'done') return pill('s3', 'Done');
   if (c.asking) return pill('s0', plural(c.asking, 'question'));
-  if (c.proposed) return pill('s0', 'Plan ready');
+  if (c.proposed > g.held) return pill('s0', 'Plan ready');
+  if (g.held) return pill('s0', 'Task limit');
   if (c.failed) return pill('s0', c.failed + ' failed');
   if (g.merged) return g.finished ? pill('s2', 'Merged') : '';
   return g.finished ? pill('s0', 'Finished') : '';
@@ -645,7 +818,8 @@ function renderGoals() {
   $('doneToggle').hidden = !done.length;
   paint(
     $('doneToggle'),
-    '<svg class="chevron" aria-hidden="true" width="10" height="10" viewBox="0 0 10 10"><path d="M3.5 2l3 3-3 3"/></svg>Done goals (' +
+    CHEVRON +
+      'Done goals (' +
       done.length +
       ')',
   );
@@ -978,6 +1152,10 @@ function renderHead() {
     g.isolate ? 'each task in its own copy' : '',
     g.write && g.check ? 'every task checked' : '',
     g.review ? 'every task reviewed' : '',
+    { ask: '', run: 'starts work by itself', decide: 'decides by itself', custom: 'own rules while you are away' }[
+      modeOf(g)
+    ],
+    modeOf(g) === 'ask' ? '' : 'at most ' + plural(g.budget, 'task'),
   ];
   paint(
     $('goalHead'),
@@ -1011,6 +1189,7 @@ function renderHead() {
       ' allowed</span>' +
       (changed?.files ? actButton('diff', changeText(changed), 'quiet') : '') +
       (g.needs ? '<span class="s0">' + plural(g.needs, 'needs you', 'need you') + '</span>' : '') +
+      assumedLink(g.id) +
       (g.doneHour ? '<span>' + g.doneHour + ' finished in the last hour</span>' : '') +
       '<span>' +
       esc(setup.filter(Boolean).join(' · ')) +
@@ -1044,6 +1223,7 @@ const leads = {
   'plan.proposed': () => 'Plan proposed.',
   'plan.approved': () => 'Plan approved.',
   'plan.rejected': () => 'Plan rejected.',
+  'plan.started': () => 'Automatic.',
   'task.added': (e) => '#' + e.task + ' added.',
   'task.started': (e) => '#' + e.task + ' started.',
   'task.done': (e) => '#' + e.task + ' done.',
@@ -1057,7 +1237,7 @@ const leads = {
   note: (e) => 'Note from #' + e.task + ':',
 };
 function renderSide() {
-  const { events, notes } = board,
+  const { events, notes, assumed } = board,
     activity = side === 'activity';
   const row = (lead, text, at) =>
     '<li><span class="entryText"><strong>' +
@@ -1068,10 +1248,11 @@ function renderSide() {
     esc(ago(at, true)) +
     '</small></li>';
   $('notesTab').textContent = 'Shared notes · ' + notes.length;
-  for (const [id, on] of [
-    ['activityTab', activity],
-    ['notesTab', !activity],
-  ]) {
+  $('assumptionsTab').textContent = 'Assumptions · ' + assumed.length;
+  $('assumptionsTab').hidden = !assumed.length && board.goal.decide !== 'decide' && side !== 'assumptions';
+  for (const name of sides) {
+    const id = name + 'Tab',
+      on = name === side;
     $(id).setAttribute('aria-selected', on);
     $(id).tabIndex = on ? 0 : -1;
     if (on) $('sidePanel').setAttribute('aria-labelledby', id);
@@ -1083,11 +1264,51 @@ function renderSide() {
           'e' + e.id,
           row((leads[e.kind] || (() => e.kind))(e), ['goal.state', 'goal.merged'].includes(e.kind) ? '' : e.text, e.at),
         ])
-      : notes.map((n, i) => ['n' + i, row(n.task ? '#' + n.task : 'Note', n.text, n.at)]).reverse(),
+      : side === 'notes'
+        ? notes.map((n, i) => ['n' + i, row(n.task ? '#' + n.task : 'Note', n.text, n.at)]).reverse()
+        : assumed.map((a) => [
+            assumedKey(a),
+            '<li><span class="entryText"><a href="#/goal/' +
+              esc(goalId) +
+              '/' +
+              a.task +
+              '">#' +
+              a.task +
+              '</a> ' +
+              rich(assumption(a), '') +
+              '</span><small>' +
+              esc(ago(a.at, true)) +
+              '</small>' +
+              (canChange() ? '<div class="acts">' + actButton('correct', 'Correct this') + '</div>' : '') +
+              '</li>',
+          ]),
   );
-  const count = activity ? events.length : notes.length;
+  if (side === 'assumptions' && board.goal.assumptions) seeAssumptions();
+  const count = { activity: events, notes, assumptions: assumed }[side].length;
   $('sideNote').textContent = count === 200 ? 'Showing the latest 200.' : count ? '' : 'Nothing yet.';
 }
+const sides = ['activity', 'notes', 'assumptions'];
+/** An assumption without the word that marks it. */
+const assumption = (a) => a.text.replace(/^Assumption:\s*(.?)/su, (_, first) => first.toUpperCase());
+const assumedKey = (a) => ['a', a.at, a.task, a.text].join(':');
+let seeing = false;
+/** They are listed right now, so nobody has to be reminded of them. */
+async function seeAssumptions() {
+  if (seeing || document.hidden || !canChange()) return;
+  seeing = true;
+  try {
+    await goalAction('seen-assumptions', { id: goalId });
+    await reload();
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    seeing = false;
+  }
+}
+listen($('sideList'), (b) => {
+  const row = b.closest('li');
+  return [row, { ...goalTarget(), ...board.assumed.find((a) => assumedKey(a) === row.dataset.key) }];
+});
 function renderGoal() {
   if (!board || mode !== 'goal' || pressing()) return;
   $('goalGone').hidden = true;
@@ -1125,6 +1346,7 @@ $('taskGroups').addEventListener('click', (e) => {
   const b = e.target.closest('[data-open], [data-fold]');
   if (!b) return;
   if (b.dataset.open) {
+    leavePart();
     const n = Number(b.dataset.open);
     openTask = openTask === n ? 0 : n;
     // Drop a half-typed answer with the row that is being closed or left.
@@ -1132,14 +1354,17 @@ $('taskGroups').addEventListener('click', (e) => {
   } else if (!unfolded.delete(b.dataset.fold)) unfolded.add(b.dataset.fold);
   renderGoal();
 });
-for (const id of ['activityTab', 'notesTab']) {
-  $(id).onclick = () => {
-    side = id === 'activityTab' ? 'activity' : 'notes';
+for (const name of sides) {
+  $(name + 'Tab').onclick = () => {
+    leavePart();
+    side = name;
     renderSide();
   };
-  $(id).onkeydown = (e) => {
-    if (!['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
-    const other = $(id === 'activityTab' ? 'notesTab' : 'activityTab');
+  $(name + 'Tab').onkeydown = (e) => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!step) return;
+    const shown = sides.filter((s) => !$(s + 'Tab').hidden),
+      other = $(shown.at((shown.indexOf(name) + step) % shown.length) + 'Tab');
     other.click();
     other.focus();
   };
@@ -1314,6 +1539,29 @@ function showAway() {
     note.textContent = [note.dataset.state, why].filter(Boolean).join(' · ');
   }
 }
+/* While you are away: what each choice sets. */
+const modes = {
+  ask: { decide: 'ask', follow: 'ask', approve: 'ask' },
+  run: { decide: 'ask', follow: 'run', approve: 'auto' },
+  decide: { decide: 'decide', follow: 'run', approve: 'auto' },
+};
+const modeOf = (g) =>
+  Object.keys(modes).find((m) => Object.entries(modes[m]).every(([key, v]) => g[key] === v)) || 'custom';
+const modeHelp = {
+  ask: '',
+  run: 'Plans and follow-up tasks start without your approval. Merging stays with you.',
+  decide:
+    'Where something is unclear, agents choose what is easiest to undo and list it for you. Merging stays with you.',
+  custom: 'This goal has settings that this list does not name. They stay as they are.',
+};
+function showMode() {
+  const m = $('goalMode').value;
+  $('modeHelp').textContent = modeHelp[m];
+  $('modeHelp').hidden = $('budgetField').hidden = m === 'ask';
+  $('planText').textContent =
+    'A plan: an agent proposes the tasks' + (modes[m]?.approve === 'auto' ? ' and they start at once' : ' and I approve them');
+}
+$('goalMode').onchange = showMode;
 /** The settings of `goal`, or a new goal without one. */
 function openGoalDialog(goal = null) {
   edited = goal;
@@ -1376,6 +1624,10 @@ function openGoalDialog(goal = null) {
   $('goalFolder').required = !goal;
   $('goalRoot').textContent = 'Workspace root · ' + settings.root;
   $('goalAgents').value = goal ? goal.maxAgents : 4;
+  $('goalMode').value = goal ? modeOf(goal) : 'ask';
+  $('customMode').hidden = $('goalMode').value !== 'custom';
+  $('goalBudget').value = goal ? goal.budget : 200;
+  showMode();
   $('goalWrite').checked = !!goal?.write;
   $('goalIsolate').checked = goal?.write ? goal.isolate : true;
   $('goalCheck').value = goal?.check || '';
@@ -1434,6 +1686,8 @@ $('goalForm').onsubmit = (e) => {
         .value.split('\n')
         .map((c) => c.trim())
         .filter(Boolean),
+      ...modes[$('goalMode').value],
+      budget: Number($('goalBudget').value),
     };
     if (!edited?.started) data.isolate = data.write && $('goalIsolate').checked;
     if (edited) {
@@ -1463,11 +1717,21 @@ $('goalForm').onsubmit = (e) => {
   });
 };
 let taskGoal = '';
-function openTaskDialog(goal) {
+/** A new task, or one that corrects the assumption `wrong`. */
+function openTaskDialog(goal, wrong = null) {
   taskGoal = goal;
   $('taskForm').reset();
+  $('ruleField').hidden = !wrong;
+  if (wrong) {
+    const text = assumption(wrong);
+    $('taskName').value = 'Correct: ' + text.slice(0, 80);
+    $('taskBrief').value =
+      'Task ' + wrong.task + ' was done on this assumption: ' + text + '\n\nThat is not right. Change the work so that ';
+  }
   $('taskError').textContent = '';
   $('taskDialog').showModal();
+  // What is right comes at the end.
+  if (wrong) $('taskBrief').focus();
 }
 $('taskForm').onsubmit = (e) => {
   e.preventDefault();
@@ -1480,6 +1744,7 @@ $('taskForm').onsubmit = (e) => {
       title: $('taskName').value.trim(),
       brief: $('taskBrief').value,
       after: after.map((n) => Number(n.replace('#', ''))),
+      rule: $('taskRule').value.trim(),
     });
     $('taskDialog').close();
     await reload();
@@ -1515,8 +1780,9 @@ $('machineForm').onsubmit = (e) => {
 /* Start */
 
 function tick() {
-  if (document.hidden || mode === 'sessions') return;
+  if (mode === 'sessions' || resting()) return;
   loadOverview();
+  if (document.hidden) return;
   if (mode === 'goal') loadGoal();
   // Sessions are read once here, or until the first index is complete.
   if (!settings.root || settings.scanning) refresh();

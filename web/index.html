@@ -44,6 +44,22 @@
       </label>
       <div class="actions">
         <span id="connection">Connecting…</span>
+        <button id="bell" aria-label="Notify me" aria-pressed="false">
+          <svg
+            aria-hidden="true"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9" />
+            <path d="M10 20.5a2.3 2.3 0 0 0 4 0" />
+          </svg>
+        </button>
         <button id="rex" hidden>Rex panes</button>
         <button id="new" hidden>New agent</button>
         <button id="newGoal" hidden>New goal</button>
@@ -101,6 +117,7 @@
             <div role="tablist" aria-label="Activity and notes">
               <button role="tab" id="activityTab" aria-controls="sidePanel">Activity</button>
               <button role="tab" id="notesTab" aria-controls="sidePanel">Shared notes</button>
+              <button role="tab" id="assumptionsTab" aria-controls="sidePanel" hidden>Assumptions</button>
             </div>
             <div id="sidePanel" role="tabpanel">
               <ul id="sideList"></ul>
@@ -266,11 +283,24 @@
         <label class="check"
           ><input type="checkbox" id="goalReview" /> Have a second agent review each finished task</label
         >
+        <fieldset id="awayField">
+          <legend>While you are away</legend>
+          <select id="goalMode" aria-label="While you are away" aria-describedby="modeHelp">
+            <option value="ask">Ask me about everything</option>
+            <option value="run">Start plans and follow-ups, ask me questions</option>
+            <option value="decide">Decide by itself, show me later</option>
+            <option value="custom" id="customMode" hidden>Custom</option>
+          </select>
+          <p class="sub" id="modeHelp"></p>
+          <label class="inline" id="budgetField"
+            ><span>At most</span
+            ><input id="goalBudget" type="number" min="1" max="10000" required /><span>tasks</span></label
+          >
+        </fieldset>
         <fieldset id="startField">
           <legend>Start with</legend>
           <label class="check"
-            ><input type="radio" name="startWith" id="startPlan" checked /> A plan: an agent proposes the
-            tasks and I approve them</label
+            ><input type="radio" name="startWith" id="startPlan" checked /> <span id="planText"></span></label
           >
           <label class="check"
             ><input type="radio" name="startWith" id="startTasks" /> My own tasks</label
@@ -304,6 +334,13 @@
         <label
           >Start after<input id="taskAfter" placeholder="Task numbers, for example 3, 5" />
         </label>
+        <label id="ruleField" hidden
+          >Rule for the other agents (optional)<input
+            id="taskRule"
+            maxlength="500"
+            placeholder="e.g. Always use the EU region"
+            autocomplete="off"
+        /></label>
         <p class="error" id="taskError" role="alert"></p>
         <div class="row actions">
           <button type="button" data-close>Cancel</button><button class="primary" id="saveTask">Add task</button>

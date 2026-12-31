@@ -173,7 +173,8 @@ a:focus-visible,
 .chevron {
   flex: none;
 }
-[aria-expanded='true'] > .chevron {
+[aria-expanded='true'] > .chevron,
+[open] > summary > .chevron {
   transform: rotate(90deg);
 }
 .sheetHead {
@@ -339,6 +340,19 @@ a:focus-visible,
   align-items: center;
   gap: 12px;
   min-width: 0;
+}
+#bell {
+  width: max(36px, var(--hit));
+  padding: 0;
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--mute);
+}
+#bell[aria-pressed='true'] {
+  border-color: #b9c8f5;
+  background: var(--active);
+  color: var(--navy);
 }
 .actions button {
   min-height: max(36px, var(--hit));
@@ -1427,7 +1441,8 @@ summary.cap {
 }
 /* Vertical padding of inline text enlarges the target without moving the lines. */
 .where a,
-.crumb a {
+.crumb a,
+.entryText a {
   padding: calc((var(--hit) - 14px) / 2) 0;
 }
 .where a {
@@ -1470,6 +1485,73 @@ summary.cap {
   padding-left: 20px;
   line-height: 1.6;
   overflow-wrap: anywhere;
+}
+/* The other tasks on a card, and the goals on one. */
+.members summary {
+  list-style: none;
+  width: fit-content;
+  min-height: var(--hit);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--blue);
+}
+.members > div {
+  max-height: 180px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 4px;
+  overflow: auto;
+  font-size: 13px;
+  color: var(--mute);
+}
+.members a,
+.assumed {
+  min-height: var(--hit);
+  display: inline-flex;
+  align-items: center;
+  color: var(--blue);
+  font-size: 13px;
+  text-decoration: none;
+}
+.members a {
+  min-width: 36px;
+}
+:is(.members, .ended) a:hover,
+.assumed:hover {
+  text-decoration: underline;
+}
+.card > .assumed {
+  align-self: flex-start;
+  font-weight: 600;
+}
+.ended {
+  max-height: 320px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+.ended li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 8px;
+}
+.ended a {
+  min-height: var(--hit);
+  display: inline-flex;
+  align-items: center;
+  color: var(--text);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.ended .assumed {
+  color: var(--blue);
 }
 .calm {
   padding: 40px 16px;
@@ -1604,6 +1686,11 @@ summary.cap {
 /* As tall as anything clickable, but not as a line of text. */
 #goalHead .stats .quiet {
   margin: -8px -6px;
+  font-size: 14px;
+  font-weight: 600;
+}
+#goalHead .assumed {
+  margin: -8px 0;
   font-size: 14px;
   font-weight: 600;
 }
@@ -1743,6 +1830,7 @@ summary.cap {
 }
 #goalSide [role='tablist'] {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   margin-bottom: 4px;
 }
@@ -1758,6 +1846,12 @@ summary.cap {
   gap: 2px;
   padding: 10px 0;
   border-top: 1px solid var(--line);
+}
+#sideList .acts {
+  margin-top: 4px;
+}
+.entryText a {
+  font-weight: 650;
 }
 .entryText {
   line-height: 1.4;
@@ -1888,6 +1982,16 @@ dialog .check {
   color: var(--mute);
   cursor: default;
 }
+#awayField select {
+  width: 100%;
+  margin-top: 5px;
+}
+#modeHelp {
+  margin: 6px 0 0;
+}
+#awayField label {
+  margin: 8px 0 0;
+}
 #awayHelp {
   margin: 4px 0 0;
 }
@@ -1896,7 +2000,7 @@ dialog .check {
   align-items: center;
   gap: 12px;
 }
-dialog .inline > :is(#goalAgents, #machineSlots) {
+dialog .inline > :is(#goalAgents, #goalBudget, #machineSlots) {
   width: 90px;
   margin: 0;
 }
@@ -2260,6 +2364,13 @@ dialog .inline > :is(#goalAgents, #machineSlots) {
   #goalView .taskHead {
     flex-wrap: wrap;
     gap: 6px 8px;
+  }
+  #goalView #goalSide [role='tab'] {
+    padding: 0 8px;
+  }
+  #awayField select {
+    padding: 7px 4px;
+    font-size: 13px;
   }
   .num {
     width: 36px;

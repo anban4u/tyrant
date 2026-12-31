@@ -411,6 +411,40 @@ pub fn capture_claude(dir: &Path, input: impl Read) -> std::io::Result<()> {
     serde_json::to_writer(&mut file, &json!({"windows":snapshot.windows}))?;
     fs::rename(tmp, dest.join(format!("{id}.json")))
 }
+/// The windows that status lines captured since the last look, by profile, oldest first, with their
+/// time in ms. `profile` finds that of a session. One it does not know yet is looked at again.
+pub fn captured(
+    dir: &Path,
+    seen: &mut HashMap<String, SystemTime>,
+    profile: impl Fn(&str) -> Option<String>,
+) -> Vec<(i64, String, Vec<Window>)> {
+    let mut out = vec![];
+    for entry in fs::read_dir(dir.join("claude-usage"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".json") else {
+            continue;
+        };
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if seen.get(id) == Some(&modified) {
+            continue;
+        }
+        let Some(profile) = profile(id) else { continue };
+        seen.insert(id.into(), modified);
+        let mut h = History::default();
+        attach_capture(dir, id, &mut h);
+        if let Ok(at) = h.at.parse() {
+            out.push((at, profile, h.windows))
+        }
+    }
+    out.sort_by_key(|(at, ..)| *at);
+    out
+}
 pub fn attach_capture(dir: &Path, id: &str, h: &mut History) {
     let session = id.split(':').next().unwrap_or("");
     if !agents::safe_id(session) {

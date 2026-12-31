@@ -162,9 +162,17 @@ operator manages; sessions are detail underneath it.
   that prefers a different agent than the one that did it. A failed verdict
   sends the task back with the reviewer's feedback.
 - **The human decides only what is theirs.** Questions, proposed plans, tasks
-  that gave up, approvals from interactive sessions and finished goals form one
-  inbox, capped at 50 items per response. An answer returns the task to the
-  queue; the next worker sees the question and the answer.
+  that gave up, approvals from interactive sessions, used-up task budgets and
+  finished goals form one inbox, capped at 50 cards per response. Equal
+  questions, and failures that differ only in numbers, hashes or paths, share
+  one card and one action. An answer returns the tasks to the queue; the next
+  worker sees the question and the answer. The same question later in the goal
+  gets the same answer, at most twice per task.
+- **Autonomy is a setting of the goal.** Three independent choices: approve
+  plans, start follow-up tasks, settle open questions. In `decide` mode a worker
+  is told to take the option that is easiest to undo and to report it as a note
+  that starts with "Assumption:". A task budget bounds what starts without the
+  human. Merging and raising the budget are never automatic.
 - **Permissions stay explicit.** Workers are read-only unless the goal allows
   edits: Claude Code runs in plan mode or `acceptEdits`, Codex in the
   `read-only` or `workspace-write` sandbox, both without interactive prompts.
@@ -217,19 +225,22 @@ Security Policy, no inline script or style, bodies capped at 64 KB.
 - Claude limit windows are only known for sessions whose status line runs the
   wrapper, or that Tyrant manages.
 
+- Open question: the `machines` smoke test failed once in more than twenty runs,
+  on a badly overloaded computer, because of a task's extra attempt, machine or
+  commit. The cause is unknown. The test now prints the reason of extra attempts.
+
 ## Planned
 
 In rough order:
 
 1. **Command line.** `tyrant goal` to create, watch and answer goals from a
    terminal, so that any agent can hand work to Tyrant.
-2. **Fresher Claude limits.** Learn them from interactive sessions too, through
-   the status-line capture, not only from workers.
-3. **Notifications** when something lands in the inbox.
-4. **More agents** as workers: Gemini CLI and OpenCode in headless mode.
-5. **Durable interactive sessions.** A journal per managed session so a restart
+2. **A quieter Command page.** Machines and accounts in one line that opens on
+   demand, and shows by itself only what is wrong.
+3. **More agents** as workers: Gemini CLI and OpenCode in headless mode.
+4. **Durable interactive sessions.** A journal per managed session so a restart
    can reattach to it.
-6. **Rex bindings.** Join a pane to a session only through a trusted runtime
+5. **Rex bindings.** Join a pane to a session only through a trusted runtime
    signal or an explicit user binding, re-verified on reconnect.
 
 ## Acceptance checks for the planned work

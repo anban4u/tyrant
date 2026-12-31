@@ -1,6 +1,7 @@
 use crate::{
     agents, connect,
     goals::{Landing, Outcome, Running, Status, Store, Sweep, Task, now, parse_report},
+    library::Library,
     machine,
     tree::{GIT_ENV, Merge, Trees},
     usage::{self, History},
@@ -14,11 +15,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, RwLock,
         mpsc::{Receiver, RecvTimeoutError, Sender},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -524,6 +525,37 @@ pub fn watch_codex(store: &Store, hits: &Receiver<()>) {
     }
 }
 
+/// Learn Claude's limits from the interactive sessions of the human, whose status lines store them.
+pub fn watch_claude(store: &Store, dir: &Path, lib: &RwLock<Library>) {
+    let mut seen = HashMap::new();
+    loop {
+        if lib.read().unwrap().scanning {
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        if let Err(e) = learn_claude(store, dir, lib, &mut seen) {
+            eprintln!("Claude limits: {e}")
+        }
+        thread::sleep(Duration::from_secs(30))
+    }
+}
+fn learn_claude(
+    store: &Store,
+    dir: &Path,
+    lib: &RwLock<Library>,
+    seen: &mut HashMap<String, SystemTime>,
+) -> Result<()> {
+    let profile = |id: &str| {
+        let lib = lib.read().unwrap();
+        let s = lib.sessions.get(&format!("Local:Claude Code:{id}"))?;
+        Some(s.profile.clone())
+    };
+    for (at, profile, windows) in usage::captured(dir, seen, profile) {
+        store.learn_from("", "Claude Code", &profile, &windows, at)?
+    }
+    Ok(())
+}
+
 /// Land the finished work of one goal, one task after the other, and tidy its worktrees. A check
 /// may take long, so each goal has its own thread. All of it can be interrupted and done again.
 fn keep(store: &Store, runs: &Path, id: &str) -> Result<()> {
@@ -872,6 +904,64 @@ impl Dispatcher {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn interactive_sessions_tell_about_limits() {
+        let ids: Vec<_> = (0..3).map(|_| agents::random_id().unwrap()).collect();
+        let dir = std::env::temp_dir().join(format!("tyrant-captured-{}", ids[0]));
+        let store = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            Store::open(dir, 10).unwrap()
+        };
+        let store = store(&dir);
+        let capture = |id: &str, used: f64, ago: u64| {
+            let rate = json!({"seven_day":{"used_percentage":used,"resets_at":now()/1000+600}});
+            let event = json!({"session_id":id,"rate_limits":rate}).to_string();
+            usage::capture_claude(&dir, event.as_bytes()).unwrap();
+            let file = File::open(dir.join("claude-usage").join(format!("{id}.json"))).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(ago))
+                .unwrap()
+        };
+        let lib = RwLock::new(Library::default());
+        let know = |id: &str, agent: &str, profile: &str| {
+            let mut s = crate::library::Session::new(agent, id);
+            s.profile = profile.into();
+            s.finish();
+            let mut lib = lib.write().unwrap();
+            lib.sessions.insert(s.id.clone(), Arc::new(s));
+        };
+        let mut seen = HashMap::new();
+        let mut look = || learn_claude(&store, &dir, &lib, &mut seen).unwrap();
+        let known = || {
+            let v = store.overview(1, None).unwrap();
+            let all = v["accounts"].as_array().unwrap().iter();
+            all.map(|a| (a["profile"].clone(), a["windows"][0]["left"].clone()))
+                .collect::<Vec<_>>()
+        };
+        // A session of another agent has the same id, and nobody knows the other two.
+        for (id, used, ago) in [(&ids[0], 10., 50), (&ids[1], 20., 90), (&ids[2], 30., 70)] {
+            capture(id, used, ago)
+        }
+        know(&ids[0], "Codex", "");
+        look();
+        assert!(known().is_empty());
+        // Found now. The newest file of a profile counts, whatever its name.
+        know(&ids[0], "Claude Code", "/work");
+        know(&ids[1], "Claude Code", "");
+        know(&ids[2], "Claude Code", "");
+        look();
+        assert_eq!(
+            known(),
+            [(json!(""), json!(70.)), (json!("/work"), json!(90.))]
+        );
+        // Only a file that changed is read again, and only newer data counts.
+        capture(&ids[1], 40., 80);
+        look();
+        assert_eq!(known()[0].1, 70.);
+        capture(&ids[1], 50., 60);
+        look();
+        assert_eq!(known()[0].1, 50.);
+        fs::remove_dir_all(dir).unwrap()
+    }
     #[test]
     fn outcome_reads_both_agents() {
         let id = agents::random_id().unwrap();

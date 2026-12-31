@@ -79,11 +79,19 @@ def work(prompt):
   return done
  if '[fake:fail]' in own:sys.exit(1)
  if '[fake:slow]' in own:time.sleep(2)
- if '[fake:ask]' in own:
+ asks=re.search(r'\[fake:ask(?::([^\]]*))?\]',own)
+ if asks:
   if not answer:
-   return dict(status='blocked',ask=dict(question='Which region?',options=['eu','us']))
+   return dict(status='blocked',ask=dict(question=asks.group(1) or 'Which region?',options=['eu','us']))
   done['summary']='Region: '+answer.group(1)
+  if 'human is not available' in answer.group(1):done.update(summary='Region: eu',notes=['Assumption: '+title+' is about the region eu'])
+ if '[fake:grow]' in own:done['tasks']=[dict(title=title+'.'+i,brief='[fake:grow]') for i in '12']
  return done
+def refusal(prompt):
+ # An error message, with a random number in place of {n}.
+ told=re.search(r'\[fake:error:([^\]]*)\]',task(prompt)[0])
+ if told:return told.group(1).replace('{n}',str(int(uuid.uuid4())%100000))
+ return ERROR if '[fake:error]' in prompt else ''
 def reply(prompt):
  return 'Working on it.\n```tyrant\n'+json.dumps(worker(prompt))+'\n```'
 tool=Path(sys.argv[0]).name
@@ -141,8 +149,9 @@ elif tool=='claude':
   def record(role,text):
    with log.open('a') as f:f.write(json.dumps(dict(type=role,sessionId=sid,cwd=os.getcwd(),timestamp=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),message=dict(content=text)))+'\n')
   record('user',task(prompt)[1])
-  if '[fake:error]' in prompt:
-   send(type='result',is_error=True,result=ERROR)
+  error=refusal(prompt)
+  if error:
+   send(type='result',is_error=True,result=error)
    sys.exit(1)
   text=reply(prompt)
   record('assistant',text)
@@ -159,9 +168,10 @@ elif args[0]=='exec':
  if '[fake:limit:codex]' in task(prompt)[0]:
   send(type='turn.failed',error=dict(message="You've hit your usage limit."))
   sys.exit(1)
- if '[fake:error]' in prompt:
+ error=refusal(prompt)
+ if error:
   send(type='error',message='Reconnecting')
-  send(type='turn.failed',error=dict(message=ERROR))
+  send(type='turn.failed',error=dict(message=error))
   sys.exit(1)
  text=reply(prompt)
  Path(out).write_text(text)
@@ -328,7 +338,9 @@ def settle(id_,*want,seconds=30):
     try:return until(lambda:states(id_)==list(want),seconds)
     except AssertionError:raise AssertionError((want,api('goal',id=id_)))
 def inbox(id_):
-    return [i for i in api('overview')['inbox'] if i['goal']==id_]
+    """The cards about a goal. One that shares its card with other finished goals counts as finished."""
+    all_=api('overview')['inbox']
+    return [i for i in all_ if i.get('goal')==id_]+[dict(kind='finished') for i in all_ if id_ in i.get('ids',[])]
 
 def git(folder,*args):
     """Run Git in a throwaway repository, as a human with a name."""
@@ -354,6 +366,10 @@ def snapshot(top):
     return {str(p):p.read_bytes() for p in files}
 def branches(top):
     return git(top,'for-each-ref','--format=%(refname:short)','refs/heads').split()
+def untroubled(id_):
+    """No task needed a second attempt. If one did, say why."""
+    why=[(e['task'],e['text']) for e in api('goal',id=id_)['events'] if e['kind'] in('task.retry','task.returned','task.failed')]
+    assert all(t['attempts']==0 for t in tasks(id_)),why
 def swept(top,data,id_,landing=True):
     """Only the goal branch, and its landing worktree, are left."""
     until(lambda:branches(top)==['main','tyrant/'+id_] and [p.name for p in (data/'trees').glob(id_+'*') if p.is_dir()]==[id_]*landing)
@@ -451,6 +467,19 @@ def board(width,data):
     until(finished,180)
     return dict(ids=ids,show=show,waits=waits,scale=sorted(many))
 
+def matters(width):
+    """Groups of the same question and failure, finished goals and assumptions, for the browser check."""
+    ask=create(f'Pick a region {width}',*['[fake:ask]']*12,maxAgents=16)
+    failed=create(f'Reach the server {width}',*['[fake:error:Cannot connect to port {n}]']*6)
+    alone=create(f'Translate the docs {width}','[fake:ask]','[fake:ask:Which tone should the text have?]',decide='decide',follow='run',approve='auto')
+    settle(ask,*['asking']*12)
+    settle(failed,*['failed']*6)
+    settle(alone,'done','done')
+    goal(action='state',id=failed,state='paused')
+    ended=[create(f'Small fix {i}','plain') for i in range(6)]
+    for g in ended:settle(g,'done')
+    return dict(ids=dict(ask=ask,failed=failed,alone=alone),ended=ended)
+
 def stop(p):
     p.terminate()
     p.wait(timeout=5)
@@ -504,6 +533,8 @@ def sessions(root,data):
         assert not api('details',id='studio:Codex:'+A)['account']['email']
         assert api('details',id=default)['account']['email']=='default@example.com'
         assert api('details',id=default)['recorded']['windows'][0]['left']==61.5
+        # What the status line said about the limits is known to the workers' accounts too.
+        until(lambda:[a['windows'][0]['left'] for a in api('overview')['accounts'] if a['agent']=='Claude Code']==[61.5])
         assert api('sessions',search='aubergine')['sessions'][0]['id']==local
         assert not api('sessions',search='NEVER_RENDER')['sessions']
         assert len(api('thread',id=local,limit=1)['messages'])==1
@@ -577,7 +608,7 @@ def basics(root,data):
         for bad in [dict(title=''),dict(title='x'*161),dict(brief='x'*16001),dict(cwd=str(root)),dict(maxAgents=65),dict(runners=[]),dict(runners=[dict(CODEX,profile='p')]),dict(runners=[dict(CLAUDE,profile='/none')]),dict(runners=[dict(CODEX,model='--flag')]),dict(request='')]:
             goal(400,**dict(ok,**bad))
         assert api('goal',400,id='missing')['error']=='Unknown goal'
-        assert api('overview')==dict(goals=[],inbox=[],inboxTotal=0,running=0,capacity=64,revision=0,accounts=[],machines=[],reserve=10)
+        assert api('overview')==dict(goals=[],inbox=[],inboxTotal=0,inboxTasks=0,running=0,capacity=64,revision=0,accounts=[],machines=[],reserve=10)
         req=str(uuid.uuid4())
         g=goal(request=req,**ok)['id']
         goal(400,request=req,**ok)
@@ -615,11 +646,11 @@ def basics(root,data):
         settle(g,'done','done')
         assert 'eu-west' in tasks(g)[0]['result'] and tasks(g)[0]['attempts']==0
         # The inbox is capped, its total is not.
-        g=create('Crowd',*['[fake:ask]']*60,maxAgents=64)
+        g=create('Crowd',*[f'[fake:ask:Question {i}?]' for i in range(60)],maxAgents=64)
         settle(g,*['asking']*60)
         v=api('overview')
-        assert len(v['inbox'])==50 and v['inboxTotal']>=60
-        for n in range(1,61):goal(action='cancel',id=g,n=n)
+        assert len(v['inbox'])==50 and v['inboxTotal']>=60 and v['inboxTasks']>=60
+        assert goal(action='cancel',id=g,ns=[*range(1,61)])==dict(done=60,skipped=0)
         assert not inbox(g)
         # A plan is approved, runs in order and finishes the goal.
         g=create('Plan',plan=True,brief='[fake:plan]')
@@ -923,11 +954,11 @@ def trees(root,data):
         until(lambda:not (data/'trees'/ten).exists())
 
 def landing(root,data):
-    """The server ends during a landing with a slow check. Everything lands once."""
+    """The server ends during a landing whose check waits for `release`. Everything lands once."""
     top=repository(root,'site')
     # Slow only on top of the other task's work, which is when it runs for a landing.
     log=root/'checks'
-    check=f'echo $$ >>{log}; if test -f a.txt && test -f b.txt; then /bin/sleep 3; fi; true'
+    check=f'echo $$ >>{log}; if test -f a.txt && test -f b.txt; then while ! test -f {root}/release; do /bin/sleep .1; done; fi; true'
     with served(root,'--max-agents','64'):
         g=isolated('site','Slow','[fake:write:a.txt:a]','[fake:write:b.txt:b]',check=check)
         until((data/'trees'/(g+'.check')).exists)
@@ -939,11 +970,13 @@ def landing(root,data):
     with served(root,'--max-agents','64'):
         until(lambda:len(log.read_text().split())==4)
         assert not alive(orphan) and git(top,'rev-parse','tyrant/'+g)==tip
+        (root/'release').touch()
         settle(g,'done','done')
         swept(top,data,g)
         assert git(top,'rev-list','--count','--merges','tyrant/'+g)=='2'
         assert sum(e['kind']=='task.done' for e in api('goal',id=g)['events'])==2
-        assert git(top,'ls-tree','--name-only','tyrant/'+g).split()==['a.txt','app','b.txt'] and all(t['attempts']==0 for t in tasks(g))
+        assert git(top,'ls-tree','--name-only','tyrant/'+g).split()==['a.txt','app','b.txt']
+        untroubled(g)
 
 def machines(root,data):
     """Twenty tasks that change files on two other machines, which are clean again afterwards."""
@@ -968,7 +1001,8 @@ def machines(root,data):
             return states(g)==['done']*20
         until(done,60)
         t=tasks(g)
-        assert {x['runner']['machine'] for x in t}=={'mill','barn'} and all(x['attempts']==0 and x['commit'] and not x['session'] for x in t)
+        untroubled(g)
+        assert {x['runner']['machine'] for x in t}=={'mill','barn'} and all(x['commit'] and not x['session'] for x in t)
         assert git(top,'ls-tree','--name-only','tyrant/'+g,'app/').split()==sorted([f'app/{i}.txt' for i in range(20)]+['app/line.txt'])
         assert snapshot(top)==before and git(top,'status','--porcelain')==''
         swept(top,data,g)
@@ -1139,6 +1173,95 @@ def resumed(root,data):
         goal(action='state',id=h,state='done')
         swept(top,data,g)
 
+def card(id_,kind):
+    """The only card of this kind about a goal."""
+    found=[i for i in inbox(id_) if i['kind']==kind]
+    assert len(found)==1,found
+    return found[0]
+def attention(root,data):
+    """The same matter reaches the human once, and some goals settle small things by themselves."""
+    with served(root,'--max-agents','64'):
+        for bad in (dict(decide='yes'),dict(follow='auto'),dict(approve=True),dict(budget=0),dict(budget=10001)):
+            goal(400,action='create',title='x',cwd='.',runners=[CODEX],**bad)
+        # Sixty tasks ask the same. One answer is enough, now and for later tasks.
+        g=create('Region',*['[fake:ask]']*60,maxAgents=64)
+        until(lambda:states(g)==['asking']*60)
+        i=card(g,'ask')
+        v=api('overview')
+        assert (v['inboxTotal'],v['inboxTasks'],i['count'],sorted(i['tasks']))==(1,60,60,[*range(1,61)])
+        assert goal(400,action='answer',id=g,n=i['task'],all=True,key='other',answer='eu')['error']=='Task changed. Reload the goal.'
+        assert goal(action='answer',id=g,n=i['task'],all=True,key=i['key'],answer='eu')==dict(done=60,skipped=0)
+        settle(g,*['done']*60)
+        assert [n['text'] for n in api('goal',id=g)['notes'] if n['text'].startswith('Decision:')]==['Decision: Which region? → eu']
+        goal(action='add-task',id=g,title='Later',brief='[fake:ask]')
+        settle(g,*['done']*61)
+        v=api('goal',id=g)
+        assert v['tasks'][60]['result']=='Region: eu' and any((e['task'],e['kind'],e['text'])==(61,'task.answered','Same answer as before: eu') for e in v['events'])
+        # A goal that decides by itself finishes, and says what it assumed.
+        g=create('Alone','[fake:ask]',decide='decide')
+        settle(g,'done')
+        v=api('goal',id=g)
+        assert v['goal']['assumptions']==1 and [a['text'] for a in v['assumed']]==['Assumption: Alone 1 is about the region eu']
+        assert next(x for x in api('overview')['goals'] if x['id']==g)['assumptions']==1
+        goal(action='seen-assumptions',id=g)
+        goal(action='add-task',id=g,title='Correct: eu',brief='Use us.',rule='Always use us')
+        settle(g,'done','done')
+        assert api('goal',id=g)['goal']['assumptions']==0
+        spec=json.loads((data/'runs'/(g+'-2-1')/'spec.json').read_text())
+        assert '\n- Decision: Always use us\n' in spec['prompt'] and 'Task 1: Assumption: Alone 1' in spec['prompt'] and 'The human is not available. If something' in spec['prompt']
+        # Work that keeps growing stops at the limit, and goes on when the human raises it.
+        g=create('Grow','[fake:grow]',follow='run',budget=15)
+        until(lambda:states(g).count('done')==15)
+        time.sleep(1.2)
+        now=states(g)
+        assert (now.count('done'),now.count('proposed'),len(now))==(15,16,31)
+        i=card(g,'budget')
+        assert (i['count'],i['budget'],i['used'])==(16,15,15) and len(inbox(g))==1
+        goal(action='update',id=g,budget=20)
+        until(lambda:states(g).count('done')==20)
+        assert goal(action='cancel',id=g,ns=[t['n'] for t in tasks(g) if t['state']=='proposed'])['done']==21
+        # A plan that starts at once.
+        g=create('Plan',plan=True,brief='[fake:plan]',approve='auto')
+        settle(g,*['done']*4)
+        assert not any(e['kind']=='plan.approved' for e in api('goal',id=g)['events'])
+        # Finished goals share a card.
+        v=api('overview')
+        many,=v['inbox']
+        assert (many['kind'],many['count'],v['inboxTotal'],v['inboxTasks'])==('finished-many',4,1,4)
+        goal(action='add-task',id=g,title='Wait',brief='[fake:sleep:60]')
+        assert goal(action='finish',ids=many['ids'])==dict(done=3,skipped=1)
+        assert not api('overview')['inbox'] and goal(400,action='finish',ids=many['ids'])['error']=='Task changed. Reload the goal.'
+
+def alike(root,data):
+    """Thirty tasks fail with messages that differ only in a number."""
+    with served(root,'--max-agents','64'):
+        g=create('Ports',*['[fake:error:Port {n} is taken by /usr/bin/x{n}]']*30,maxAgents=64)
+        until(lambda:states(g)==['failed']*30)
+        assert len({t['feedback'] for t in tasks(g)})>1
+        i=card(g,'failed')
+        assert (i['count'],i['attempts'],api('overview')['inboxTotal'])==(30,3,1)
+        goal(action='state',id=g,state='paused')
+        assert goal(action='retry',id=g,ns=i['tasks'][:10])==dict(done=10,skipped=0)
+        assert goal(action='retry',id=g,n=i['tasks'][-1],all=True)==dict(done=20,skipped=0)
+        assert states(g)==['todo']*30 and all(t['attempts']==0 for t in tasks(g)) and not inbox(g)
+
+def crowd(root,data):
+    """A goal of a thousand tasks, half of which ask one of five questions."""
+    with served(root,'--max-agents','64'):
+        g=create('Crowd','plain')
+        settle(g,'done')
+        goal(action='state',id=g,state='paused')
+        rows=[(g,n,f'Task {n}','','work','asking' if n%2 else 'todo',f'Which  region for part {n%10}?',json.dumps([n-1] if n%2==0 else []),n) for n in range(2,1002)]
+        edit(data,'INSERT INTO tasks(goal,n,title,brief,kind,state,question,"after",updated,created) VALUES(?,?,?,?,?,?,?,?,?,1)',rows)
+        took=[]
+        for _ in range(5):
+            at=time.monotonic()
+            v=api('overview')
+            took.append((time.monotonic()-at)*1000)
+        assert (len(v['inbox']),v['inboxTotal'],v['inboxTasks'])==(5,5,500) and all((i['count'],len(i['tasks']))==(100,100) for i in v['inbox']) and sum(i['waiting'] for i in v['inbox'])==499
+        assert max(took)<300,took
+        print(f'Inbox: 500 questions on 5 cards, overview in {max(took):.1f} ms')
+
 def scale(root,data):
     """A thousand tasks, 64 at once."""
     with served(root,'--max-agents','64'):
@@ -1214,6 +1337,18 @@ def demo(port):
             goal(action='add-task',id=g,title='Write the upgrade guide',brief='One section per breaking change, with before and after.',after=[1,2])
             goal(action='add-task',id=g,title='Build the release binaries',brief='All supported platforms, with checksums.',after=[3])
             goal(action='add-task',id=g,title='Test an upgrade from 1.8',brief='Upgrade a real 1.8 setup and run the main commands.',after=[2,3])
+            # The same question from many tasks, and the same failure of others.
+            ports='Berlin Lisbon Madrid Oslo Paris Prague Rome Vienna'.split()
+            ask=dict(question='The old price list has no currency. Which one should the new pages show?',options=['Euro','The currency of the visitor'])
+            add('Rebuild the store pages','Each city gets a new page with prices, opening hours and a map.',[
+                *[job(f'Build the page for {p}',status='blocked',ask=ask) for p in ports],
+                *[job(f'Load the map of {p}',f'Loaded the map of {p}.',brief='[fake:error:The map server refused request {n}: quota exceeded]') for p in ports[:5]]],maxAgents=16)
+            # A goal that decides by itself.
+            g=add('Translate the help pages','All 40 help pages in German, with the same structure.',[
+                job('Translate the glossary first','Translated 64 terms. The other pages use them.',notes=['Assumption: product names stay in English, because the logo and the menus do too.']),
+                job('Translate the setup pages','Translated 12 pages.',notes=['Assumption: readers are addressed formally ("Sie"), as on the current German home page.']),
+                job('Translate the billing pages','Translated 9 pages.',notes=['Assumption: amounts keep the English number format until the shop itself changes.'])],decide='decide',follow='run',approve='auto')
+            reach(g,lambda s:set(s)=={'done'})
             # A task that gave up.
             add('Cut the nightly build time in half','The nightly build takes 48 minutes. Find where the time goes and bring it under 24.',[
                 job('Measure each build stage','Linking takes 19 of 48 minutes. Tests take 14, packaging 6.',notes=['Linking is the slowest stage: 19 of 48 minutes.']),
@@ -1268,21 +1403,26 @@ def browser(width,part,*command):
         with served(root,'--max-agents','64',live=True):
             indexed()
             if part=='machines':guided(root)
-            seeds=json.dumps(dict(root=str(root)) if part=='machines' else board(width,root/'.tyrant'))
+            seeds=json.dumps(dict(root=str(root)) if part=='machines' else matters(width) if part=='attention' else board(width,root/'.tyrant'))
             p=subprocess.Popen([*command,base,width,part],env=dict(os.environ,TYRANT_GOALS=seeds))
             try:
                 if p.wait():sys.exit(1)
             finally:stop(p)
 
 def together(jobs):
-    """Run this script once per {name: arguments}, all at the same time."""
+    """Run this script once per {name: arguments}, several at a time.
+
+    Each starts dozens of processes. More at once than half the cores can carry makes them wait for
+    each other until time limits pass that have nothing to do with Tyrant."""
     begin=time.monotonic()
-    running,failed={},[]
+    running,failed,waiting={},[],list(jobs.items())
+    most=max(2,(os.cpu_count() or 4)//2)
     try:
-        for name,args in jobs.items():
-            log=tempfile.TemporaryFile('w+')
-            running[name]=subprocess.Popen([sys.executable,__file__,*args],stdout=log,stderr=subprocess.STDOUT,start_new_session=True),log
-        while running:
+        while running or waiting:
+            while waiting and len(running)<most:
+                name,args=waiting.pop(0)
+                log=tempfile.TemporaryFile('w+')
+                running[name]=subprocess.Popen([sys.executable,__file__,*args],stdout=log,stderr=subprocess.STDOUT,start_new_session=True),log
             for name,(p,log) in list(running.items()):
                 if p.poll() is None:continue
                 del running[name]
@@ -1300,7 +1440,8 @@ def leave(*_):
     for s in (signal.SIGINT,signal.SIGTERM):signal.signal(s,signal.SIG_IGN)
     sys.exit(1)
 
-PARTS=dict(sessions=sessions,basics=basics,failures=failures,reviews=reviews,workers=workers,restart=restart,limits=limits,trees=trees,landing=landing,machines=machines,strangers=strangers,reading=reading,reviewing=reviewing,contact=contact,resumed=resumed,scale=scale)
+# The longest first, so that none of them is left to run alone at the end.
+PARTS=dict(scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,basics=basics,failures=failures,reviews=reviews,restart=restart,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
 def main():
     args=sys.argv[1:]
     if args[:1]==['demo']:return demo(int((args[1:] or [4318])[0]))
@@ -1308,7 +1449,7 @@ def main():
     if args[:1]==['browser']:browser(*args[1:])
     elif args and args[0] in PARTS:
         with home() as root:PARTS[args[0]](root,root/'.tyrant')
-    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Width','all'),('Machines at','machines')) for w in ('1360','768','390')})
+    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Attention at','attention'),('Width','all'),('Machines at','machines')) for w in ('1360','768','390')})
     else:
         together({name:[name] for name in PARTS})
         print('Tyrant smoke checks passed')

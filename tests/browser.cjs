@@ -1,9 +1,9 @@
 /* Run with python3 tests/smoke.py node tests/browser.cjs, with Playwright on NODE_PATH.
-   Arguments: the address, the width and the part: all or machines. */
+   Arguments: the address, the width and the part: all, machines or attention. */
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { ids = {}, show, waits, root } = JSON.parse(process.env.TYRANT_GOALS);
+const { ids = {}, ended, scale, show, waits, root } = JSON.parse(process.env.TYRANT_GOALS);
 const width = Number(process.argv[3]);
 (async () => {
   const browser = await chromium.launch({ headless: true });
@@ -187,11 +187,210 @@ const width = Number(process.argv[3]);
       await gone(page.locator('.machine').filter({ hasText: 'barn' }));
       assert.match(confirmed.join(), /^Remove “barn”\?/);
     }
-    // Checked against a server of its own, at the same time as the rest.
-    if (process.argv[4] === 'machines') {
-      await machines();
+    // One card for each matter, what goals decide by themselves, and notifications.
+    async function attention() {
+      await page.addInitScript(() => {
+        window.told = [];
+        window.away = false;
+        document.hasFocus = () => !window.away;
+        window.Notification = class {
+          static permission = 'default';
+          static async requestPermission() {
+            return (Notification.permission = window.answer || 'granted');
+          }
+          constructor(text, options) {
+            window.told.push(text + '|' + options.body);
+            window.last = this;
+          }
+          close() {}
+        };
+      });
+      await page.goto(process.argv[2] + '/#/command');
+      const same = card('ask', ids.ask),
+        broken = card('failed', ids.failed),
+        many = page.locator('#inbox [data-key^="finished-many"]');
+      await same.waitFor();
+      assert.equal(await page.locator('.card').count(), 3);
+      assert.equal(await page.innerText('#needsCount'), '3 decisions');
+      await same.locator('summary:text("Asked by 12 tasks")').click();
+      assert.equal(await same.locator('.members a').count(), 12);
+      // It stays open, with the focus, when the card changes.
+      const add = (id, title, brief) =>
+        page.evaluate((t) => window.eval('goalAction')('add-task', t), { id, title, brief });
+      await add(ids.ask, 'One more page', '[fake:ask]');
+      await same.locator('summary:text("Asked by 13 tasks")').waitFor();
+      assert.ok(await same.locator('.members a').last().isVisible());
+      assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Asked by 13 tasks');
+      assert.match(await broken.innerText(), /6 tasks failed the same way/);
+      assert.match(await many.innerText(), /7 goals are finished/);
+      await many.locator('.assumed:text("2 assumptions to check")').waitFor();
+      await fitsIn('#command');
+      await targets('#command');
+      await targets('#topbar');
+      const size = page.viewportSize();
+      await page.setViewportSize({ width, height: width === 390 ? 1500 : 1000 });
+      await shot('attention');
+      await page.setViewportSize(size);
+
+      // A link opens its task.
+      await same.locator('.members a:text-is("#7")').click();
+      await row(7).locator('.taskBody h4').first().waitFor();
+      await page.goBack();
+      await same.waitFor();
+
+      // The bell: refused, then allowed. Nothing for what was there before or is being looked at.
+      const bell = page.locator('#bell');
+      await page.evaluate(() => (window.answer = 'denied'));
+      await bell.click();
+      await page.waitForSelector('#bell[title*="blocked"][aria-pressed=false]');
+      await page.evaluate(() => ((Notification.permission = 'default'), (window.answer = 'granted')));
+      await bell.click();
+      await page.waitForSelector('#bell[aria-pressed=true]');
+      const told = () => page.evaluate(() => window.told);
+      await add(ended[0], 'Seen at once', '[fake:ask:Are you there?]');
+      await card('ask', ended[0]).waitFor();
+      await page.evaluate(() => (window.away = true));
+      await add(ended[1], 'Look away', '[fake:ask:' + 'Long '.repeat(40) + ']');
+      await card('ask', ended[1]).waitFor();
+      const since = Date.now();
+
+      // Meanwhile: one answer for all, and one retry.
+      assert.deepEqual(await told(), []);
+      confirmed.length = 0;
+      await same.locator('.option').first().click();
+      await gone(same);
+      await until(async () => (await api('goal', { id: ids.ask })).tasks.every((t) => t.state === 'done'));
+      const { notes } = await api('goal', { id: ids.ask });
+      assert.equal(notes.filter((n) => n.text.startsWith('Decision:')).length, 1);
+      await broken.locator('[data-do=retry]:text("Retry all 6")').click();
+      await gone(broken);
+      assert.ok((await api('goal', { id: ids.failed })).tasks.every((t) => t.state === 'todo'));
+      assert.deepEqual(confirmed, []);
+      await until(async () => (await told()).length);
+      assert.ok(Date.now() - since < 14000);
+      const [first] = await told();
+      assert.match(first, /^(Long ){23}Long….*\|Small fix 1$/);
+
+      // Several at once are one notification, also while the sessions are shown.
+      await click('#modes [href="#/sessions"]');
+      await page.waitForSelector('#library', { state: 'visible' });
+      for (const i of [2, 3]) await add(ended[i], 'Together', '[fake:ask:Now what?]');
+      await until(async () => (await told()).length > 1);
+      assert.equal((await told())[1], '2 new decisions|');
+      await page.evaluate(() => window.last.onclick());
+      await at('#/command');
+      await page.evaluate(() => (window.away = false));
+      await page.reload();
+      await page.waitForSelector('#bell[aria-pressed=false]');
+      assert.equal(await page.evaluate(() => localStorage.tyrantNotify), 'on');
+
+      // What a goal decided by itself.
+      await many.locator('.assumed').click();
+      await page.waitForSelector('#assumptionsTab[aria-selected=true]:text("Assumptions · 2")');
+      await gone(page.locator('#goalHead .assumed'));
+      // A new one while another tab is open. The same link leads back.
+      await click('#activityTab');
+      assert.equal(new URL(page.url()).hash, '#/goal/' + ids.alone);
+      await add(ids.alone, 'Name the shop', '[fake:ask:Which name?]');
+      await page.locator('#goalHead .assumed:text-is("1 assumption to check")').click();
+      await page.waitForSelector('#assumptionsTab[aria-selected=true]:text("Assumptions · 3")');
+      await gone(page.locator('#goalHead .assumed'));
+      for (let i = 0; i < 2; i++) {
+        await page.locator('#sideList a:text-is("#2")').click();
+        await page.waitForSelector('[data-open="2"][aria-expanded=true]');
+        await row(2).locator('.taskHead').click();
+        await page.waitForSelector('[data-open="2"][aria-expanded=false]');
+      }
+      assert.match(await page.innerText('#goalHead'), /decides by itself · at most 200 tasks/);
+      assert.match(await page.innerText('#sideList'), /is about the region eu/);
+      await fitsIn('#goalView');
+      await targets('#goalView');
+      await page.locator('#goalSide').scrollIntoViewIfNeeded();
+      await shot('assumptions');
+      await page.focus('#assumptionsTab');
+      await page.keyboard.press('ArrowRight');
+      await page.waitForSelector('#activityTab[aria-selected=true]:focus');
+      await page.waitForSelector('#sideList :text("The agent decides by itself: Which region?")');
+      await page.keyboard.press('ArrowLeft');
+      await page.locator('#sideList li').filter({ hasText: 'docs ' + width + ' 1 is' }).locator('[data-do=correct]').click();
+      assert.match(await page.inputValue('#taskName'), /^Correct: Translate the docs \d+ 1 is about the region eu$/);
+      assert.match(await page.inputValue('#taskBrief'), /^Task 1 was done on this assumption: Translate/);
+      await targets('#taskDialog');
+      await shot('correct');
+      await page.fill('#taskRule', 'The region is always us');
+      await click('#saveTask');
+      await finished(4);
+      await click('#notesTab');
+      await page.waitForSelector('#sideList :text("Decision: The region is always us")');
+      await click('#goalHead [data-do=add-task]');
+      assert.ok(!(await page.locator('#ruleField').isVisible()));
+      assert.equal(await page.inputValue('#taskName'), '');
+      await click('#taskDialog [data-close]');
+
+      // The three ways to work while the human is away.
+      await click('#goalHead [data-do=settings]');
+      assert.equal(await page.inputValue('#goalMode'), 'decide');
+      assert.equal(await page.locator('#goalMode option:not([hidden])').count(), 3);
+      await page.selectOption('#goalMode', 'run');
+      await page.fill('#goalBudget', '40');
+      await page.locator('#awayField').scrollIntoViewIfNeeded();
+      await targets('#goalDialog');
+      await shot('away');
+      await click('#saveGoal');
+      await page.waitForSelector('#goalHead :text("starts work by itself · at most 40 tasks")');
+      await page.evaluate((id) => window.eval('goalAction')('update', { id, approve: 'ask' }), ids.alone);
+      await page.waitForSelector('#goalHead :text("own rules while you are away")');
+      await click('#goalHead [data-do=settings]');
+      assert.equal(await page.inputValue('#goalMode'), 'custom');
+      await click('#saveGoal');
+      await page.waitForSelector('#goalDialog', { state: 'hidden' });
+      const { goal } = await api('goal', { id: ids.alone });
+      assert.deepEqual([goal.decide, goal.follow, goal.approve, goal.budget], ['ask', 'run', 'ask', 40]);
+      await click('#newGoal');
+      assert.equal(await page.inputValue('#goalMode'), 'ask');
+      assert.ok(!(await page.locator('#budgetField').isVisible()));
+      assert.match(await page.innerText('#planText'), /and I approve them$/);
+      await page.selectOption('#goalMode', 'decide');
+      assert.match(await page.innerText('#planText'), /and they start at once$/);
+      await page.fill('#goalName', 'Grow ' + width);
+      await page.fill('#goalBudget', '5');
+      await page.uncheck('#goalReview');
+      await page.check('#startTasks');
+      await page.fill('#goalTasks', 'Seed');
+      await click('#saveGoal');
+      await page.waitForSelector('#goalHead h1:text("Grow")');
+      const grow = new URL(page.url()).hash.split('/').at(-1);
+      await finished(1);
+      await add(grow, 'Branch', '[fake:grow]');
+      await finished(5);
+      await click('.crumb a');
+      const limit = card('budget', grow);
+      assert.match(await limit.innerText(), /reached its limit of 5 tasks/);
+      await limit.scrollIntoViewIfNeeded();
+      await shot('budget');
+      await limit.locator('[data-do=more-tasks]').click();
+      await gone(limit);
+      assert.equal((await api('goal', { id: grow })).goal.budget, 105);
+
+      // Finished goals are put away together.
+      await page.evaluate(
+        async (all) => {
+          const act = window.eval('goalAction');
+          for (const id of all) await act('cancel', { id, n: 2 });
+        },
+        ended.slice(0, 4),
+      );
+      await many.locator(':text("8 goals are finished")').waitFor();
+      await many.locator('[data-do=finish]').click();
+      await gone(many);
+      await page.waitForSelector('#doneToggle:text("Done goals")');
+    }
+    // Checked against servers of their own, at the same time as the rest.
+    const own = { machines, attention }[process.argv[4]];
+    if (own) {
+      await own();
       assert.deepEqual(errors, []);
-      console.log('Machine checks passed at width ' + width);
+      console.log('Checks of ' + process.argv[4] + ' passed at width ' + width);
       return;
     }
 
@@ -205,9 +404,11 @@ const width = Number(process.argv[3]);
       ['ask', 'keys'],
       ['plan', 'plan'],
       ['failed', 'failed'],
-      ['finished', 'finished'],
     ])
       await card(kind, ids[key]).waitFor();
+    const many = page.locator('#inbox [data-key^="finished-many"]');
+    assert.equal(await many.locator('li').count(), 20);
+    assert.match(await many.innerText(), /21 goals are finished[^]*and 1 more/);
     const view = await api('overview');
     assert.ok((await page.title()).startsWith('(' + view.inboxTotal + ') Tyrant'));
     assert.equal(await page.getAttribute('#modes [href="#/command"]', 'aria-current'), 'page');
@@ -241,6 +442,10 @@ const width = Number(process.argv[3]);
     await page.setViewportSize({ width, height: width === 390 ? 2400 : 1500 });
     await shot('command');
     await page.setViewportSize(size);
+    // A few finished goals have a card each.
+    await page.evaluate((ids) => window.eval('goalAction')('finish', { ids }), scale);
+    await gone(many);
+    await card('finished', ids.finished).waitFor();
 
     // An account at its limit, and the goal that waits for it until the human says "try now".
     const account = page.locator('.account').filter({ hasText: 'second' });
