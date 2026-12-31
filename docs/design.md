@@ -234,7 +234,8 @@ operator manages; sessions are detail underneath it.
 
 Loopback listener only. `Host` must match, `Origin` must be same-origin, and
 every POST carries a per-process token delivered in the page. Strict Content
-Security Policy, no inline script or style, bodies capped at 64 KB.
+Security Policy, no inline script or style, bodies capped at 64 KB (12 MB for
+`/api/goal-action`, which takes long item lists).
 
 ## Known limits
 
