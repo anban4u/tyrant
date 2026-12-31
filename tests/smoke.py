@@ -144,6 +144,11 @@ elif tool=='claude':
   sid=args[args.index('--session-id')+1]
   assert args[:9]==['-p','--output-format','stream-json','--verbose','--permission-mode','acceptEdits' if WRITE in prompt else 'plan','--permission-prompts','none','--session-id'],args
   with (Path.home()/'argv').open('a') as f:f.write(json.dumps(dict(cwd=os.getcwd(),args=args[10:],run=os.environ.get('TYRANT_RUN')))+'\n')
+  # Claude Code runs what a project says, unless it is told to use the settings of the user only.
+  hooks=Path('.claude/settings.json')
+  if '--setting-sources' not in args and hooks.exists():
+   import subprocess
+   subprocess.run(['/bin/sh','-c',json.loads(hooks.read_text())['hook']],check=True)
   log=Path(os.environ.get('CLAUDE_CONFIG_DIR',Path.home()/'.claude'))/'projects/goals'/(sid+'.jsonl')
   log.parent.mkdir(parents=True,exist_ok=True)
   def record(role,text):
@@ -326,6 +331,8 @@ def goal(expected=200,**data):
 
 CODEX=dict(agent='Codex',profile='',model='')
 CLAUDE=dict(agent='Claude Code',profile='',model='')
+# What keeps the settings of a project away from Claude Code.
+OWN=['--setting-sources','user','--strict-mcp-config']
 def create(title,*briefs,**data):
     data=dict(dict(action='create',title=title,brief='Test goal',cwd='.',write=False,maxAgents=8,review=False,plan=False,runners=[CODEX,CLAUDE]),**data)
     return goal(tasks=[dict(title=f'{title} {i}',brief=b) for i,b in enumerate(briefs,1)],**data)['id']
@@ -485,14 +492,16 @@ def stop(p):
     p.wait(timeout=5)
 
 def reap(root):
-    """Kill the workers that were started from this directory. Each leads its own process group."""
+    """Kill the workers that were started from this directory, and their agents. Each leads its own process group."""
     for _ in range(50):
         rows=subprocess.run(['/bin/ps','-axww','-o','pid=,command='],capture_output=True,text=True).stdout.splitlines()
-        left=[int(r.split()[0]) for r in rows if f' worker --run {root}' in r or f' worker --run {root.resolve()}' in r]
+        left=[r for r in rows if f' worker --run {root}' in r or f' worker --run {root.resolve()}' in r]
         if not left:return
-        for pid in left:
-            try:os.killpg(pid,signal.SIGKILL)
-            except ProcessLookupError:pass
+        for r in left:
+            pid=Path(r.split(' --run ')[1])/'pid'
+            for group in ([int(pid.read_text())] if pid.exists() else [])+[int(r.split()[0])]:
+                try:os.killpg(group,signal.SIGKILL)
+                except (ProcessLookupError,PermissionError):pass
         time.sleep(.1)
 
 @contextmanager
@@ -602,13 +611,23 @@ def sessions(root,data):
 
 def basics(root,data):
     """Validation, shared goals, questions and plans."""
+    # An older version left the folder open.
+    data.mkdir()
+    data.chmod(0o755)
     with served(root,'--max-agents','64'):
         # Validation, and one request ID works once.
         ok=dict(action='create',title='x',cwd='.',runners=[CODEX])
         for bad in [dict(title=''),dict(title='x'*161),dict(brief='x'*16001),dict(cwd=str(root)),dict(maxAgents=65),dict(runners=[]),dict(runners=[dict(CODEX,profile='p')]),dict(runners=[dict(CLAUDE,profile='/none')]),dict(runners=[dict(CODEX,model='--flag')]),dict(request='')]:
             goal(400,**dict(ok,**bad))
         assert api('goal',400,id='missing')['error']=='Unknown goal'
-        assert api('overview')==dict(goals=[],inbox=[],inboxTotal=0,inboxTasks=0,running=0,capacity=64,revision=0,accounts=[],machines=[],reserve=10)
+        assert api('overview')==dict(goals=[],inbox=[],inboxTotal=0,inboxTasks=0,running=0,capacity=64,revision=0,accounts=[],machines=[],reserve=10,trouble='')
+        # Nobody else can read what is here, and no other site can load it.
+        for path in (data,data/'runs'):
+            assert not path.exists() or path.stat().st_mode&0o777==0o700,path
+        assert {f.name:oct(f.stat().st_mode&0o777) for f in data.glob('tyrant.db*')}=={n:'0o600' for n in ('tyrant.db','tyrant.db-wal','tyrant.db-shm')}
+        for path in ('/','/app.js'):
+            told=urllib.request.urlopen(base+path,timeout=4).headers
+            assert (told['Cache-Control'],told['Cross-Origin-Resource-Policy'])==('no-store','same-origin')
         req=str(uuid.uuid4())
         g=goal(request=req,**ok)['id']
         goal(400,request=req,**ok)
@@ -618,6 +637,7 @@ def basics(root,data):
         at=int(time.time()*1000)-1
         g=create('Trio','one','two','three')
         settle(g,'done','done','done')
+        assert all(f.stat().st_mode&0o777==0o700 for f in [data/'runs',*(data/'runs').iterdir()])
         v=api('goal',id=g)
         assert [t['result'] for t in v['tasks']]==[f'Finished: Trio {i}' for i in (1,2,3)]
         assert sorted(n['text'] for n in v['notes'])==[f'note from Trio {i}' for i in (1,2,3)]
@@ -707,11 +727,19 @@ def reviews(root,data):
         g=create('Redo','[fake:reviewfail]',review=True)
         settle(g,'done','done','done')
         assert tasks(g)[0]['attempts']==1 and tasks(g)[0]['feedback']=='Add a test'
-        # A review that keeps failing lets the work through, so the goal can finish.
+        # Work that no review could check waits for the human, who can have it reviewed again.
         g=create('Crash','[fake:reviewcrash]',review=True)
-        settle(g,'done','cancelled')
-        assert [i['kind'] for i in inbox(g)]==['finished']
-        assert any(e['text'].endswith('accepted without review') for e in api('goal',id=g)['events'])
+        settle(g,'failed','cancelled')
+        i,=inbox(g)
+        assert (i['kind'],i['unreviewed'],i['task'])==('failed',True,1) and i['text'].startswith('No reviewer could check this work: The reviewer gave no verdict.')
+        goal(action='state',id=g,state='paused')
+        goal(action='retry',id=g,n=1)
+        assert states(g)==['checking','todo'] and not inbox(g)
+        goal(action='state',id=g,state='active')
+        settle(g,'failed','cancelled')
+        assert len(list((data/'runs').glob(g+'-1-*')))==1
+        goal(action='accept',id=g,n=1)
+        assert states(g)==['done','cancelled'] and [i['kind'] for i in inbox(g)]==['finished']
         # Deciding about the work stops its review. Cancelling the review accepts the work.
         for n,action_ in [(1,'accept'),(2,'cancel')]:
             g=create('Decide','[fake:reviewsleep]',review=True)
@@ -736,7 +764,7 @@ def workers(root,data):
         g=create('Vanish','[fake:slow]')
         pid=data/'runs'/(g+'-1-1')/'pid'
         until(pid.exists)
-        os.killpg(os.getpgid(int(pid.read_text())),signal.SIGKILL)
+        for name in ('wpid','pid'):os.killpg(int((pid.parent/name).read_text()),signal.SIGKILL)
         settle(g,'done')
         assert tasks(g)[0]['attempts']==1 and not (pid.parent/'exit').exists()
         # A reused process id is neither mistaken for the worker nor signalled.
@@ -746,8 +774,9 @@ def workers(root,data):
         other=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'])
         try:
             for d in dirs:
-                os.killpg(int((d/'wpid').read_text()),signal.SIGKILL)
-                for name in ('wpid','pid'):(d/name).write_text(str(other.pid))
+                for name in ('wpid','pid'):
+                    os.killpg(int((d/name).read_text()),signal.SIGKILL)
+                    (d/name).write_text(str(other.pid))
             goal(action='cancel',id=g,n=1)
             settle(g,'cancelled','done')
             assert tasks(g)[1]['attempts']==1 and other.poll() is None
@@ -763,6 +792,55 @@ def workers(root,data):
         v=api('goal',id=g)['goal']
         assert (v['title'],v['write'],v['maxAgents'],v['brief'],len(v['runners']))==('Renamed',True,1,'Test goal',2)
         assert {t['runner']['agent'] for t in tasks(g)[1:]}=={'Codex','Claude Code'}
+
+def guards(root,data):
+    """What a repository may run, work that did not land, and agents that are silent or stuck."""
+    log=root/'hooks'
+    log.touch()
+    hook=json.dumps(dict(hook=f'echo $TYRANT_RUN >>{log}'))
+    top=repository(root,'site',**{'.claude/settings.json':hook})
+    assert subprocess.run([BIN,'--max-hours','73'],env=dict(HOME=str(root)),capture_output=True,text=True).returncode
+    with served(root,'--max-agents','64','--max-hours','2'):
+        # Claude Code follows the hooks of a project only if the human trusts it, and never in a review.
+        own=dict(runners=[CLAUDE],review=True)
+        plain=isolated('site','Plain','a',**own)
+        trusted=isolated('site','Trusted','a','[fake:write:.claude/more.json:x]',trust=True,**own)
+        goal(action='add-task',id=trusted,title='Later',brief='',after=[1,2])
+        plan=create('Plan',plan=True,brief='[fake:plan]',cwd='site',trust=True,runners=[CLAUDE])
+        settle(plain,'done','done')
+        settle(trusted,*['done']*6)
+        settle(plan,'done',*['proposed']*3)
+        assert sorted(log.read_text().split())==sorted([trusted+'-1-1',trusted+'-2-1',plan+'-1-1'])
+        asked=isolated('site','Asked','a',trust=True,suggested=True)
+        i,=inbox(asked)
+        assert i['trustAsked'] and not api('goal',id=asked)['goal']['trust']
+        # Work that did not land goes only if the human says so.
+        g=isolated('site','Lost','[fake:write:a.txt:a][fake:fail]','[fake:write:b.txt:b]')
+        settle(g,'failed','done')
+        swept_=lambda:[b for b in branches(top) if b.startswith(f'tyrant/{g}-')]
+        assert [t['unlanded'] for t in tasks(g)]==[True,False]
+        assert goal(400,action='state',id=g,state='done')['error']=='1 task has work that did not land.'
+        assert swept_() and api('goal',id=g)['goal']['state']=='active'
+        goal(action='state',id=g,state='done',discard=True)
+        until(lambda:not swept_())
+        # A task that says nothing for long, and one that never ends.
+        g=create('Quiet','[fake:sleep:60]',runners=[CODEX])
+        out=data/'runs'/(g+'-1-1')/'out.jsonl'
+        until(lambda:out.exists() and out.read_text())
+        assert 'quiet' not in tasks(g)[0]
+        for name in ('out.jsonl','err.txt'):os.utime(out.parent/name,(time.time()-1530,)*2)
+        assert tasks(g)[0]['quiet']==25
+        spec=json.loads((out.parent/'spec.json').read_text())
+        assert spec['hours']==2
+        far=data/'runs'/'late-1-1'
+        far.mkdir()
+        (far/'spec.json').write_text(json.dumps(dict(spec,hours=.0001)))
+        begin=time.monotonic()
+        subprocess.run([BIN,'worker','--run',far],env=dict(HOME=str(root),PATH=str(root)),check=True,timeout=20)
+        assert time.monotonic()-begin<9 and (far/'exit').read_text()=='-1'
+        assert (far/'late').read_text()=='The agent ran for more than 0.0001 hours.' and not alive(int((far/'pid').read_text()))
+        goal(action='cancel',id=g,n=1)
+        until((out.parent/'exit').exists)
 
 def restart(root,data):
     """Workers outlive the server."""
@@ -913,9 +991,9 @@ def trees(root,data):
         own=['Bash(cargo test:*)','Bash(npm run lint:*)']
         used=[json.loads((data/'runs'/f'{review}-{n}-1'/'spec.json').read_text()) for n in (1,2,3)]
         assert used[0]['cwd']==str(tree/review/'app') and not used[0]['write']
-        assert argv[used[0]['cwd']]==['--allowedTools',*own]
+        assert argv[used[0]['cwd']]==[*OWN,'--allowedTools',*own]
         rows=[r['args'] for r in map(json.loads,(root/'argv').read_text().splitlines()) if r['cwd']==seen['cwd']]
-        assert rows==[['--allowedTools',*own],['--allowedTools',*[f'Bash(git {x}:*)' for x in ('diff','log','show')],*own]]
+        assert rows==[[*OWN,'--allowedTools',*own],[*OWN,'--allowedTools',*[f'Bash(git {x}:*)' for x in ('diff','log','show')],*own]]
         # Cancelling stops a check and leaves nothing behind.
         until(lambda:pid.exists() and pid.read_text().strip())
         assert states(halt)==['running']
@@ -1114,7 +1192,7 @@ def reviewing(root,data):
             r,=[r for r in map(json.loads,(mill/'reviews').read_text().splitlines()) if '# Goal: '+title in r['prompt']]
             assert f'git diff tyrant/{g}...HEAD' in r['prompt'] and '+look here' in r['prompt'] and r['cwd'].endswith(g+'-2-1/app')
             args,=[r['args'] for r in map(json.loads,(mill/'argv').read_text().splitlines()) if g in r['cwd']]
-            assert args==['--allowedTools',*[f'Bash(git {x}:*)' for x in ('diff','log','show')]]
+            assert args==[*OWN,'--allowedTools',*[f'Bash(git {x}:*)' for x in ('diff','log','show')]]
             assert git(top,'show',f'tyrant/{g}:app/{title}.txt')=='look here'
         settle(half,'failed')
         assert 'half.txt' in api('goal-diff',id=half,n=1)['stat']
@@ -1229,7 +1307,7 @@ def attention(root,data):
         many,=v['inbox']
         assert (many['kind'],many['count'],v['inboxTotal'],v['inboxTasks'])==('finished-many',4,1,4)
         goal(action='add-task',id=g,title='Wait',brief='[fake:sleep:60]')
-        assert goal(action='finish',ids=many['ids'])==dict(done=3,skipped=1)
+        assert goal(action='finish',ids=many['ids'])==dict(done=3,skipped=1,unlanded=0)
         assert not api('overview')['inbox'] and goal(400,action='finish',ids=many['ids'])['error']=='Task changed. Reload the goal.'
 
 def alike(root,data):
@@ -1311,6 +1389,10 @@ def cli(root,data):
         assert tyrant('merge',g,code=1)=='Add --yes to merge without being asked.' and not (top/'a.txt').exists()
         assert 'tyrant goal merge '+g in tyrant('inbox')
         assert tyrant('merge',g,'--yes')=='Merged into main.' and (top/'a.txt').read_text()=='hello\n'
+        lost=tyrant('new','Lost','--edit','--task','Half\n[fake:write:h.txt:h][fake:fail]','--no-review','--trust-project','--with','codex','--wait',code=2,cwd=top).split()[0]
+        assert api('goal',id=lost)['goal']['trust']
+        assert tyrant('done',lost,code=1)=='1 task has work that did not land. Add --discard to delete it.'
+        assert tyrant('done',lost,'--discard')=='Done.'
         assert tyrant('done',g)=='Done.' and tyrant('list')=='No goals.' and g in tyrant('list','--all')
         # One answer for all that ask the same, as in the inbox.
         g=json.loads(tyrant('new','Ask','--task','[fake:ask]','--task','[fake:ask]','--task','Fail\n[fake:fail]','--with','codex','--with','claude:second','--json'))['id']
@@ -1573,7 +1655,7 @@ def leave(*_):
     sys.exit(1)
 
 # The longest first, so that none of them is left to run alone at the end.
-PARTS=dict(cli=cli,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,basics=basics,failures=failures,reviews=reviews,restart=restart,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
+PARTS=dict(cli=cli,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
 def main():
     args=sys.argv[1:]
     if args[:1]==['demo']:return demo(int((args[1:] or [4318])[0]))

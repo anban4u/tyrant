@@ -264,12 +264,24 @@ const changes = {
   'reject-plan': (t) => goalAction('reject-plan', { id: t.goal }),
   active: setState('active'),
   paused: setState('paused'),
-  done: setState('done'),
+  // What did not land goes with the goal, but only if the human says so.
+  done: async (t) => {
+    try {
+      await setState('done')(t);
+    } catch (e) {
+      if (!/did not land\.$/.test(e.message)) throw e;
+      if (confirm(e.message + ' Their branches will be deleted. Mark the goal done anyway?'))
+        await goalAction('state', { id: t.goal, state: 'done', discard: true });
+    }
+  },
   discard: async (t) => {
     await goalAction('discard', { id: t.goal });
     if (mode === 'goal') go('#/command');
   },
-  finish: (t) => goalAction('finish', { ids: t.ids }),
+  finish: async (t) => {
+    const { unlanded } = await goalAction('finish', { ids: t.ids });
+    if (unlanded) toast(plural(unlanded, 'goal has', 'goals have') + ' work that did not land and stayed open.');
+  },
   // More than there are, however many the human added.
   'more-tasks': (t) =>
     goalAction('update', { id: t.goal, budget: Math.min(MOST, Math.max(t.budget, t.used) + 100) }),
@@ -283,7 +295,9 @@ const changes = {
   'remove-machine': ({ name }) => goalAction('remove-machine', { name }),
 };
 const questions = {
-  cancel: (t) => (t.count > 1 ? 'Cancel these ' + t.count + ' tasks?' : 'Cancel the task “' + t.title + '”?'),
+  cancel: (t) =>
+    (t.count > 1 ? 'Cancel these ' + t.count + ' tasks?' : 'Cancel the task “' + t.title + '”?') +
+    (t.unlanded ? ' Work that did not land will be deleted.' : ''),
   'reject-plan': (t) => 'Reject all proposed tasks of “' + t.goalTitle + '”?',
   discard: (t) => 'Discard the suggested goal “' + t.goalTitle + '”?',
   'remove-machine': (t) => 'Remove “' + t.name + '”? Goals that use only this machine will wait.' +
@@ -420,6 +434,7 @@ const cards = {
         .join(' and '),
       i.write ? 'wants to edit files' : 'read-only',
       i.by && 'from ' + i.by,
+      i.trustAsked && 'asked to use the project’s own Claude settings, which is off',
     ]
       .filter(Boolean)
       .join(' · '),
@@ -438,17 +453,24 @@ const cards = {
     i.count > 1
       ? {
           pill: pill('s4', 'Failed'),
-          main: i.count + ' tasks failed the same way',
+          main: i.count + (i.unreviewed ? ' tasks could not be reviewed' : ' tasks failed the same way'),
           more: i.text,
           fold: memberList(i, 'Show the tasks'),
-          change: actButton('retry', 'Retry all ' + i.count),
+          change:
+            (i.unreviewed ? actButton('accept', 'Accept all ' + i.count + ' without review') : '') +
+            actButton('retry', 'Retry all ' + i.count),
           last: actButton('cancel', 'Cancel all ' + i.count),
         }
       : {
           pill: pill('s4', 'Failed'),
-          main: i.attempts < 3 ? 'The work could not be landed' : 'Gave up after 3 attempts',
+          main: i.unreviewed
+            ? 'The work could not be reviewed'
+            : i.attempts < 3
+              ? 'The work could not be landed'
+              : 'Gave up after 3 attempts',
           more: i.text,
-          change: actButton('retry', 'Retry'),
+          change:
+            (i.unreviewed ? actButton('accept', 'Accept without review') : '') + actButton('retry', 'Retry'),
           visit: actButton('open-task', 'Open task'),
           last: actButton('cancel', 'Cancel task'),
         },
@@ -765,6 +787,7 @@ function renderAccounts() {
     wrong = troubles(overview);
   $('addMachine').hidden = !canChange();
   $('accounts').hidden = !any && !canChange();
+  $('trouble').textContent = overview.trouble;
   $('hostsText').textContent = [
     machines.length ? plural(machines.length + 1, 'machine') : 'This computer',
     accounts.length && plural(accounts.length, 'account'),
@@ -1051,7 +1074,8 @@ function secondLine(t, closed) {
         'Running' +
         (machine ? ' on ' + machine : '') +
         ' · ' +
-        (age(t.updated) === 'now' ? 'just now' : age(t.updated))
+        (age(t.updated) === 'now' ? 'just now' : age(t.updated)) +
+        (t.quiet ? ' · No output for ' + t.quiet + 'm' : '')
       );
     }
     case 'checking':
@@ -1120,7 +1144,7 @@ function taskBody(t) {
         .map((v) =>
           actButton(
             v,
-            v === 'accept' && t.state === 'checking'
+            v === 'accept' && (t.state === 'checking' || t.unreviewed)
               ? 'Accept without ' + (t.landing ? 'check' : 'review')
               : verbNames[v],
             v === 'approve' ? 'primary' : '',
@@ -1255,6 +1279,7 @@ function renderHead() {
     g.isolate ? 'each task in its own copy' : '',
     g.write && g.check ? 'every task checked' : '',
     g.review ? 'every task reviewed' : '',
+    g.trust ? 'uses the project’s own Claude settings' : '',
     { ask: '', run: 'starts work by itself', decide: 'decides by itself', custom: 'own rules while you are away' }[
       modeOf(g)
     ],
@@ -1343,6 +1368,7 @@ const leads = {
   'task.limited': (e) => '#' + e.task + ' paused at a usage limit.',
   'task.failed': (e) => '#' + e.task + ' gave up.',
   'task.cancelled': (e) => '#' + e.task + ' cancelled.',
+  'task.ignored': (e) => '#' + e.task + ' landed.',
   note: (e) => 'Note from #' + e.task + ':',
 };
 function renderSide() {
@@ -1444,7 +1470,8 @@ listen($('taskGroups'), (b) => {
   const row = b.closest('.task');
   if (!row) return [b.closest('.groupHead'), goalTarget()];
   const t = board.tasks.find((t) => t.n === Number(row.dataset.key));
-  return [row, { ...goalTarget(), n: t.n, title: t.title, session: full?.n === t.n ? full.session : '' }];
+  const { n, title, unlanded } = t;
+  return [row, { ...goalTarget(), n, title, unlanded, session: full?.n === n ? full.session : '' }];
 });
 $('goalHead').addEventListener('click', (e) => {
   if (e.target.id !== 'briefToggle') return;
@@ -1627,18 +1654,21 @@ let repository = true,
   folderAsked = 0;
 async function checkFolder(cwd) {
   const serial = ++folderAsked;
-  if (!overview?.machines.length) return;
+  if (!overview?.machines.length && !opensLate()) return;
   try {
     const v = await api('folder', { cwd });
     if (serial === folderAsked) repository = v.repository;
   } catch {
     return;
   }
-  showAway();
+  showCopy();
 }
+/** Where agents work cannot change once they did, unless they only start to edit now. */
+const copiesFixed = () => !!edited?.started && (edited.write || edited.isolate);
+const opensLate = () => !!edited?.started && !copiesFixed();
 /** Say why an agent on another machine cannot be chosen. */
 function showAway() {
-  const apart = edited?.started ? edited.isolate : $('goalIsolate').checked;
+  const apart = copiesFixed() ? edited.isolate : $('goalIsolate').checked;
   const why = !repository
     ? 'needs a folder in a Git repository'
     : $('goalWrite').checked && !apart
@@ -1666,6 +1696,7 @@ function showMore() {
     $('goalWrite').checked && (check ? 'check: ' + check : 'no check'),
     commands ? plural(commands, 'allowed command') : 'no allowed commands',
     models.length ? joined(models) : 'default models',
+    $('goalTrust').checked && 'project’s Claude settings',
   ]
     .filter(Boolean)
     .join(' · ');
@@ -1804,10 +1835,11 @@ function openGoalDialog(goal = null, from = null) {
   $('goalWrite').checked = !!base.write;
   $('goalIsolate').checked = base.write ? base.isolate : true;
   $('goalCheck').value = base.check || '';
+  $('goalTrust').checked = !!base.trust;
   $('goalCommands').value = base.commands?.join('\n') || '';
   $('moreOptions').open = false;
-  $('isolateField').hidden = $('isolateHelp').hidden = !!goal?.started;
-  $('isolateFixed').hidden = !goal?.started;
+  $('isolateField').hidden = $('isolateHelp').hidden = copiesFixed();
+  $('isolateFixed').hidden = !copiesFixed();
   $('isolateFixed').textContent = goal?.isolate
     ? 'Each task works in its own copy (Git worktree). Work collects on the branch ' + goal.branch + '.'
     : 'All tasks work directly in the folder.';
@@ -1834,7 +1866,7 @@ $('runnerRows').onchange = () => {
   showMore();
 };
 function showCopy() {
-  $('copyField').hidden = !$('goalWrite').checked;
+  $('copyField').hidden = !$('goalWrite').checked || (opensLate() && !repository);
   showAway();
 }
 $('goalWrite').onchange = $('goalIsolate').onchange = showCopy;
@@ -1860,11 +1892,15 @@ $('goalForm').onsubmit = (e) => {
       review: $('goalReview').checked,
       check: $('goalCheck').value.trim(),
       commands: lines('goalCommands'),
+      trust: $('goalTrust').checked,
       // Rules without a name are kept, also in a copy.
       ...(modes[$('goalMode').value] || (({ decide, follow, approve }) => ({ decide, follow, approve }))(edited || copied)),
       budget: Number($('goalBudget').value),
     };
-    if (!edited?.started) data.isolate = data.write && $('goalIsolate').checked;
+    // Edits that are allowed later get copies by themselves, if the folder is in a repository.
+    if (opensLate()) {
+      if (!$('goalIsolate').checked) data.isolate = false;
+    } else if (!copiesFixed()) data.isolate = data.write && $('goalIsolate').checked;
     if (edited) {
       // Runners this dialog cannot show stay as they are, unless the rows were changed.
       if (JSON.stringify(runners) !== before) data.runners = runners;

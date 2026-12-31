@@ -3,6 +3,7 @@
 use crate::{connect::SSH, library::clip};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeSet, HashSet},
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
@@ -12,6 +13,28 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, String>;
+
+/// Whatever Claude Code would run or allow because a project says so. Some file systems ignore case.
+const SETTINGS: [&str; 3] = [
+    ":(top,glob,icase)**/.claude",
+    ":(top,glob,icase)**/.claude/**",
+    ":(top,glob,icase)**/.mcp.json",
+];
+/// Ignored files in these can be made again.
+const BUILT: [&str; 10] = [
+    "target",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "dist",
+    "build",
+    ".next",
+    ".gradle",
+    ".pytest_cache",
+    ".DS_Store",
+];
+/// How many file names a message has.
+const NAMED: usize = 5;
 
 /// These would point Git, or an agent that calls it, at another repository.
 pub const GIT_ENV: [&str; 3] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"];
@@ -113,13 +136,40 @@ fn is_ancestor(dir: &Path, old: &str, new: &str) -> bool {
 fn head(dir: &Path) -> Result<String> {
     git(dir, &["rev-parse", "HEAD"])
 }
+/// The parts of an answer to a command with `-z`.
+fn parts(list: &str) -> Vec<String> {
+    let parts = list.split('\0').filter(|f| !f.is_empty());
+    parts.map(Into::into).collect()
+}
 fn conflicts(dir: &Path) -> Vec<String> {
     let list = git(dir, &["diff", "--name-only", "--diff-filter=U", "-z"]);
-    let list = list.unwrap_or_default();
-    list.split('\0')
-        .filter(|f| !f.is_empty())
-        .map(Into::into)
-        .collect()
+    parts(&list.unwrap_or_default())
+}
+/// The first names, and how many more there are.
+fn named(all: &[String]) -> String {
+    let first = all[..all.len().min(NAMED)].join(", ");
+    match all.len().saturating_sub(NAMED) {
+        0 => first,
+        more => format!("{first} and {more} more"),
+    }
+}
+/// The files below `path`, or itself, without what can be made again.
+fn files(root: &Path, path: &str, out: &mut Vec<String>) {
+    let name = path.trim_end_matches('/');
+    if name.split('/').any(|p| p == ".git" || BUILT.contains(&p)) {
+        return;
+    }
+    let full = root.join(name);
+    if !full.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return out.push(name.into());
+    }
+    for e in fs::read_dir(full).into_iter().flatten().flatten() {
+        files(
+            root,
+            &format!("{name}/{}", e.file_name().to_string_lossy()),
+            out,
+        )
+    }
 }
 
 /// Goal ids are the start of a random UUID.
@@ -353,8 +403,28 @@ impl Trees {
             self.checkout(run, None)
         }
     }
-    /// Commit everything in the worktree of a run to its branch.
-    pub fn save(&self, run: &str, message: &str) -> Result<()> {
+    /// Exists while the worktree of a run holds work that its branch cannot, see `save`.
+    fn mark(&self, run: &str) -> PathBuf {
+        self.dir.join(format!("{run}.keep"))
+    }
+    pub fn kept(&self, run: &str) -> bool {
+        self.mark(run).exists()
+    }
+    /// Whether Claude Code would find the same settings of the project in this worktree as at the
+    /// start of the goal.
+    pub fn plain(&self, name: &str) -> bool {
+        let root = self.root(name);
+        let mut same = vec!["diff", "--quiet", "--no-ext-diff", &self.base, "--"];
+        let mut new = vec!["ls-files", "--others", "--"];
+        same.extend(SETTINGS);
+        new.extend(SETTINGS);
+        !self.base.is_empty()
+            && git(&root, &same).is_ok()
+            && git(&root, &new).is_ok_and(|list| list.is_empty())
+    }
+    /// Commit everything in the worktree of a run to its branch, except repositories in it: Git
+    /// would keep only their name. The answer are their folders, and the worktree is marked.
+    pub fn save(&self, run: &str, message: &str) -> Result<Vec<String>> {
         self.check(run)?;
         let root = self.root(run);
         let branch = self.full(run);
@@ -366,7 +436,10 @@ impl Trees {
             }
             git(&root, &["checkout", "-q", "--detach"])?;
         }
-        patient(|| git(&root, &["add", "-A"]))?;
+        let nested = self.nested(run)?;
+        if !nested.is_empty() {
+            fs::write(self.mark(run), "").map_err(|e| e.to_string())?
+        }
         if git(&root, &["diff", "--cached", "--quiet"]).is_err() {
             let mut args = identity(&root);
             args.extend(["commit", "-q", "-m", message]);
@@ -375,7 +448,73 @@ impl Trees {
         if away {
             git(&root, &["update-ref", &branch, "HEAD"])?;
         }
-        Ok(())
+        Ok(nested)
+    }
+    /// Put everything in the index but new repositories, and return where those are.
+    fn nested(&self, run: &str) -> Result<Vec<String>> {
+        let root = self.root(run);
+        let list = git(
+            &root,
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ".",
+            ],
+        )?;
+        // Only a repository is listed as a folder.
+        let mut found = parts(&list);
+        found.retain(|f| f.ends_with('/'));
+        let out = found
+            .iter()
+            .map(|f| format!(":(exclude,top,literal){}", f.trim_end_matches('/')));
+        let out: Vec<_> = out.collect();
+        let mut args = vec!["add", "-A"];
+        if !out.is_empty() {
+            args.extend(["--", "."])
+        }
+        args.extend(out.iter().map(String::as_str));
+        patient(|| git(&root, &args))?;
+        // The agent may have committed one by itself.
+        let (goal, head) = (self.full(&self.goal), "HEAD");
+        let start = git(&root, &["merge-base", &goal, head]).unwrap_or(head.into());
+        let args = ["diff", "--cached", "--raw", "-z", "--no-renames", &start];
+        for change in parts(&git(&root, &args)?).chunks(2) {
+            if let [modes, path] = change
+                && !modes.starts_with(":160000")
+                && modes.split(' ').nth(1) == Some("160000")
+            {
+                git(&root, &["update-index", "--force-remove", "--", path])?;
+                found.push(path.clone())
+            }
+        }
+        let mut found: Vec<_> = found.iter().map(|f| f.trim_end_matches('/')).collect();
+        found.sort();
+        found.dedup();
+        Ok(found.into_iter().map(Into::into).collect())
+    }
+    /// What goes when the worktree of a run goes although its work landed. Empty if nothing does.
+    pub fn lost(&self, run: &str) -> String {
+        let root = self.root(run);
+        let mut args = vec!["ls-files", "--others", "--directory", "-z"];
+        let what = if self.kept(run) {
+            "file"
+        } else {
+            args.extend(["--ignored", "--exclude-standard"]);
+            "ignored file"
+        };
+        let mut all = vec![];
+        for path in parts(&git(&root, &args).unwrap_or_default()) {
+            files(&root, &path, &mut all)
+        }
+        all.sort();
+        match all.len() {
+            0 => String::new(),
+            1 => format!("1 {what} was not kept: {}", all[0]),
+            n => format!("{n} {what}s were not kept: {}", named(&all)),
+        }
     }
     /// The merge commit that brought `commit` to the goal branch. Empty if there is none.
     fn landed_with(&self, commit: &str) -> String {
@@ -466,6 +605,24 @@ impl Trees {
                     .is_some_and(|tip| !is_ancestor(&self.repo, &tip, &goal))
             })
     }
+    /// The branches of runs with work that is not on the goal branch, each with its commit.
+    pub fn unmerged(&self) -> Result<Vec<(String, String)>> {
+        let goal = self.full(&self.goal);
+        let (merged, pattern) = (format!("--no-merged={goal}"), format!("{goal}-*"));
+        let mut args = vec!["for-each-ref", "--format=%(refname:strip=3) %(objectname)"];
+        if self.tip(&self.goal).is_some() {
+            args.push(&merged)
+        }
+        args.push(&pattern);
+        let list = git(&self.repo, &args)?;
+        let rows = list.lines().filter_map(|l| l.split_once(' '));
+        let ours = rows.filter(|(name, _)| self.check(name).is_ok());
+        Ok(ours.map(|(name, tip)| (name.into(), tip.into())).collect())
+    }
+    /// Whether this commit is on the goal branch.
+    pub fn holds(&self, commit: &str) -> bool {
+        is_ancestor(&self.repo, commit, &self.full(&self.goal))
+    }
     /// Names of the goal's worktrees and of its branches.
     pub fn list(&self) -> Result<(Vec<String>, Vec<String>)> {
         let ours = |name: &String| self.check(name).is_ok();
@@ -491,6 +648,7 @@ impl Trees {
             fs::remove_dir_all(&root).map_err(|e| format!("{path}: {e}"))?;
             let _ = remove();
         }
+        let _ = fs::remove_file(self.mark(name));
         Ok(())
     }
     pub fn drop_branch(&self, name: &str) -> Result<()> {
@@ -637,6 +795,7 @@ impl Trees {
         }
         let tip = self.tip(&self.goal).filter(|tip| *tip != self.base);
         let tip = tip.ok_or("Nothing to merge yet.")?;
+        self.spare(&tip)?;
         let mut c = command(&self.repo)?;
         c.args(identity(&self.repo));
         c.args(["merge", "--no-ff", "--no-edit", "-m", message, &tip]);
@@ -654,17 +813,61 @@ impl Trees {
         }
         Ok(tip)
     }
+    /// Refuse a merge that would replace files Git does not know. It overwrites ignored ones.
+    fn spare(&self, tip: &str) -> Result<()> {
+        let top = PathBuf::from(git(&self.repo, &["rev-parse", "--show-toplevel"])?);
+        let list = |filter: &str, range: &[&str]| {
+            let mut args = vec!["diff", "--name-only", "--no-renames", "--no-relative", "-z"];
+            args.push(filter);
+            args.extend(range);
+            git(&top, &args).map(|list| parts(&list))
+        };
+        let changed = list("--diff-filter=d", &[&format!("HEAD...{tip}")])?;
+        let changed: HashSet<_> = changed.into_iter().collect();
+        // What stands where a new file goes: something at its place, or a file instead of a folder.
+        let mut there = BTreeSet::new();
+        for path in list("--diff-filter=A", &["HEAD", tip])? {
+            if !changed.contains(&path) {
+                continue;
+            }
+            let ends = path.match_indices('/').map(|(i, _)| i);
+            for end in ends.chain([path.len()]) {
+                let Ok(meta) = top.join(&path[..end]).symlink_metadata() else {
+                    break;
+                };
+                if end == path.len() || !meta.is_dir() {
+                    there.insert(path[..end].to_owned());
+                    break;
+                }
+            }
+        }
+        let there: Vec<_> = there.iter().map(String::as_str).collect();
+        let mut lost = vec![];
+        for some in there.chunks(200) {
+            let mut args = vec!["--literal-pathspecs", "ls-files", "--others", "-z", "--"];
+            args.extend(some);
+            lost.extend(parts(&git(&top, &args)?))
+        }
+        if lost.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "These files in {} are not in Git and would be overwritten: {}. Move them first.",
+            top.display(),
+            named(&lost)
+        ))
+    }
     fn merging(&self) -> bool {
         git(&self.repo, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok()
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
-    struct Lab {
-        root: PathBuf,
-        trees: Trees,
+    pub struct Lab {
+        pub root: PathBuf,
+        pub trees: Trees,
     }
     impl Drop for Lab {
         fn drop(&mut self) {
@@ -673,7 +876,7 @@ mod tests {
     }
     impl Lab {
         /// A repository with one commit on `main`, and a goal in its folder `app`.
-        fn new() -> Self {
+        pub fn new() -> Self {
             let id = crate::agents::random_id().unwrap();
             let root = std::env::temp_dir().join(format!("tyrant-tree-{id}"));
             fs::create_dir_all(root.join("repo/app")).unwrap();
@@ -699,7 +902,7 @@ mod tests {
         fn run(&self, run: &str, file: &str, text: &str) {
             self.trees.add(run).unwrap();
             fs::write(self.trees.work(run).join(file), text).unwrap();
-            self.trees.save(run, "Work").unwrap()
+            assert!(self.trees.save(run, "Work").unwrap().is_empty())
         }
         fn land(&self, run: &str) -> String {
             match self.trees.merge(run, "Work (#1)").unwrap() {
@@ -948,6 +1151,186 @@ mod tests {
         assert!(git(&t.repo, &["rev-parse", "tyrant/other"]).is_ok());
         assert!(t.list().unwrap() == (vec![], vec![]));
         assert!(t.commit_diff("--output=x", 9).is_err());
+    }
+    #[test]
+    fn a_merge_spares_what_git_does_not_know() {
+        let lab = Lab::new();
+        let t = &lab.trees;
+        let top = lab.root.join("repo");
+        fs::write(top.join(".gitignore"), "*.env\nout\n").unwrap();
+        fs::write(top.join("was-file"), "x").unwrap();
+        fs::create_dir(top.join("was-folder")).unwrap();
+        fs::write(top.join("was-folder/a"), "x").unwrap();
+        git(&top, &["add", "-A"]).unwrap();
+        git(&top, &["commit", "-q", "-m", "More"]).unwrap();
+        let base = head(&top).unwrap();
+        let t = Trees { base, ..t.clone() };
+        t.prepare().unwrap();
+        t.add(A).unwrap();
+        let root = t.root(A);
+        for name in ["was-file", "was-folder/a"] {
+            fs::remove_file(root.join(name)).unwrap()
+        }
+        let _ = fs::remove_dir(root.join("was-folder"));
+        for name in [
+            "app/key.env",
+            "out/log",
+            "deep/er/file",
+            "was-file/b",
+            "was-folder",
+            "app/line.txt",
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "theirs").unwrap()
+        }
+        git(&root, &["add", "-A", "-f"]).unwrap();
+        t.save(A, "Work").unwrap();
+        let Merge::Made { before, after, .. } = t.merge(A, "A").unwrap() else {
+            panic!()
+        };
+        t.advance(&before, &after).unwrap();
+        let refused = |files: &str| {
+            let text = format!(
+                "These files in {} are not in Git and would be overwritten: {files}. Move them first.",
+                top.display()
+            );
+            assert_eq!(t.deliver("main", "Goal"), Err(text));
+            assert_eq!(head(&top).unwrap(), t.base)
+        };
+        fs::write(top.join("app/key.env"), "mine").unwrap();
+        refused("app/key.env");
+        // A file where a folder goes, and a folder where a file goes.
+        fs::write(top.join("deep"), "mine").unwrap();
+        fs::write(top.join("was-folder/mine"), "mine").unwrap();
+        refused("app/key.env, deep, was-folder/mine");
+        for i in 0..6 {
+            fs::write(top.join(format!("was-folder/{i}.env")), "mine").unwrap()
+        }
+        refused(
+            "app/key.env, deep, was-folder/0.env, was-folder/1.env, was-folder/2.env and 4 more",
+        );
+        assert_eq!(fs::read(top.join("app/key.env")).unwrap(), b"mine");
+        fs::remove_file(top.join("app/key.env")).unwrap();
+        fs::remove_file(top.join("deep")).unwrap();
+        for name in ["mine", "0.env", "1.env", "2.env", "3.env", "4.env", "5.env"] {
+            fs::remove_file(top.join("was-folder").join(name)).unwrap()
+        }
+        // An empty folder and files elsewhere are in nobody's way.
+        fs::create_dir_all(top.join("deep/er")).unwrap();
+        fs::write(top.join("app/other.env"), "mine").unwrap();
+        t.deliver("main", "Goal").unwrap();
+        assert_eq!(fs::read(top.join("was-folder")).unwrap(), b"theirs");
+        assert_eq!(fs::read(top.join("app/other.env")).unwrap(), b"mine");
+    }
+    #[test]
+    fn a_repository_in_the_work_is_left_out_and_kept() {
+        let lab = Lab::new();
+        let t = &lab.trees;
+        t.prepare().unwrap();
+        for (run, commit, own) in [
+            (A, false, false),
+            (B, true, false),
+            ("ab12cd34-3-1", true, true),
+        ] {
+            t.add(run).unwrap();
+            let (root, inner) = (t.root(run), t.work(run).join("in ner"));
+            fs::create_dir(&inner).unwrap();
+            git(&inner, &["init", "-q"]).unwrap();
+            fs::write(inner.join("x"), "x").unwrap();
+            fs::write(root.join("plain.txt"), "y\n").unwrap();
+            if commit {
+                git(&inner, &["add", "-A"]).unwrap();
+                let who = ["-c", "user.name=a", "-c", "user.email=a@a"];
+                git(&inner, &[&who[..], &["commit", "-qm", "x"]].concat()).unwrap();
+            }
+            if own {
+                git(&root, &["add", "-A"]).unwrap();
+                git(&root, &["commit", "-q", "-m", "Own"]).unwrap();
+            }
+            assert_eq!(t.save(run, "Work").unwrap(), ["app/in ner"], "{run}");
+            let list = git(&root, &["ls-tree", "-r", "--name-only", "HEAD"]).unwrap();
+            assert_eq!(list, "app/line.txt\nplain.txt", "{run}");
+            assert!(t.kept(run) && inner.join("x").exists());
+            assert_eq!(t.lost(run), "1 file was not kept: app/in ner/x");
+            t.drop_tree(run).unwrap();
+            assert!(!t.kept(run) && !root.exists())
+        }
+        // One that was there before is no reason.
+        let sub = format!("160000,{},vendor", t.base);
+        let root = t.root("ab12cd34");
+        git(&root, &["update-index", "--add", "--cacheinfo", &sub]).unwrap();
+        git(&root, &["commit", "-q", "-m", "Vendor"]).unwrap();
+        t.add(A).unwrap();
+        fs::write(t.root(A).join("new.txt"), "x").unwrap();
+        assert!(t.save(A, "Work").unwrap().is_empty() && !t.kept(A));
+    }
+    #[test]
+    fn settings_of_the_project_are_noticed() {
+        let lab = Lab::new();
+        let t = &lab.trees;
+        t.prepare().unwrap();
+        t.add(A).unwrap();
+        fs::write(t.work(A).join("mcp.json"), "{}").unwrap();
+        fs::write(t.work(A).join("CLAUDE.md"), "x").unwrap();
+        assert!(t.plain(A));
+        for (i, name) in [
+            ".claude/settings.json",
+            ".mcp.json",
+            "app/.mcp.json",
+            "app/.Claude/hooks/x.sh",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let run = format!("ab12cd34-{}-1", i + 2);
+            t.add(&run).unwrap();
+            assert!(t.plain(&run));
+            let path = t.root(&run).join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "{}").unwrap();
+            assert!(!t.plain(&run), "{name}");
+            t.save(&run, "Work").unwrap();
+            assert!(!t.plain(&run), "{name}");
+        }
+        // A link in place of the folder.
+        std::os::unix::fs::symlink("/tmp", t.root(A).join(".claude")).unwrap();
+        assert!(!t.plain(A) && !t.plain("ab12cd34-9-9"));
+        let none = Trees {
+            base: String::new(),
+            ..t.clone()
+        };
+        assert!(!none.plain("ab12cd34"));
+    }
+    #[test]
+    fn ignored_files_are_named_unless_they_can_be_made_again() {
+        let lab = Lab::new();
+        let t = &lab.trees;
+        t.prepare().unwrap();
+        t.add(A).unwrap();
+        let root = t.root(A);
+        fs::write(
+            root.join(".gitignore"),
+            "*.env\ntarget\nnode_modules\ncache\n.DS_Store\n",
+        )
+        .unwrap();
+        for name in ["target/x", "app/node_modules/y/z", ".DS_Store", "plain"] {
+            fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            fs::write(root.join(name), "").unwrap()
+        }
+        t.save(A, "Work").unwrap();
+        assert_eq!(t.lost(A), "");
+        fs::write(root.join("app/a.env"), "").unwrap();
+        assert_eq!(t.lost(A), "1 ignored file was not kept: app/a.env");
+        fs::create_dir_all(root.join("cache/build")).unwrap();
+        for i in 0..7 {
+            fs::write(root.join(format!("cache/{i}")), "").unwrap()
+        }
+        fs::write(root.join("cache/build/x"), "").unwrap();
+        assert_eq!(
+            t.lost(A),
+            "8 ignored files were not kept: app/a.env, cache/0, cache/1, cache/2, cache/3 and 3 more"
+        );
     }
     #[test]
     fn delivery_needs_a_clean_checkout_of_the_base() {

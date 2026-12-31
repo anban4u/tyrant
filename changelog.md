@@ -4,6 +4,12 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2026-12-31
 
+- 22:29 Fixes after an independent review: Claude workers ignore a project's hooks and
+  MCP servers unless trusted; reviews need an explicit pass; unlanded work is not
+  deleted without asking; edits turned on later get separate copies; Merge spares
+  files that are not in Git; launch errors cost no attempt; agents have a time
+  limit (`--max-hours`); private file modes; old run folders are removed. The
+  protocol between machines is now version 2.
 - 21:21 `tyrant goal`: goals from a terminal (`src/cli.rs`). Agents can suggest goals
   and tasks, which wait for the human; `help-agent` prints instructions for them.
 - 21:21 Command: machines and accounts fold into one line that shows only problems;

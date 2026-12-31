@@ -166,13 +166,21 @@ pub struct Library {
     pub live: BTreeMap<String, String>,
     pub revision: u64,
 }
+/// Make a folder that only this user can enter, or make one that exists so.
+pub fn private(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    if dir.metadata()?.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?
+    }
+    Ok(())
+}
 impl Library {
     pub fn open(dir: &Path) -> io::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        private(dir)?;
         let path = dir.join("organization.json");
         let org = match fs::read(&path) {
             Ok(data) => serde_json::from_slice(&data).map_err(|_| {

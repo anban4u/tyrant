@@ -240,6 +240,117 @@ const width = Number(process.argv[3]);
       await page.locator('.machine').filter({ hasText: 'barn' }).locator('[data-do=remove-machine]').click();
       await gone(page.locator('.machine').filter({ hasText: 'barn' }));
       assert.match(confirmed.join(), /^Remove “barn”\?/);
+      await guards();
+    }
+    // Work that did not land or was not reviewed, edits that are allowed later, and agents in trouble.
+    async function guards() {
+      const make = (title, briefs, more) =>
+        page.evaluate(
+          (data) => window.eval('goalAction')('create', data).then((v) => v.id),
+          {
+            title: title + ' ' + width,
+            brief: '',
+            cwd: 'client',
+            write: true,
+            isolate: true,
+            review: false,
+            runners: [{ agent: 'Codex', profile: '', model: '' }],
+            tasks: briefs.map((brief, i) => ({ title: 'Part ' + (i + 1), brief })),
+            ...more,
+          },
+        );
+      const visit = async (id) => {
+        await page.goto(process.argv[2] + '/#/goal/' + id);
+        await page.waitForSelector('#goalHead h1');
+      };
+      const settled = (id, ...want) =>
+        until(async () => (await api('goal', { id })).tasks.map((t) => t.state).join() === want.join());
+      const late = await make('Only look', ['plain'], { write: false, isolate: false });
+      const lost = await make('Half done', ['[fake:write:a.txt:a][fake:fail]', '[fake:write:b.txt:b][fake:fail]']);
+      const crash = await make('Nobody looked', ['[fake:reviewcrash]'], { review: true });
+      const slow = await make('Slow', ['[fake:sleep:60]'], { cwd: '.', write: false, isolate: false });
+      await settled(late, 'done');
+      await settled(lost, 'failed', 'failed');
+      await settled(crash, 'failed', 'cancelled');
+
+      // The dialog offers copies when edits are turned on after the start.
+      await visit(late);
+      await click('[data-do=settings]');
+      assert.ok(!(await page.locator('#goalIsolate').isVisible()));
+      await page.check('#goalWrite');
+      assert.ok((await page.locator('#goalIsolate').isVisible()) && (await page.isChecked('#goalIsolate')));
+      assert.ok(!(await page.locator('#isolateFixed').isVisible()));
+      await more();
+      assert.ok(!(await page.isChecked('#goalTrust')));
+      await page.check('#goalTrust');
+      await page.locator('#goalTrust').scrollIntoViewIfNeeded();
+      await targets('#goalDialog');
+      await shot('later');
+      await more();
+      assert.match(await page.innerText('#moreLine'), /project’s Claude settings$/);
+      await click('#saveGoal');
+      await page.waitForSelector('#goalDialog', { state: 'hidden' });
+      const { goal } = await api('goal', { id: late });
+      assert.deepEqual([goal.write, goal.isolate, goal.trust], [true, true, true]);
+      await page.waitForSelector('#goalHead :text("own Claude settings")');
+      await click('[data-do=settings]');
+      assert.match(await page.innerText('#isolateFixed'), /own copy .* branch tyrant\//);
+      await click('#goalDialog [data-close]');
+
+      // Outside of a repository there is nothing to copy.
+      await visit(slow);
+      await click('[data-do=settings]');
+      await page.check('#goalWrite');
+      await page.waitForSelector('#copyField', { state: 'hidden' });
+      await click('#saveGoal');
+      await page.waitForSelector('#goalDialog', { state: 'hidden' });
+      const { goal: plain } = await api('goal', { id: slow });
+      assert.deepEqual([plain.write, plain.isolate], [true, false]);
+
+      // Both questions say what is lost.
+      await visit(lost);
+      confirmed.length = 0;
+      await row(1).locator('.taskHead').click();
+      await row(1).locator('[data-do=cancel]').click();
+      await row(1).locator('.pill:text-is("Cancelled")').waitFor();
+      await click('#goalHead [data-do=done]');
+      await page.waitForSelector('#goalHead .pill:text-is("Done")');
+      assert.deepEqual(confirmed, [
+        'Cancel the task “Part 1”? Work that did not land will be deleted.',
+        '1 task has work that did not land. Their branches will be deleted. Mark the goal done anyway?',
+      ]);
+      assert.match(errors.join(), /^[^,]*status of 400[^,]*$/);
+      errors.length = 0;
+
+      await visit(slow);
+      const run = root + '/.tyrant/runs/' + slow + '-1-1';
+      await until(() => fs.existsSync(run + '/pid'));
+      const then = Date.now() / 1000 - 1530;
+      for (const name of ['out.jsonl', 'err.txt']) fs.utimesSync(run + '/' + name, then, then);
+      await row(1).locator('.line:text("No output for 25m")').waitFor();
+      await fitsIn('#goalView');
+      await shot('quiet');
+
+      await click('.crumb a');
+      const open = card('failed', crash);
+      await open.locator('.main:text-is("The work could not be reviewed")').waitFor();
+      assert.deepEqual(await open.locator('.acts button').allInnerTexts(), [
+        'Accept without review',
+        'Retry',
+        'Open task',
+        'Cancel task',
+      ]);
+      assert.ok(!(await page.locator('#trouble').isVisible()));
+      await pretend((v) => ({ ...v, trouble: 'Agents cannot start: No space left on device (os error 28)' }));
+      await page.waitForSelector('#trouble:text("No space left on device")');
+      await fitsIn('#command');
+      await targets('#command');
+      await shot('trouble');
+      await honest();
+      await page.waitForSelector('#trouble', { state: 'hidden' });
+      await open.locator('[data-do=accept]').click();
+      await gone(open);
+      await settled(crash, 'done', 'cancelled');
     }
     // One card for each matter, what goals decide by themselves, and notifications.
     async function attention() {

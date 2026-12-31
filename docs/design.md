@@ -179,6 +179,20 @@ operator manages; sessions are detail underneath it.
   is told to take the option that is easiest to undo and to report it as a note
   that starts with "Assumption:". A task budget bounds what starts without the
   human. Merging and raising the budget are never automatic.
+- **A pass must be said.** Only an explicit verdict passes a review. A reviewer
+  that gives none, or cannot run, uses up attempts of the review; after three the
+  work is `failed` for the human to judge, with its branch intact.
+- **Nothing unlanded disappears silently.** Closing a goal with unlanded branches
+  needs a confirmation, accepting work whose branch is gone is refused, and a
+  nested repository in the work fails the attempt and keeps the worktree. Run
+  folders of goals done for 30 days are removed; the database keeps the history.
+- **Projects are not trusted.** Claude Code workers get `--setting-sources user
+  --strict-mcp-config`, so hooks, permissions and MCP servers of a repository are
+  ignored. A goal can opt in, but never for reviews or for branches that change
+  those files.
+- **Failure to start is not failure.** A worker that cannot be launched returns
+  its task uncounted, and launches pause with a growing delay. An agent is
+  stopped after `--max-hours`, with TERM and then KILL to its group.
 - **Permissions stay explicit.** Workers are read-only unless the goal allows
   edits: Claude Code runs in plan mode or `acceptEdits`, Codex in the
   `read-only` or `workspace-write` sandbox, both without interactive prompts.
@@ -222,7 +236,8 @@ Security Policy, no inline script or style, bodies capped at 64 KB.
   the current reply of a managed session.
 - A peer sends its whole history snapshot each time.
 - If a worker's wrapper is killed while its agent survives, the task is tried again
-  while the first agent still works in its own copy.
+  while the first agent still works: in its own copy, or in the shared folder if
+  the goal has no copies.
 - Claude Code sessions run in plan mode. There is no approval path for them.
 - Live status for sessions Tyrant did not start is a hint: Claude's own agent
   list, and which Codex rollouts a Codex process holds open.

@@ -4,6 +4,7 @@
 use crate::{
     agents,
     goals::{Hello, Outcome, Profile},
+    library::private,
     sources,
     tree::{self, Trees},
     usage,
@@ -13,14 +14,15 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{self, BufRead, Write},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Child,
     sync::{Arc, Mutex},
     thread,
 };
 
-pub const PROTOCOL: i64 = 1;
+/// 2: workers keep the settings of a project away from Claude Code.
+pub const PROTOCOL: i64 = 2;
 /// The answer to `start` when the goal's repository belongs to another connection by now.
 pub const TAKEN: &str = "Another connection took over";
 /// One answer to `poll` stays below this many bytes of replies. The rest follows in the next one.
@@ -68,10 +70,7 @@ fn hello(home: &Path) -> Hello {
 }
 /// `tyrant host`: serve one connection until it ends. The agents stay.
 pub fn serve(data: &Path, home: &Path) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(data)?;
+    private(data)?;
     let mut host = Host::new(&data.canonicalize()?);
     let out = Arc::new(Mutex::new(io::stdout()));
     let say = |out: &Mutex<io::Stdout>, v: Value| {
@@ -223,7 +222,9 @@ impl Host {
         for (run, life) in runs.iter().zip(worker::look(&self.runs, runs)) {
             out[run] = match life {
                 Life::Unknown => json!({"state":"unknown"}),
-                Life::Running => json!({"state":"running"}),
+                Life::Running => {
+                    json!({"state":"running","quiet":worker::quiet(&self.runs.join(run))})
+                }
                 Life::Gone => {
                     // A wrapper that is only late sees this before it starts an agent.
                     let _ = fs::write(self.runs.join(run).join("stop"), "");
@@ -245,8 +246,13 @@ impl Host {
         let spec: Value = serde_json::from_slice(&spec).unwrap_or_default();
         let mut branch = None;
         if spec["kind"] == "work" && spec["write"] == true {
-            if let Err(e) = worker::rescue(&self.runs, &trees, run) {
-                end.check = Some(format!("The work could not be saved. {e}"))
+            match worker::rescue(&self.runs, &trees, run) {
+                Ok(false) => (),
+                Ok(true) => {
+                    end.fault = worker::fault(&self.runs.join(run));
+                    end.kept = trees.kept(run)
+                }
+                Err(e) => end.check = Some(format!("The work could not be saved. {e}")),
             }
             branch = trees.tip(run)
         }

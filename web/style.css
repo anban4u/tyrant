@@ -1286,6 +1286,11 @@ summary.cap {
   border-bottom: 1px solid var(--line);
   background: var(--tint);
 }
+#trouble {
+  margin: 0;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--line);
+}
 #command #dismiss {
   min-height: var(--hit);
   margin-left: auto;

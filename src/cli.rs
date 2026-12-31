@@ -35,7 +35,7 @@ Only you, not agents:
   tyrant goal cancel ID N          Cancel a task
   tyrant goal pause ID             Start no new agents
   tyrant goal resume ID            Go on, or start a goal that an agent suggested
-  tyrant goal done ID              Put the goal away
+  tyrant goal done ID [--discard]  Put the goal away. --discard deletes work that did not land
   tyrant goal merge ID [--yes]     Merge the work into your branch
 
 Options of new:
@@ -46,6 +46,8 @@ Options of new:
   --edit              Let agents edit files, in a copy per task where DIR is in a Git repository
   --check CMD         Must pass before work counts
   --allow CMD         What Claude Code may run without asking. Repeatable
+  --trust-project     Use the project's own Claude settings: hooks, permissions, MCP servers.
+                      Only for repositories you trust: they can run commands on your computer
   --agents N          Agents at once. Default 4
   --review            A second agent reviews each task. Default with two or more agents
   --no-review
@@ -242,7 +244,14 @@ const KINDS: [Kind; 18] = [
         values: &[
             "brief", "cwd", "task", "check", "allow", "agents", "with", "mode", "limit",
         ],
-        flags: &["plan", "edit", "review", "no-review", "wait"],
+        flags: &[
+            "plan",
+            "edit",
+            "review",
+            "no-review",
+            "wait",
+            "trust-project",
+        ],
         ..kind("new", "TITLE [options]", 1, 1)
     },
     Kind {
@@ -268,7 +277,10 @@ const KINDS: [Kind; 18] = [
     kind("cancel", "ID N", 2, 2),
     kind("pause", "ID", 1, 1),
     kind("resume", "ID", 1, 1),
-    kind("done", "ID", 1, 1),
+    Kind {
+        flags: &["discard"],
+        ..kind("done", "ID [--discard]", 1, 1)
+    },
     Kind {
         flags: &["yes"],
         ..kind("merge", "ID [--yes]", 1, 1)
@@ -525,6 +537,7 @@ fn new_goal(
         "maxAgents":a.count("agents")?.unwrap_or(4),"runners":runners,"check":a.get("check").unwrap_or(""),
         "commands":a.all("allow"),"decide":decide,"follow":follow,"approve":approve,
         "budget":a.count("limit")?.unwrap_or(200),"plan":a.has("plan") || tasks.is_empty(),
+        "trust":a.has("trust-project"),
         "tasks":tasks}),
     )
 }
@@ -889,6 +902,10 @@ fn show_inbox(v: &Value, look: Look) -> String {
                 if i["write"] == true {
                     facts.push("wants to edit files".into())
                 }
+                if i["trustAsked"] == true {
+                    facts
+                        .push("asked to use the project's own Claude settings, which is off".into())
+                }
                 if !s(i, "by").is_empty() {
                     facts.push(format!("from {}", s(i, "by")))
                 }
@@ -1174,7 +1191,12 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
                 "resume" => ("active", "Active."),
                 _ => ("done", "Done."),
             };
-            (act("state", json!({"state":state}))?, text.into())
+            let data = json!({"state":state,"discard":a.has("discard")});
+            let v = act("state", data).map_err(|e| match e.ends_with("did not land.") {
+                true => format!("{e} Add --discard to delete it."),
+                false => e,
+            })?;
+            (v, text.into())
         }
         "merge" => {
             let v = detail()?;
@@ -1386,7 +1408,7 @@ mod tests {
             json!({"title":"Ship","brief":"B","cwd":"/w","write":false,"review":true,"maxAgents":4,
                 "runners":[{"agent":"Codex"},{"agent":"Claude Code","profile":""},{"agent":"Claude Code","profile":"/h/.claude-work"}],
                 "check":"","commands":[],"decide":"ask","follow":"ask","approve":"ask","budget":200,
-                "plan":true,"tasks":[]})
+                "plan":true,"trust":false,"tasks":[]})
         );
         let v = make(&[
             "--with",

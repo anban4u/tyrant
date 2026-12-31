@@ -46,6 +46,7 @@ fn respond(req: Request, status: u16, mime: &str, data: impl Into<Vec<u8>>) {
         ("Cache-Control", "no-store"),
         ("X-Content-Type-Options", "nosniff"),
         ("Referrer-Policy", "no-referrer"),
+        ("Cross-Origin-Resource-Policy", "same-origin"),
         (
             "Content-Security-Policy",
             "default-src 'self'; connect-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
@@ -361,7 +362,8 @@ impl App {
             "/api/goal" => {
                 let mut v = self.goals.detail(id).map_err(|e| e.to_string())?;
                 for t in v["tasks"].as_array_mut().into_iter().flatten() {
-                    self.transcript(t)
+                    self.transcript(t);
+                    self.silence(t)
                 }
                 if let Some(changes) = self.changes(id) {
                     v["changes"] = changes
@@ -439,6 +441,20 @@ impl App {
         let id = string(task, "session");
         if away && !self.lib.read().unwrap().sessions.contains_key(id) {
             task["session"] = json!("")
+        }
+    }
+    /// Say for how many minutes a running task has been silent, if that is long.
+    fn silence(&self, task: &mut Value) {
+        if task["state"] != "running" {
+            return;
+        }
+        let run = string(task, "run");
+        let quiet = match task["runner"]["machine"].as_str() {
+            None | Some("") => crate::worker::quiet(&self.data_dir.join("runs").join(run)),
+            Some(_) => self.goals.quiet(run),
+        };
+        if quiet > 0 {
+            task["quiet"] = json!(quiet)
         }
     }
     /// What an isolated goal changed so far. Git is asked at most every five seconds, and compares
@@ -595,6 +611,7 @@ impl App {
             decide: choice(&b["decide"], "decide")?,
             follow: choice(&b["follow"], "run")?,
             approve: choice(&b["approve"], "auto")?,
+            trust: flag(&b["trust"])?,
             budget: some("budget")
                 .map(|v| {
                     let n = v.as_i64().filter(|n| (1..=10_000).contains(n));
@@ -633,6 +650,7 @@ impl App {
                     approve: e.approve.unwrap_or(false),
                     budget: e.budget.unwrap_or(200),
                     suggested: flag(&b["suggested"])?.unwrap_or(false),
+                    trust: e.trust.unwrap_or(false),
                     by: text(&b["by"], 0, 80, "Use a name of up to 80 characters")?,
                     ..Default::default()
                 };
@@ -664,7 +682,9 @@ impl App {
             }
             "update" => store.update(id, &self.edit(b)?),
             "state" => match string(b, "state") {
-                s @ ("active" | "paused" | "done") => store.set_state(id, s),
+                s @ ("active" | "paused" | "done") => {
+                    store.set_state(id, s, flag(&b["discard"])?.unwrap_or(false))
+                }
                 _ => return Err("Unknown goal state".into()),
             },
             "answer" | "retry" | "cancel" | "accept" => {
@@ -695,8 +715,10 @@ impl App {
             "finish" => {
                 let ids: Vec<String> =
                     serde_json::from_value(b["ids"].clone()).map_err(|_| "Unknown goal")?;
-                let out = store.close(&ids).map_err(|e| e.to_string())?;
-                return Ok(counted(&out));
+                let (out, unlanded) = store.close(&ids).map_err(|e| e.to_string())?;
+                let mut v = counted(&out);
+                v["unlanded"] = json!(unlanded);
+                return Ok(v);
             }
             "seen-assumptions" => store.seen_assumptions(id),
             "approve-plan" => {

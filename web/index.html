@@ -67,6 +67,7 @@
     </header>
     <section id="command" role="main" aria-label="Command" tabindex="-1" hidden>
       <div id="digest" role="status" hidden></div>
+      <p class="error" id="trouble" role="alert"></p>
       <div class="columns">
         <section id="needs" aria-labelledby="needsTitle">
           <div class="columnHead">
@@ -334,6 +335,13 @@
           </label>
           <p class="sub" id="commandsHelp">
             One per line. For Claude Code, e.g. cargo test. Codex follows its own sandbox.
+          </p>
+          <label class="check"
+            ><input type="checkbox" id="goalTrust" aria-describedby="trustHelp" /> Use this project's own
+            Claude settings (hooks, permissions, MCP servers)</label
+          >
+          <p class="sub" id="trustHelp">
+            Only for repositories you trust: they can run commands on your computer.
           </p>
           <fieldset>
             <legend>Models</legend>

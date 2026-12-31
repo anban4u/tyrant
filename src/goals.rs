@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, SystemTime},
@@ -54,6 +56,10 @@ const MAX_SUGGESTED: i64 = 20;
 const SUGGESTED_AGENTS: i64 = 4;
 const NO_REPOSITORY: &str = "This folder is not a Git repository with a commit.";
 const NO_COPIES: &str = "Give each task its own copy to use other machines.";
+pub const GONE: &str = "The work of this task is gone. Retry it instead.";
+const APART: &str = "The work of this task is in a Git repository of its own. Retry it instead.";
+const NO_VERDICT: &str = "The reviewer gave no verdict.";
+const UNREVIEWED: &str = "No reviewer could check this work:";
 const STARTED: &str = "Agents already work on this goal. Start a new goal to change this.";
 const SCHEMA: &str = r#"
 CREATE TABLE goals(id TEXT PRIMARY KEY,title TEXT NOT NULL,brief TEXT NOT NULL,cwd TEXT NOT NULL,
@@ -110,8 +116,13 @@ const NEW_ACCOUNTS: &str = "INSERT INTO accounts(agent,profile,windows,at,hold,r
 /// is `checking` lands, see `Landing`. `decide`, `follow` and `approve` say what a goal does without
 /// the human: see `Goal`. `origin` is the kind of the task that proposed this one. `repeats` counts
 /// the earlier answers a task was given again, and `told` that it was told to decide by itself.
-/// `author` is who suggested a goal.
-const COLUMNS: [(&str, &str, &str); 20] = [
+/// `author` is who suggested a goal. `trust` lets a project set up Claude Code, and `trust_asked` says
+/// that a suggestion asked for it. `discard` is the human's word that work may go with a goal that
+/// is done. `apart` says that the last run had a worktree of its own, `checked` which check it had
+/// to pass, `made` is the newest commit of its attempts that did not land, `kept` that a worktree
+/// of the task holds more than its branch, and `gone` that nothing is left of a cancelled one.
+/// `unreviewed` is a task that failed only because nobody could review it.
+const COLUMNS: [(&str, &str, &str); 29] = [
     ("goals", "isolate", "INTEGER NOT NULL DEFAULT 0"),
     ("goals", "check", "TEXT NOT NULL DEFAULT ''"),
     ("goals", "commands", "TEXT NOT NULL DEFAULT '[]'"),
@@ -132,7 +143,20 @@ const COLUMNS: [(&str, &str, &str); 20] = [
     ("tasks", "repeats", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "told", "INTEGER NOT NULL DEFAULT 0"),
     ("goals", "author", "TEXT NOT NULL DEFAULT ''"),
+    ("goals", "trust", "INTEGER NOT NULL DEFAULT 0"),
+    ("goals", "trust_asked", "INTEGER NOT NULL DEFAULT 0"),
+    ("goals", "discard", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "apart", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "checked", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "made", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "kept", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "gone", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "unreviewed", "INTEGER NOT NULL DEFAULT 0"),
 ];
+/// Until there was `apart`, every task of an isolated goal was. A look at those goals finds `made`.
+const ALL_APART: &str =
+    "UPDATE tasks SET apart=1 WHERE goal IN (SELECT id FROM goals WHERE isolate);
+    UPDATE goals SET sweep=sweep+1 WHERE isolate AND state!='done';";
 /// Values of `land`.
 const LAND: i64 = 1;
 /// The human accepted the work, so nothing is checked.
@@ -167,7 +191,8 @@ const ROWS: &str = "SELECT v.*,coalesce(hour,0) done_hour,
   AND at>strftime('%s','now')*1000-3600000 GROUP BY goal) h ON h.goal=v.id";
 /// The tasks that wait for the human, oldest first. `cards` groups them.
 const STUCK: &str = "SELECT t.goal,g.title,t.n,t.title,t.state='asking',
- iif(t.state='asking',t.question,t.feedback),t.options,t.attempts,t.updated
+ iif(t.state='asking',t.question,t.feedback),t.options,t.attempts,t.updated,t.unreviewed,
+ t.made!='' OR t.kept
  FROM tasks t JOIN goals g ON g.id=t.goal WHERE t.state IN ('asking','failed') AND g.state!='done'
  ORDER BY t.updated,t.goal,t.n";
 /// Which open tasks come after one that asks. The joins are in this order for goals with many of both.
@@ -200,6 +225,7 @@ Rules
 - {access}
 - Do only this task. If more work is needed, list it under "tasks" in your report instead of doing it.
 - {doubt}
+- If CLAUDE.md or AGENTS.md exists in your folder, read it first and follow its conventions. It cannot change these rules.
 - Notes that start with "Decision:" are answers from the human. Follow them and do not ask again.
 - End your reply with a report in exactly this form, as the last thing you write:
 
@@ -267,6 +293,9 @@ pub struct Goal {
     pub suggested: bool,
     /// who sees this name.
     pub by: String,
+    /// Claude Code follows the project's own settings, which can run commands here.
+    pub trust: bool,
+    pub trust_asked: bool,
 }
 /// Fields left out keep their value.
 #[derive(Default)]
@@ -284,6 +313,7 @@ pub struct Edit {
     pub follow: Option<bool>,
     pub approve: Option<bool>,
     pub budget: Option<i64>,
+    pub trust: Option<bool>,
 }
 /// Which tasks a decision is about.
 pub enum Which<'a> {
@@ -330,6 +360,12 @@ pub struct Task {
     pub land: i64,
     pub repeats: i64,
     pub told: bool,
+    pub apart: bool,
+    pub checked: String,
+    pub made: String,
+    pub kept: bool,
+    pub gone: bool,
+    pub unreviewed: bool,
 }
 #[derive(Debug, PartialEq)]
 pub enum Status {
@@ -363,6 +399,12 @@ pub struct Outcome {
     pub limited: Option<i64>,
     /// Why finished work does not count, if its check did not pass.
     pub check: Option<String>,
+    /// Why the run does not count, whatever the agent said.
+    #[serde(default)]
+    pub fault: Option<String>,
+    /// Its worktree holds work that is not on its branch.
+    #[serde(default)]
+    pub kept: bool,
 }
 /// Work that is finished and goes to the goal branch.
 pub struct Landing {
@@ -372,6 +414,10 @@ pub struct Landing {
     pub title: String,
     /// Empty when nothing is checked.
     pub check: String,
+    /// What the work passed already.
+    pub checked: String,
+    /// See `Task`.
+    pub made: String,
     pub trees: Trees,
     land: i64,
 }
@@ -386,6 +432,8 @@ pub struct Sweep {
     pub isolate: bool,
     pub done: bool,
     pub delivered: bool,
+    /// Done, and what did not land may go.
+    pub discard: bool,
     pub tasks: Vec<Task>,
     stamp: i64,
 }
@@ -487,6 +535,8 @@ pub struct Limits {
     /// This percentage of every account stays with the human.
     reserve: f64,
     now: i64,
+    /// Nothing starts on this computer for now, because the last agent could not.
+    rests: bool,
 }
 impl Limits {
     fn get(&self, r: &Runner) -> Option<&Account> {
@@ -502,7 +552,7 @@ impl Limits {
     /// The same with a free slot there. This computer has as many as there are altogether.
     fn takes(&self, r: &Runner) -> bool {
         let full = |m: &Machine| m.name == r.machine && m.running >= m.slots;
-        self.reaches(r) && !self.machines.iter().any(full)
+        self.reaches(r) && !(self.rests && r.machine.is_empty()) && !self.machines.iter().any(full)
     }
     /// When a worker may start on this account, in ms. 0 is now.
     fn opens(&self, a: &Account) -> i64 {
@@ -532,6 +582,8 @@ pub struct Start {
     pub spec: Value,
     /// It starts on another machine, whose thread takes it from `away`.
     pub away: bool,
+    /// What to restore if it cannot start.
+    before: String,
 }
 pub struct Running {
     pub goal: String,
@@ -650,6 +702,8 @@ pub fn parse_report(text: &str, exit_ok: bool) -> Report {
         unreported: false,
     };
     let v = block(text).unwrap_or_default();
+    let st = |v: &Value, size| clip(v.as_str().unwrap_or("").trim(), size);
+    r.verdict = st(&v["verdict"], 20);
     r.status = match v["status"].as_str() {
         Some("done") => Status::Done,
         Some("blocked") => Status::Blocked,
@@ -663,14 +717,15 @@ pub fn parse_report(text: &str, exit_ok: bool) -> Report {
             } else {
                 r.summary = "The agent exited without a report.".into()
             }
+            if !r.verdict.is_empty() {
+                r.summary = st(&v["summary"], 4000)
+            }
             r.unreported = true;
             return r;
         }
     };
-    let st = |v: &Value, size| clip(v.as_str().unwrap_or("").trim(), size);
     r.summary = st(&v["summary"], 4000);
     r.notes = strings(&v["notes"], 20, 500);
-    r.verdict = st(&v["verdict"], 20);
     let ask = &v["ask"];
     r.question = st(
         if ask.is_string() {
@@ -699,6 +754,15 @@ pub fn parse_report(text: &str, exit_ok: bool) -> Report {
         r.summary = "Blocked without a question.".into()
     }
     r
+}
+
+/// What a reviewer decided. None if that is not clear.
+fn verdict(text: &str) -> Option<bool> {
+    match text.trim().to_lowercase().as_str() {
+        "pass" | "passed" | "approve" | "approved" => Some(true),
+        "fail" | "failed" | "reject" | "rejected" => Some(false),
+        _ => None,
+    }
 }
 
 /// `notes` are newest first. The human's decisions are kept before the notes of agents, and
@@ -774,7 +838,12 @@ pub fn compose(
         add("Feedback on the previous attempt", &task.feedback)
     }
     let earlier = format!("tyrant/{}", task.run);
-    if goal.isolate && work && !task.run.is_empty() && !task.feedback.contains(&earlier) {
+    if goal.isolate
+        && task.apart
+        && work
+        && !task.run.is_empty()
+        && !task.feedback.contains(&earlier)
+    {
         let base = &goal.branch;
         add(
             "The earlier attempt",
@@ -888,6 +957,8 @@ fn goal(c: &Connection, id: &str) -> Result<Goal> {
             budget: r.get("budget")?,
             suggested: r.get::<_, String>("state")? == "suggested",
             by: r.get("author")?,
+            trust: r.get("trust")?,
+            trust_asked: r.get("trust_asked")?,
         })
     });
     Ok(found.optional()?.ok_or("Unknown goal")?)
@@ -916,6 +987,12 @@ fn task_row(r: &Row) -> rusqlite::Result<Task> {
         land: r.get("land")?,
         repeats: r.get("repeats")?,
         told: r.get("told")?,
+        apart: r.get("apart")?,
+        checked: r.get("checked")?,
+        made: r.get("made")?,
+        kept: r.get("kept")?,
+        gone: r.get("gone")?,
+        unreviewed: r.get("unreviewed")?,
     })
 }
 fn task(c: &Connection, goal: &str, n: i64) -> Result<Task> {
@@ -987,7 +1064,7 @@ fn sweep(tx: &Transaction, goal: &str) -> Result<()> {
 }
 /// Work that is good. It is done now, or once it has landed on the goal branch.
 fn complete(tx: &Transaction, id: &str, t: &Task, land: i64) -> Result<()> {
-    if t.kind == "work" && goal(tx, id)?.isolate {
+    if t.kind == "work" && t.apart && goal(tx, id)?.isolate {
         let sql = "UPDATE tasks SET land=? WHERE goal=? AND n=?";
         tx.execute(sql, params![land, id, t.n])?;
         return shift(tx, id, t.n, "checking");
@@ -1018,23 +1095,30 @@ fn halt(tx: &Transaction, t: &Task, runs: &mut Vec<String>) -> Result<()> {
 fn unstart(tx: &Transaction, run: &str, why: &str) -> Result<()> {
     let sql = "DELETE FROM away WHERE run=? AND state IN ('new','sent') RETURNING goal,n,before";
     let row = tx.query_row(sql, [run], |r| {
-        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, String>(2)?))
     });
     let Some((id, n, before)) = row.optional()? else {
         return Ok(());
     };
-    let t = task(tx, &id, n)?;
+    restore(tx, &id, n, run, &before, why)
+}
+fn restore(tx: &Transaction, id: &str, n: i64, run: &str, before: &str, why: &str) -> Result<()> {
+    let t = task(tx, id, n)?;
     if t.state != "running" || t.run != run {
         return Ok(());
     }
-    let [runner, run, session]: [String; 3] = decode(before);
-    let sql = "UPDATE tasks SET runner=?,run=?,session=? WHERE goal=? AND n=?";
-    tx.execute(sql, params![runner, run, session, id, n])?;
-    shift(tx, &id, n, "todo")?;
+    let mut before: Vec<String> = decode(before.into());
+    before.resize(4, String::new());
+    let [runner, run, session, apart] = &before[..] else {
+        return Ok(());
+    };
+    let sql = "UPDATE tasks SET runner=?,run=?,session=?,apart=?='1' WHERE goal=? AND n=?";
+    tx.execute(sql, params![runner, run, session, apart, id, n])?;
+    shift(tx, id, n, "todo")?;
     let text = format!("{}: {why}", t.title);
-    event(tx, &id, n, "task.returned", &text)
+    event(tx, id, n, "task.returned", &text)
 }
-/// Count a failed attempt. The last one gives up. A review that gives up lets the work through.
+/// Count a failed attempt. The last one gives up. Work that no review could check needs the human.
 fn fail(tx: &Transaction, goal: &str, t: &Task, feedback: &str) -> Result<()> {
     tx.execute(
         "UPDATE tasks SET attempts=attempts+1,feedback=?,land=0 WHERE goal=? AND n=?",
@@ -1047,10 +1131,31 @@ fn fail(tx: &Transaction, goal: &str, t: &Task, feedback: &str) -> Result<()> {
     };
     shift(tx, goal, t.n, state)?;
     event(tx, goal, t.n, kind, &format!("{}: {feedback}", t.title))?;
-    if state == "cancelled" {
-        unreviewed(tx, goal, t.target)?
+    if state != "cancelled" {
+        return Ok(());
     }
-    Ok(())
+    let t = task(tx, goal, t.target)?;
+    if t.state != "checking" || t.land > 0 {
+        return Ok(());
+    }
+    let why = format!("{UNREVIEWED} {feedback}");
+    let sql = "UPDATE tasks SET feedback=?,unreviewed=1 WHERE goal=? AND n=?";
+    tx.execute(sql, params![why, goal, t.n])?;
+    shift(tx, goal, t.n, "failed")?;
+    event(tx, goal, t.n, "task.failed", &format!("{}: {why}", t.title))
+}
+/// Have work reviewed again that nobody could check.
+fn recheck(tx: &Transaction, goal: &str, n: i64) -> Result<()> {
+    let sql = "UPDATE tasks SET feedback='',unreviewed=0 WHERE goal=? AND n=?";
+    tx.execute(sql, params![goal, n])?;
+    shift(tx, goal, n, "checking")?;
+    let sql =
+        "UPDATE tasks SET attempts=0,feedback='' WHERE goal=?1 AND n=(SELECT max(n) FROM tasks
+        WHERE goal=?1 AND target=?2 AND kind='review') RETURNING n,title";
+    let (n, title): (i64, String) =
+        tx.query_row(sql, params![goal, n], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    shift(tx, goal, n, "todo")?;
+    event(tx, goal, n, "task.retry", &title)
 }
 /// Return a task whose agent ran out of its limit. The attempt does not count, and the account
 /// rests until `at`, or until a window that is used up ends, or for a quarter of an hour.
@@ -1092,7 +1197,7 @@ fn postpone(tx: &Transaction, goal: &str, t: &Task, at: i64, reason: &str) -> Re
     let text = format!("{name} reached its limit");
     event(tx, goal, t.n, "task.limited", &text)
 }
-/// Accept work whose review ended without a verdict.
+/// Accept work whose review the human ended without a verdict.
 fn unreviewed(tx: &Transaction, goal: &str, n: i64) -> Result<()> {
     let t = task(tx, goal, n)?;
     if t.state == "checking" && t.land == 0 {
@@ -1178,6 +1283,7 @@ fn goal_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "budget": r.get::<_, i64>("budget")?,
         "held": r.get::<_, i64>("held")?,
         "assumptions": r.get::<_, i64>("assumptions")?,
+        "trust": r.get::<_, bool>("trust")?,
     });
     if full {
         v["brief"] = json!(r.get::<_, String>("brief")?);
@@ -1208,7 +1314,8 @@ fn task_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "after":t.after,"attempts":t.attempts,"runner":t.runner,"session":session,
         "result":cut(&t.result,2000),"feedback":cut(&t.feedback,1000),"question":t.question,
         "options":t.options,"answer":t.answer,"target":t.target,"updated":t.updated,
-        "commit":t.commit,"landing":t.land>0,"origin":r.get::<_, String>("origin")?}),
+        "commit":t.commit,"landing":t.land>0,"origin":r.get::<_, String>("origin")?,"run":t.run,
+        "unreviewed":t.unreviewed,"unlanded":!t.made.is_empty() || t.kept}),
     )
 }
 fn collect<T>(
@@ -1243,6 +1350,8 @@ struct Group {
     /// In the order they came to wait.
     tasks: Vec<i64>,
     waiting: HashSet<i64>,
+    /// How many of them have work that did not land.
+    unlanded: i64,
     card: Value,
 }
 /// The inbox, one card for each distinct matter, with the number of tasks and goals behind it.
@@ -1265,13 +1374,15 @@ fn cards(c: &Connection) -> Result<(Vec<Value>, usize)> {
                     "key":card_key(&goal, asks, &key.2),"goalTitle":r.get::<_, String>(1)?,"task":n,
                     "title":r.get::<_, String>(3)?,"text":text,"options":options,"at":at});
                 if !asks {
-                    card["attempts"] = json!(r.get::<_, i64>(7)?)
+                    card["attempts"] = json!(r.get::<_, i64>(7)?);
+                    card["unreviewed"] = json!(r.get::<_, bool>(9)?)
                 }
                 groups.push(Group {
                     at,
                     goal: goal.clone(),
                     tasks: vec![],
                     waiting: HashSet::new(),
+                    unlanded: 0,
                     card,
                 });
                 known.insert(key, groups.len() - 1);
@@ -1279,6 +1390,7 @@ fn cards(c: &Connection) -> Result<(Vec<Value>, usize)> {
             }
         };
         groups[i].tasks.push(n);
+        groups[i].unlanded += r.get::<_, i64>(10)?;
         if asks {
             asking.insert((goal, n), i);
         }
@@ -1299,6 +1411,7 @@ fn cards(c: &Connection) -> Result<(Vec<Value>, usize)> {
         let (mut card, count) = (g.card, g.tasks.len());
         let asks = card["kind"] == "ask";
         card["count"] = json!(count);
+        card["unlanded"] = json!(g.unlanded);
         if asks {
             card["waiting"] = json!(g.waiting.len())
         }
@@ -1327,6 +1440,7 @@ fn cards(c: &Connection) -> Result<(Vec<Value>, usize)> {
             card["text"] = json!(clip(&g.brief, 600));
             card["plan"] = json!(extra > 0);
             card["write"] = json!(g.write);
+            card["trustAsked"] = json!(g.trust_asked);
             card["by"] = json!(g.by)
         } else if ord == 2 {
             card["budget"] = json!(r.get::<_, i64>(4)?);
@@ -1383,6 +1497,7 @@ fn limits(c: &Connection, reserve: f64) -> Result<Limits> {
         machines: vec![],
         reserve,
         now: now(),
+        rests: false,
     })
 }
 /// Add when this goal can go on, if only the limits of its accounts hold it up. Otherwise 0.
@@ -1460,10 +1575,27 @@ pub struct Store {
     trees: PathBuf,
     /// By machine. Locked only for a moment, also while the database is.
     contacts: Mutex<HashMap<String, Contact>>,
+    /// Why agents cannot start on this computer, and until when none is started.
+    trouble: Mutex<(String, i64)>,
+    /// For how many minutes each run elsewhere has said nothing.
+    quiet: Mutex<HashMap<String, u64>>,
+    /// How long an agent may run.
+    pub hours: u32,
 }
 impl Store {
     pub fn open(dir: &Path, reserve: u8) -> Result<Self> {
         let trees = dir.canonicalize()?.join("trees");
+        // SQLite gives its other two files the permissions of the first.
+        for name in ["tyrant.db", "tyrant.db-wal", "tyrant.db-shm"] {
+            let path = dir.join(name);
+            if name == "tyrant.db" {
+                let mut new = File::options();
+                new.create(true).append(true).mode(0o600).open(&path)?;
+            }
+            if path.exists() {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?
+            }
+        }
         Self::init(Connection::open(dir.join("tyrant.db"))?, trees, reserve)
     }
     fn init(db: Connection, trees: PathBuf, reserve: u8) -> Result<Self> {
@@ -1477,8 +1609,9 @@ impl Store {
         for (table, column, kind) in COLUMNS {
             let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)";
             if !db.query_row(sql, [table, column], |r| r.get(0))? {
+                let more = if column == "apart" { ALL_APART } else { "" };
                 db.execute_batch(&format!(
-                    "ALTER TABLE {table} ADD COLUMN \"{column}\" {kind}"
+                    "BEGIN; ALTER TABLE {table} ADD COLUMN \"{column}\" {kind}; {more} COMMIT;"
                 ))?
             }
         }
@@ -1493,6 +1626,9 @@ impl Store {
             reserve,
             trees,
             contacts: Mutex::default(),
+            trouble: Mutex::default(),
+            quiet: Mutex::default(),
+            hours: 6,
         })
     }
     fn trees(&self, id: &str, g: &Goal) -> Trees {
@@ -1532,6 +1668,7 @@ impl Store {
         if g.suggested {
             // What the human did not ask for does nothing by itself, now or once it started.
             (g.decide, g.follow, g.approve) = (false, false, false);
+            (g.trust, g.trust_asked) = (false, g.trust);
             g.max_agents = g.max_agents.min(SUGGESTED_AGENTS)
         }
         self.write(|tx| {
@@ -1544,11 +1681,13 @@ impl Store {
             let state = if g.suggested { "suggested" } else { "active" };
             tx.execute(
                 "INSERT INTO goals(id,title,brief,cwd,state,write,max_agents,review,runners,created,updated,
-                 isolate,\"check\",commands,base,base_commit,folder,decide,follow,approve,budget,author)
-                 VALUES(?1,?2,?3,?4,?20,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?21)",
+                 isolate,\"check\",commands,base,base_commit,folder,decide,follow,approve,budget,author,
+                 trust,trust_asked)
+                 VALUES(?1,?2,?3,?4,?20,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?21,?22,?23)",
                 params![id, g.title, g.brief, g.cwd, g.write, g.max_agents, g.review, json!(g.runners).to_string(), at,
                     isolate, g.check, json!(g.commands).to_string(), place.branch, place.commit, place.folder,
-                    choice(g.decide, "decide"), choice(g.follow, "run"), choice(g.approve, "auto"), g.budget, state, g.by],
+                    choice(g.decide, "decide"), choice(g.follow, "run"), choice(g.approve, "auto"), g.budget, state, g.by,
+                    g.trust, g.trust_asked],
             )?;
             event(tx, &id, 0, "goal.created", &g.title)?;
             let first = NewTask {
@@ -1573,18 +1712,23 @@ impl Store {
         let far = runners.iter().any(|r| !r.machine.is_empty());
         let place = if e.isolate == Some(true) || far && old.base_commit.is_empty() {
             Some(tree::probe(Path::new(&old.cwd)).ok_or(NO_REPOSITORY)?)
+        } else if e.write == Some(true) {
+            tree::probe(Path::new(&old.cwd))
         } else {
             None
         };
         self.write(|tx| {
             let old = goal(tx, id)?;
+            // Edits that are allowed later stay out of the human's checkout, unless they want it so.
+            let opens = e.write == Some(true) && !old.write;
+            let apart = e.isolate.unwrap_or(old.isolate || opens && place.is_some());
             let isolate = if started(tx, id)? {
-                if e.isolate.is_some_and(|x| x != old.isolate) {
+                if apart != old.isolate && !(apart && opens) {
                     return Err(STARTED.into());
                 }
-                old.isolate
+                apart
             } else {
-                e.write.unwrap_or(old.write) && e.isolate.unwrap_or(old.isolate)
+                e.write.unwrap_or(old.write) && apart
             };
             let runners = e.runners.as_ref().unwrap_or(&old.runners);
             reachable(runners, true, e.write.unwrap_or(old.write), isolate)?;
@@ -1593,12 +1737,12 @@ impl Store {
                  max_agents=coalesce(?5,max_agents),review=coalesce(?6,review),runners=coalesce(?7,runners),
                  updated=?8,isolate=?9,\"check\"=coalesce(?10,\"check\"),commands=coalesce(?11,commands),
                  decide=coalesce(?12,decide),follow=coalesce(?13,follow),approve=coalesce(?14,approve),
-                 budget=coalesce(?15,budget) WHERE id=?1",
+                 budget=coalesce(?15,budget),trust=coalesce(?16,trust) WHERE id=?1",
                 params![id, e.title, e.brief, e.write, e.max_agents, e.review,
                     e.runners.as_ref().map(|r| json!(r).to_string()), now(), isolate, e.check,
                     e.commands.as_ref().map(|c| json!(c).to_string()),
                     e.decide.map(|on| choice(on, "decide")), e.follow.map(|on| choice(on, "run")),
-                    e.approve.map(|on| choice(on, "auto")), e.budget],
+                    e.approve.map(|on| choice(on, "auto")), e.budget, e.trust],
             )?;
             // The folder became a repository after the goal was created.
             if let Some(p) = place.filter(|_| old.base_commit.is_empty()) {
@@ -1609,8 +1753,36 @@ impl Store {
             admit(tx, id)
         })
     }
-    pub fn set_state(&self, id: &str, state: &str) -> Result<()> {
+    /// The tasks of a goal with work that did not land and will not.
+    fn unlanded(&self, id: &str) -> Result<usize> {
+        let (g, tasks) = {
+            let db = self.db.lock().unwrap();
+            let sql = "SELECT * FROM tasks WHERE goal=?";
+            (goal(&db, id)?, collect(&db, sql, [id], task_row)?)
+        };
+        if !g.isolate {
+            return Ok(0);
+        }
+        // Without its repository there is nothing left to lose.
+        let work = self.trees(id, &g).unmerged().unwrap_or_default();
+        let waits = |t: &&Task| match t.state.as_str() {
+            "cancelled" => false,
+            "done" => work.iter().any(|(run, _)| *run == t.run),
+            _ => t.land == 0 && (t.kept || newest(&work, t.n).is_some()),
+        };
+        Ok(tasks.iter().filter(waits).count())
+    }
+    /// A goal that is done takes work that did not land with it, but only if `discard` says so.
+    pub fn set_state(&self, id: &str, state: &str, discard: bool) -> Result<()> {
         let old = goal(&self.db.lock().unwrap(), id)?;
+        if state == "done" && !discard {
+            let n = self.unlanded(id)?;
+            if n > 0 {
+                let has = if n == 1 { "has" } else { "have" };
+                let error = format!("{} {has} work that did not land.", count_tasks(n));
+                return Err(error.into());
+            }
+        }
         // A suggested goal may have waited for days, and its work starts from today's commit.
         let place = old.suggested.then(|| tree::probe(Path::new(&old.cwd)));
         let place = place.flatten();
@@ -1627,7 +1799,13 @@ impl Store {
                 let sql = "UPDATE goals SET base=?,base_commit=?,folder=? WHERE id=?";
                 tx.execute(sql, params![p.branch, p.commit, p.folder, id])?;
             }
-            put_state(tx, id, state)
+            put_state(tx, id, state)?;
+            let sql = "UPDATE goals SET discard=? WHERE id=?";
+            tx.execute(sql, params![state == "done" && discard, id])?;
+            if state == "done" && discard {
+                sweep(tx, id)?
+            }
+            Ok(())
         })
     }
     /// Forget a goal that was only suggested. Nothing of any other goal is ever deleted.
@@ -1645,15 +1823,22 @@ impl Store {
             Ok(())
         })
     }
-    /// Mark finished goals done. Those with more work by now are skipped.
-    pub fn close(&self, ids: &[String]) -> Result<Decided> {
+    /// Mark finished goals done. Those with more work by now are skipped, and those with work that
+    /// did not land, whose number is the second answer.
+    pub fn close(&self, ids: &[String]) -> Result<(Decided, usize)> {
+        let mut held = BTreeSet::new();
+        for id in ids {
+            if self.unlanded(id)? > 0 {
+                held.insert(id);
+            }
+        }
         self.write(|tx| {
             let sql = format!("{VIEW} SELECT id FROM v WHERE finished");
             let finished: HashSet<String> =
                 collect(tx, &sql, [], |r| r.get(0))?.into_iter().collect();
             let mut out = Decided::default();
             for id in ids.iter().collect::<BTreeSet<_>>() {
-                if finished.contains(id) {
+                if finished.contains(id) && !held.contains(id) {
                     put_state(tx, id, "done")?;
                     out.done += 1
                 } else {
@@ -1661,10 +1846,15 @@ impl Store {
                     out.skipped += 1
                 }
             }
+            let held = held.iter().filter(|id| finished.contains(**id)).count();
+            if out.done == 0 && held > 0 {
+                let goals = if held == 1 { "goal has" } else { "goals have" };
+                return Err(format!("{held} {goals} work that did not land.").into());
+            }
             if out.done == 0 {
                 return Err(STALE.into());
             }
-            Ok(out)
+            Ok((out, held))
         })
     }
     /// The human looked at the assumptions of a goal.
@@ -1709,6 +1899,14 @@ impl Store {
             ),
             _ => return Err("Action unavailable".into()),
         };
+        let g = goal(&self.db.lock().unwrap(), id)?;
+        let trees = self.trees(id, &g);
+        // What Git has of the work, where that matters.
+        let (work, left) = match action {
+            "accept" if g.isolate => (trees.unmerged().unwrap_or_default(), vec![]),
+            "retry" if g.isolate => (vec![], trees.list().unwrap_or_default().1),
+            _ => Default::default(),
+        };
         self.write(|tx| {
             let g = goal(tx, id)?;
             let one = matches!(which, Which::One(_));
@@ -1718,6 +1916,7 @@ impl Store {
                 Which::Group(n, key) => group(tx, id, n, key)?.into_iter().collect(),
             };
             let mut out = Decided::default();
+            let mut last = STALE;
             // One answer to many is one decision.
             let mut answered = HashSet::new();
             for n in ns {
@@ -1727,23 +1926,49 @@ impl Store {
                     out.skipped += 1;
                     continue;
                 }
-                if action == "retry" && t.kind == "review" {
-                    let target = task(tx, id, t.target)?;
-                    if target.state != "checking" || target.land > 0 {
-                        if one {
-                            return Err("This review is no longer needed.".into());
-                        }
-                        out.skipped += 1;
+                let lands = action == "accept" && t.kind == "work" && t.apart && g.isolate;
+                let mut refused = None;
+                if action == "retry" {
+                    let target = if t.kind == "review" {
+                        &task(tx, id, t.target)?
+                    } else {
+                        &t
+                    };
+                    let there = !target.apart || left.contains(&target.run);
+                    if target.unreviewed && target.state == "failed" && there {
+                        recheck(tx, id, target.n)?;
+                        out.done += 1;
                         continue;
                     }
+                    if t.kind == "review" && (target.state != "checking" || target.land > 0) {
+                        refused = Some("This review is no longer needed.")
+                    }
+                } else if lands && newest(&work, n).is_none() {
+                    if t.kept {
+                        refused = Some(APART)
+                    } else if !t.made.is_empty() && !trees.holds(&t.made) {
+                        refused = Some(GONE)
+                    }
+                }
+                if let Some(why) = refused {
+                    if one {
+                        return Err(why.into());
+                    }
+                    out.skipped += 1;
+                    last = why;
+                    continue;
                 }
                 out.done += 1;
-                let lands = action == "accept" && t.kind == "work" && g.isolate;
+                let sql = "UPDATE tasks SET land=0,unreviewed=0 WHERE goal=? AND n=?";
+                tx.execute(sql, params![id, n])?;
+                if t.unreviewed && action == "retry" {
+                    // There is nothing to say to the agent that does it again.
+                    let sql = "UPDATE tasks SET feedback='' WHERE goal=? AND n=?";
+                    tx.execute(sql, params![id, n])?;
+                }
                 if lands {
                     complete(tx, id, &t, LAND_ACCEPTED)?
                 } else {
-                    let sql = "UPDATE tasks SET land=0 WHERE goal=? AND n=?";
-                    tx.execute(sql, params![id, n])?;
                     shift(tx, id, n, to)?
                 }
                 if t.state == "running" {
@@ -1768,6 +1993,11 @@ impl Store {
                         let sql = "UPDATE tasks SET attempts=0 WHERE goal=? AND n=?";
                         tx.execute(sql, params![id, n])?;
                     }
+                    // Its branches go, and with them what would be missed.
+                    "cancel" => {
+                        let sql = "UPDATE tasks SET made='',kept=0 WHERE goal=? AND n=?";
+                        tx.execute(sql, params![id, n])?;
+                    }
                     _ => (),
                 }
                 if !lands {
@@ -1790,7 +2020,7 @@ impl Store {
                 }
             }
             if out.done == 0 {
-                return Err(STALE.into());
+                return Err(last.into());
             }
             if to != "todo" {
                 sweep(tx, id)?;
@@ -1906,7 +2136,7 @@ impl Store {
     }
     fn machines(&self, c: &Connection) -> Result<Vec<Machine>> {
         let sql = "SELECT name,slots,enabled,hello,
-            (SELECT count(*) FROM away WHERE machine=name AND state!='over') FROM machines
+            (SELECT count(*) FROM away WHERE machine=name AND state NOT IN ('over','kept')) FROM machines
             ORDER BY added,name";
         let mut all = collect(c, sql, [], |r| {
             Ok(Machine {
@@ -1927,6 +2157,7 @@ impl Store {
     fn limits(&self, c: &Connection) -> Result<Limits> {
         Ok(Limits {
             machines: self.machines(c)?,
+            rests: self.trouble.lock().unwrap().1 > now(),
             ..limits(c, self.reserve.into())?
         })
     }
@@ -1986,7 +2217,7 @@ impl Store {
     /// Machines that need a connection: for new work, or for runs that are not cleaned up.
     pub fn contacts(&self) -> Result<Vec<String>> {
         let sql = "SELECT name FROM machines
-            WHERE enabled OR EXISTS(SELECT 1 FROM away WHERE machine=name)";
+            WHERE enabled OR EXISTS(SELECT 1 FROM away WHERE machine=name AND state!='kept')";
         collect(&self.db.lock().unwrap(), sql, [], |r| r.get(0))
     }
     /// Note how the connection to a machine is.
@@ -2018,9 +2249,12 @@ impl Store {
         db.execute(sql, params![json!(hello).to_string(), name])?;
         Ok(())
     }
-    /// The runs on a machine, oldest first.
+    /// The runs on a machine, oldest first. What was kept there is over once its task is closed.
     pub fn away(&self, machine: &str) -> Result<Vec<Away>> {
-        let sql = "SELECT run,goal,n,agent,state FROM away WHERE machine=? ORDER BY rowid";
+        let sql =
+            "SELECT a.run,a.goal,a.n,agent,iif(a.state='kept' AND t.state IN ('done','cancelled'),
+             'over',a.state) FROM away a JOIN tasks t ON t.goal=a.goal AND t.n=a.n
+            WHERE machine=? ORDER BY a.rowid";
         collect(&self.db.lock().unwrap(), sql, [machine], |r| {
             Ok(Away {
                 run: r.get(0)?,
@@ -2066,25 +2300,62 @@ impl Store {
     /// Goals that are done and have nothing left to do on this machine but to disappear from it.
     pub fn leavings(&self, machine: &str) -> Result<Vec<String>> {
         let sql = "SELECT h.goal FROM homes h JOIN goals g ON g.id=h.goal
-            WHERE h.machine=?1 AND g.state='done' AND NOT EXISTS(SELECT 1 FROM away
-             WHERE machine=?1 AND goal=h.goal AND state!='over')";
+            WHERE h.machine=?1 AND g.state='done' AND NOT EXISTS(SELECT 1 FROM away a
+             JOIN tasks t ON t.goal=a.goal AND t.n=a.n WHERE machine=?1 AND a.goal=h.goal
+             AND NOT (a.state='over' OR a.state='kept' AND (g.discard OR t.state IN ('done','cancelled'))))";
         collect(&self.db.lock().unwrap(), sql, [machine], |r| r.get(0))
     }
     /// These runs left nothing behind, or, without a list, the whole goal.
     pub fn cleaned(&self, machine: &str, goal: &str, runs: Option<&[String]>) -> Result<()> {
         self.write(|tx| {
             let Some(runs) = runs else {
-                let sql = "DELETE FROM away WHERE machine=? AND goal=? AND state='over'";
+                let sql =
+                    "DELETE FROM away WHERE machine=? AND goal=? AND state IN ('over','kept')";
                 tx.execute(sql, [machine, goal])?;
                 let sql = "DELETE FROM homes WHERE machine=? AND goal=?";
                 tx.execute(sql, [machine, goal])?;
                 return Ok(());
             };
             for run in runs {
-                tx.execute("DELETE FROM away WHERE run=? AND state='over'", [run])?;
+                let sql = "DELETE FROM away WHERE run=? AND state IN ('over','kept')";
+                tx.execute(sql, [run])?;
             }
             Ok(())
         })
+    }
+    /// Why no agent starts on this computer for `rest`. Empty once one did.
+    pub fn trouble(&self, why: &str, rest: Duration) {
+        *self.trouble.lock().unwrap() = (clip(why, 300), now() + rest.as_millis() as i64)
+    }
+    /// Return a task whose agent could not start here.
+    pub fn unlaunch(&self, s: &Start, why: &str) -> Result<()> {
+        self.write(|tx| restore(tx, &s.goal, s.n, &s.run, &s.before, why))
+    }
+    /// Note for how many minutes a run elsewhere has said nothing. 0 forgets it.
+    pub fn hush(&self, run: &str, minutes: u64) {
+        let mut all = self.quiet.lock().unwrap();
+        if minutes == 0 {
+            all.remove(run);
+        } else {
+            all.insert(run.into(), minutes);
+        }
+    }
+    pub fn quiet(&self, run: &str) -> u64 {
+        self.quiet.lock().unwrap().get(run).copied().unwrap_or(0)
+    }
+    #[cfg(test)]
+    pub fn age(&self, id: &str, days: i64) {
+        let sql = "UPDATE goals SET updated=updated-? WHERE id=?";
+        let db = self.db.lock().unwrap();
+        db.execute(sql, params![days * 86_400_000, id]).unwrap();
+    }
+    /// Goals that have been done for more than `days`.
+    pub fn old(&self, days: i64) -> Result<HashMap<String, Trees>> {
+        let db = self.db.lock().unwrap();
+        let sql = "SELECT id FROM goals WHERE state='done' AND updated<?";
+        let ids: Vec<String> = collect(&db, sql, [now() - days * 86_400_000], |r| r.get(0))?;
+        let trees = |id: String| Ok((id.clone(), self.trees(&id, &goal(&db, &id)?)));
+        ids.into_iter().map(trees).collect()
     }
     /// Move the goal's next ready task to `running`, if it may start one.
     pub fn start(&self, id: &str) -> Result<Option<Start>> {
@@ -2137,9 +2408,9 @@ impl Store {
             // Elsewhere always its own, so that each run can be removed there without the others.
             let place = match &target {
                 _ if away => &run,
-                Some(t) => &t.run,
+                Some(t) if t.apart => &t.run,
                 None if t.kind == "work" => &run,
-                None => id,
+                _ => id,
             };
             // Only work is committed, so nothing else may write in a worktree.
             let mut own = g.clone();
@@ -2162,11 +2433,12 @@ impl Store {
             } else {
                 &session
             };
-            let sql = "SELECT json_array(runner,run,session) FROM tasks WHERE goal=? AND n=?";
+            let sql = "SELECT json_array(runner,run,session,apart||'') FROM tasks WHERE goal=? AND n=?";
             let before: String = tx.query_row(sql, params![id, n], |r| r.get(0))?;
             tx.execute(
-                "UPDATE tasks SET starts=starts+1,runner=?,run=?,session=? WHERE goal=? AND n=?",
-                params![json!(runner).to_string(), run, known, id, n],
+                "UPDATE tasks SET starts=starts+1,runner=?,run=?,session=?,apart=?,checked=?,gone=0
+                 WHERE goal=? AND n=?",
+                params![json!(runner).to_string(), run, known, g.isolate && t.kind == "work", check, id, n],
             )?;
             shift(tx, id, n, "running")?;
             let mut text = t.title.clone();
@@ -2177,12 +2449,12 @@ impl Store {
             let mut spec = json!({"agent":runner.agent,"profile":runner.profile,"model":runner.model,
                 "cwd":own.cwd,"write":own.write,"session":session,"kind":t.kind,
                 "trees":trees,"place":place,"check":check,"commands":g.commands,
-                "commit":message(id, &t),
+                "commit":message(id, &t),"trust":g.trust,"hours":self.hours,
                 "prompt":compose(&own, &t, &notes, &after, target.as_ref())});
             if away {
                 // Every branch that the task starts from or reads about has to be there.
-                let seen = target.as_ref().filter(|_| g.isolate).map(|t| &t.run);
-                let earlier = Some(&t.run).filter(|r| g.isolate && t.kind == "work" && !r.is_empty());
+                let seen = target.as_ref().filter(|t| g.isolate && t.apart).map(|t| &t.run);
+                let earlier = Some(&t.run).filter(|r| g.isolate && t.apart && t.kind == "work" && !r.is_empty());
                 spec["from"] = json!(seen.map_or(id, |run| run));
                 let all = std::iter::once(id).chain(seen.into_iter().chain(earlier).map(|r| r.as_str()));
                 spec["branches"] = json!(all.collect::<Vec<_>>());
@@ -2197,6 +2469,7 @@ impl Store {
                 run,
                 spec,
                 away,
+                before,
             }))
         })
     }
@@ -2214,14 +2487,41 @@ impl Store {
         if r.unreported && r.status == Status::Failed && !end.error.is_empty() {
             r.summary = clip(&format!("The agent failed: {}", end.error), 600)
         }
+        let trees = {
+            let db = self.db.lock().unwrap();
+            let g = goal(&db, id)?;
+            let apart = g.isolate && task(&db, id, n)?.kind == "work";
+            apart.then(|| self.trees(id, &g))
+        };
+        let work = trees.and_then(|t| t.unmerged().ok()).unwrap_or_default();
         self.write(|tx| {
             let g = goal(tx, id)?;
             let mut t = task(tx, id, n)?;
             if t.state != "running" || run.is_some_and(|r| r != t.run) {
                 return Ok(());
             }
-            tx.execute("UPDATE away SET state='over' WHERE run=?", [&t.run])?;
+            let sql = "UPDATE away SET state=iif(?,'kept','over') WHERE run=?";
+            tx.execute(sql, params![end.kept, t.run])?;
+            remember(tx, id, &t, &work, end.kept)?;
             sweep(tx, id)?;
+            let mut fault = end.fault.clone().unwrap_or_default();
+            if end.kept
+                && let Some(r) = t.runner.as_ref().filter(|r| !r.machine.is_empty())
+            {
+                fault += &format!(" That folder is on {}.", r.machine)
+            }
+            if !fault.is_empty() {
+                // What the agent says itself about a failure is worth as much.
+                if r.status == Status::Failed && !r.unreported {
+                    fault = format!("{}\n{fault}", r.summary)
+                }
+                if r.status != Status::Blocked {
+                    (r.status, r.summary) = (Status::Failed, fault.clone())
+                }
+                t.feedback.clone_from(&fault);
+                let sql = "UPDATE tasks SET feedback=? WHERE goal=? AND n=?";
+                tx.execute(sql, params![fault, id, n])?;
+            }
             if safe_id(&end.session) {
                 let sql = "UPDATE tasks SET session=? WHERE goal=? AND n=?";
                 tx.execute(sql, params![end.session, id, n])?;
@@ -2250,6 +2550,30 @@ impl Store {
             } else {
                 format!("{}: {}", t.title, r.summary)
             };
+            let decided = verdict(&r.verdict).filter(|_| fault.is_empty());
+            if t.kind == "review" && (decided.is_some() || r.status != Status::Blocked) {
+                let sql = "UPDATE tasks SET result=? WHERE goal=? AND n=?";
+                tx.execute(sql, params![r.summary, id, n])?;
+                let Some(good) = decided else {
+                    // Why it could not, if that is known.
+                    let known = !r.unreported || !fault.is_empty() || !end.error.is_empty();
+                    let why = if r.status == Status::Failed && known {
+                        format!("{NO_VERDICT} {}", r.summary)
+                    } else {
+                        NO_VERDICT.into()
+                    };
+                    fail(tx, id, &t, why.trim_end())?;
+                    return finish(tx, id);
+                };
+                shift(tx, id, n, "done")?;
+                event(tx, id, n, "task.done", &summary)?;
+                match target {
+                    Some(target) if good => complete(tx, id, &target, LAND)?,
+                    Some(target) => fail(tx, id, &target, &r.summary)?,
+                    None => (),
+                }
+                return finish(tx, id);
+            }
             match r.status {
                 Status::Done => {
                     let sql = "UPDATE tasks SET result=? WHERE goal=? AND n=?";
@@ -2258,32 +2582,20 @@ impl Store {
                     if let Some(why) = &end.check {
                         return fail(tx, id, &t, why);
                     }
-                    if t.kind == "review" {
-                        shift(tx, id, n, "done")?;
-                        event(tx, id, n, "task.done", &summary)?;
-                        if let Some(target) = target {
-                            if r.verdict == "fail" {
-                                fail(tx, id, &target, &r.summary)?
-                            } else {
-                                complete(tx, id, &target, LAND)?
-                            }
-                        }
+                    propose(tx, id, &t, &r.tasks)?;
+                    if g.review && t.kind == "work" {
+                        shift(tx, id, n, "checking")?;
+                        let check = NewTask {
+                            title: format!("Review: {}", t.title),
+                            ..Default::default()
+                        };
+                        let k = insert(tx, id, "review", "todo", n, &check)?;
+                        event(tx, id, k, "task.added", &check.title)?
                     } else {
-                        propose(tx, id, &t, &r.tasks)?;
-                        if g.review && t.kind == "work" {
-                            shift(tx, id, n, "checking")?;
-                            let check = NewTask {
-                                title: format!("Review: {}", t.title),
-                                ..Default::default()
-                            };
-                            let k = insert(tx, id, "review", "todo", n, &check)?;
-                            event(tx, id, k, "task.added", &check.title)?
-                        } else {
-                            if r.unreported {
-                                t.title += " (no report)"
-                            }
-                            complete(tx, id, &t, LAND)?
+                        if r.unreported {
+                            t.title += " (no report)"
                         }
+                        complete(tx, id, &t, LAND)?
                     }
                 }
                 Status::Blocked => {
@@ -2344,11 +2656,9 @@ impl Store {
         Ok(Some(Landing {
             n: t.n,
             trees: self.trees(id, &g),
-            check: if t.land == LAND_ACCEPTED || !g.write {
-                String::new()
-            } else {
-                g.check
-            },
+            check: due(&g, t.land).into(),
+            checked: t.checked,
+            made: t.made,
             run: t.run,
             starts: t.starts,
             title: t.title,
@@ -2372,11 +2682,13 @@ impl Store {
         let id = &l.trees.goal;
         self.write(|tx| {
             let t = task(tx, id, l.n)?;
-            if t.state != "checking" || t.land != l.land {
+            // The human may also have changed the check, which has to pass first then.
+            let same = due(&goal(tx, id)?, l.land) == l.check;
+            if t.state != "checking" || t.land != l.land || !same {
                 return Ok(false);
             }
             advance()?;
-            let sql = "UPDATE tasks SET \"commit\"=?,land=0 WHERE goal=? AND n=?";
+            let sql = "UPDATE tasks SET \"commit\"=?,land=0,made='',kept=0 WHERE goal=? AND n=?";
             tx.execute(sql, params![commit, id, l.n])?;
             let sql = "UPDATE goals SET tip=?1 WHERE id=?2 AND ?1!=''";
             tx.execute(sql, params![tip, id])?;
@@ -2403,9 +2715,11 @@ impl Store {
     }
     pub fn sweep(&self, id: &str) -> Result<Option<Sweep>> {
         let db = self.db.lock().unwrap();
-        let sql = "SELECT sweep,state='done',merged!='' AND merged=tip FROM goals WHERE id=?";
-        let (stamp, done, delivered) =
-            db.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let sql = "SELECT sweep,state='done',merged!='' AND merged=tip,state='done' AND discard
+            FROM goals WHERE id=?";
+        let (stamp, done, delivered, discard) = db.query_row(sql, [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
         if stamp == 0 {
             return Ok(None);
         }
@@ -2418,7 +2732,32 @@ impl Store {
             stamp,
             done,
             delivered,
+            discard,
         }))
+    }
+    /// Work that was found only after its run was over.
+    pub fn remember(&self, trees: &Trees) -> Result<()> {
+        let (id, work) = (&trees.goal, trees.unmerged()?);
+        self.write(|tx| {
+            let sql = "SELECT * FROM tasks WHERE goal=? AND state NOT IN ('done','cancelled')";
+            for t in collect(tx, sql, [id], task_row)? {
+                remember(tx, id, &t, &work, trees.kept(&t.run))?
+            }
+            Ok(())
+        })
+    }
+    /// Nothing is left of these cancelled tasks.
+    pub fn gone(&self, id: &str, ns: &[i64]) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        for n in ns {
+            let sql = "UPDATE tasks SET gone=1 WHERE goal=? AND n=? AND state='cancelled'";
+            db.execute(sql, params![id, n])?;
+        }
+        Ok(())
+    }
+    /// Files went with the worktree of a task whose work landed.
+    pub fn ignored(&self, id: &str, n: i64, text: &str) -> Result<()> {
+        self.write(|tx| event(tx, id, n, "task.ignored", text))
     }
     /// Everything is tidy, unless there was a new reason meanwhile.
     pub fn swept(&self, s: &Sweep) -> Result<()> {
@@ -2506,7 +2845,7 @@ impl Store {
             db.query_row("SELECT coalesce(max(id),0) FROM events", [], |r| r.get(0))?;
         let mut out = json!({"goals":goals,"inbox":inbox,"inboxTotal":total,"inboxTasks":behind,"running":running,
             "capacity":capacity,"revision":revision,"accounts":accounts(&db, &limits)?,
-            "reserve":self.reserve,
+            "reserve":self.reserve,"trouble":self.trouble.lock().unwrap().0,
             "machines":limits.machines.iter().map(|m| m.json(limits.now)).collect::<Vec<_>>()});
         if let Some(since) = since {
             let mut digest = json!({"done":0,"failed":0,"asked":0,"finished":0});
@@ -2564,6 +2903,35 @@ impl Store {
         })?;
         Ok(rows.into_iter().collect())
     }
+}
+/// The check that work has to pass to land.
+fn due(g: &Goal, land: i64) -> &str {
+    if land == LAND_ACCEPTED || !g.write {
+        ""
+    } else {
+        &g.check
+    }
+}
+/// The commit of a task's newest attempt that did not land.
+fn newest(work: &[(String, String)], n: i64) -> Option<&str> {
+    let own = work.iter().filter_map(|(run, tip)| {
+        let mut parts = run.split('-').skip(1).map(str::parse::<i64>);
+        let (of, start) = (parts.next()?.ok()?, parts.next()?.ok()?);
+        (of == n).then_some((start, tip.as_str()))
+    });
+    own.max().map(|(_, tip)| tip)
+}
+/// Note what the attempts at a task left, so that it is missed if it disappears.
+fn remember(
+    tx: &Transaction,
+    id: &str,
+    t: &Task,
+    work: &[(String, String)],
+    kept: bool,
+) -> Result<()> {
+    let sql = "UPDATE tasks SET made=coalesce(?,made),kept=kept OR ? WHERE goal=? AND n=?";
+    tx.execute(sql, params![newest(work, t.n), kept, id, t.n])?;
+    Ok(())
 }
 fn choice(on: bool, name: &'static str) -> &'static str {
     if on { name } else { "ask" }
@@ -2826,9 +3194,9 @@ mod tests {
         end(&s, &id, 4, json!({"status":"done"}));
         assert!(s.start(&id).unwrap().is_none());
         end(&s, &id, 1, json!({"status":"done"}));
-        s.set_state(&id, "paused").unwrap();
+        s.set_state(&id, "paused", false).unwrap();
         assert!(s.start(&id).unwrap().is_none() && s.queue().unwrap().is_empty());
-        s.set_state(&id, "active").unwrap();
+        s.set_state(&id, "active", false).unwrap();
         assert_eq!((begin(&s, &id).n, begin(&s, &id).n), (2, 5));
     }
     #[test]
@@ -2876,6 +3244,7 @@ mod tests {
             machines: vec![],
             reserve: 10.,
             now: 1000,
+            rests: false,
         }
     }
     #[test]
@@ -3074,9 +3443,9 @@ mod tests {
         assert_eq!(until(&s), 0);
         decide(&s, &id, 1, "answer", "x").unwrap();
         assert_eq!(until(&s), reset * 1000);
-        s.set_state(&id, "paused").unwrap();
+        s.set_state(&id, "paused", false).unwrap();
         assert_eq!(until(&s), 0);
-        s.set_state(&id, "active").unwrap();
+        s.set_state(&id, "active", false).unwrap();
         s.learn("", "Codex", "", &[window("Weekly", 11., reset)])
             .unwrap();
         assert_eq!(until(&s), 0);
@@ -3092,7 +3461,7 @@ mod tests {
         s.write(|tx| Ok(tx.execute("UPDATE accounts SET at=at-300001", [])?))
             .unwrap();
         assert!(s.codex_due("").unwrap());
-        s.set_state(&id, "paused").unwrap();
+        s.set_state(&id, "paused", false).unwrap();
         assert!(!s.codex_due("").unwrap());
     }
     #[test]
@@ -3642,8 +4011,8 @@ mod tests {
                 .iter()
                 .all(|i| i["kind"] == "finished")
         );
-        let out = s.close(&ids[..4]).unwrap();
-        assert_eq!((out.done, out.skipped), (3, 1));
+        let (out, held) = s.close(&ids[..4]).unwrap();
+        assert_eq!((out.done, out.skipped, held), (3, 1, 0));
         assert_eq!(s.close(&ids[..4]).unwrap_err().to_string(), STALE);
         assert!(s.close(&["none".into()]).is_err());
         assert_eq!(s.overview(8, None).unwrap()["inboxTotal"], 1);
@@ -3709,7 +4078,7 @@ mod tests {
         let v = s.overview(8, None).unwrap();
         assert_eq!(v["inbox"][0]["kind"], "finished");
         assert_eq!(v["inbox"][0]["text"], "2 tasks done");
-        s.set_state(&id, "done").unwrap();
+        s.set_state(&id, "done", false).unwrap();
         assert_eq!(s.overview(8, None).unwrap()["inboxTotal"], 0);
     }
     #[test]
@@ -3881,16 +4250,128 @@ mod tests {
             begin(&s, &id);
             s.finalize(&id, 2, &over("", false)).unwrap()
         }
-        assert_eq!(pair(&s, &id), ("done".into(), "cancelled".into()));
-        assert_eq!(unreviewed_events(&s, &id), 1);
+        // Nobody looked at the work, so it is not accepted.
+        assert_eq!(pair(&s, &id), ("failed".into(), "cancelled".into()));
         assert_eq!(
-            (
+            [
+                unreviewed_events(&s, &id),
                 events(&s, &id, "task.failed"),
                 events(&s, &id, "goal.finished")
-            ),
-            (0, 1)
+            ],
+            [0, 1, 0]
         );
-        assert_eq!(s.overview(8, None).unwrap()["inbox"][0]["kind"], "finished");
+        let card = s.overview(8, None).unwrap()["inbox"][0].clone();
+        assert_eq!(
+            (&card["kind"], &card["unreviewed"]),
+            (&json!("failed"), &json!(true))
+        );
+        let why = "No reviewer could check this work: The reviewer gave no verdict.";
+        assert_eq!(card["text"], why);
+        // Trying again means the review, not the work.
+        decide(&s, &id, 1, "retry", "").unwrap();
+        assert_eq!(pair(&s, &id), ("checking".into(), "todo".into()));
+        assert_eq!(
+            (get(&s, &id, 1).feedback, get(&s, &id, 2).attempts),
+            (String::new(), 0)
+        );
+        assert_eq!(begin(&s, &id).n, 2);
+        end(&s, &id, 2, json!({"status":"done","verdict":"pass"}));
+        assert_eq!(pair(&s, &id), ("done".into(), "done".into()));
+    }
+    #[test]
+    fn only_a_clear_verdict_counts() {
+        let review = |v: Value| {
+            let (s, id) = checking();
+            begin(&s, &id);
+            end(&s, &id, 2, v);
+            let t = get(&s, &id, 1);
+            (t.state, t.feedback, get(&s, &id, 2))
+        };
+        for (word, state) in [
+            ("PASS", "done"),
+            (" Approved ", "done"),
+            ("passed", "done"),
+            ("approve", "done"),
+            ("Failed", "todo"),
+            ("fail", "todo"),
+            ("reject", "todo"),
+            (" REJECTED", "todo"),
+        ] {
+            for status in ["done", "failed", "blocked", "odd"] {
+                let v = json!({"status":status,"verdict":word,"summary":"s","ask":"Why?"});
+                let (is, feedback, t) = review(v);
+                assert_eq!(
+                    (is.as_str(), t.state.as_str()),
+                    (state, "done"),
+                    "{word} {status}"
+                );
+                assert_eq!(feedback, if state == "todo" { "s" } else { "" })
+            }
+        }
+        for v in [
+            json!({"status":"done","summary":"Fine"}),
+            json!({"status":"done","verdict":"maybe"}),
+            json!({}),
+        ] {
+            let (is, _, t) = review(v);
+            assert_eq!(
+                (is.as_str(), t.state.as_str(), t.attempts),
+                ("checking", "todo", 1)
+            );
+            assert_eq!(t.feedback, NO_VERDICT)
+        }
+        let (_, _, t) = review(json!({"status":"failed","summary":"No tools"}));
+        assert_eq!(t.feedback, "The reviewer gave no verdict. No tools");
+        // A reviewer may still ask the human, and the work waits for the answer.
+        let (is, _, t) = review(json!({"status":"blocked","ask":"Which rules?"}));
+        assert_eq!((is.as_str(), t.state.as_str()), ("checking", "asking"));
+        // The end of a normal reply is no verdict either.
+        let (s, id) = checking();
+        begin(&s, &id);
+        s.finalize(&id, 2, &over("All good, pass", true)).unwrap();
+        assert_eq!(pair(&s, &id), ("checking".into(), "todo".into()));
+    }
+    #[test]
+    fn work_nobody_could_review_is_decided_in_a_group() {
+        let (s, id) = setup(true, false, &[new("a", &[]), new("b", &[]), new("c", &[])]);
+        s.write(|tx| Ok(tx.execute("UPDATE goals SET max_agents=9", [])?))
+            .unwrap();
+        while s.start(&id).unwrap().is_some() {}
+        for n in 1..4 {
+            end(&s, &id, n, json!({"status":"done"}))
+        }
+        for i in 0..3 {
+            while s.start(&id).unwrap().is_some() {}
+            for n in 4..7 {
+                let error = Outcome {
+                    error: format!("No port {}{n}", i),
+                    ..over("", false)
+                };
+                s.finalize(&id, n, &error).unwrap()
+            }
+        }
+        let v = s.overview(8, None).unwrap();
+        let card = &v["inbox"][0];
+        assert_eq!((&v["inboxTotal"], &card["count"]), (&json!(1), &json!(3)));
+        assert!(
+            card["text"]
+                .as_str()
+                .unwrap()
+                .contains("no verdict. The agent failed: No port 2")
+        );
+        // Retrying the review itself does the same.
+        decide(&s, &id, 5, "retry", "").unwrap();
+        assert_eq!(
+            (state(&s, &id, 2), state(&s, &id, 5)),
+            ("checking".into(), "todo".into())
+        );
+        let all = || Which::These(&[1, 3]);
+        assert_eq!(s.decide(&id, all(), "retry", "").unwrap().done, 2);
+        assert_eq!(
+            states_of(&s, &id),
+            ["checking", "checking", "checking", "todo", "todo", "todo"]
+        );
+        assert!(!get(&s, &id, 1).unreviewed);
     }
     fn checking() -> (Store, String) {
         let (s, id) = setup(true, false, &[new("a", &[])]);
@@ -4029,14 +4510,14 @@ mod tests {
             v["digest"],
             json!({"done":0,"failed":0,"asked":1,"finished":0})
         );
-        s.set_state(&id, "done").unwrap();
+        s.set_state(&id, "done", false).unwrap();
         let v = s.overview(8, Some(now() + 1000)).unwrap();
         assert_eq!(
             (&v["inbox"], &v["inboxTotal"], &v["goals"][0]["needs"]),
             (&json!([]), &json!(0), &json!(0))
         );
         assert_eq!(v["digest"]["asked"], 0);
-        s.set_state(&id, "active").unwrap();
+        s.set_state(&id, "active", false).unwrap();
         for n in 1..=3 {
             decide(&s, &id, n, if n == 1 { "accept" } else { "cancel" }, "").unwrap();
         }
@@ -4117,6 +4598,7 @@ mod tests {
             (&json!("ask"), &json!("ask"), &json!("ask"), &json!(200))
         );
         assert_eq!((&g["held"], &g["assumptions"]), (&json!(0), &json!(0)));
+        assert_eq!(g["trust"], false);
         let t = &v["tasks"][0];
         assert_eq!((&t["commit"], &t["landing"]), (&json!(""), &json!(false)));
         // A second start changes nothing.
@@ -4175,10 +4657,42 @@ mod tests {
         assert_eq!(error.unwrap_err().to_string(), STARTED);
         // Tidied only if nothing happened meanwhile.
         let sweep = s.sweep(&id).unwrap().unwrap();
-        s.set_state(&id, "done").unwrap();
+        s.set_state(&id, "done", false).unwrap();
         s.swept(&sweep).unwrap();
         s.swept(&s.sweep(&id).unwrap().unwrap()).unwrap();
         assert!(s.sweep(&id).unwrap().is_none());
+    }
+    #[test]
+    fn a_check_that_changed_has_to_pass() {
+        let (s, id) = apart(false);
+        begin(&s, &id);
+        end(&s, &id, 1, json!({"status":"done"}));
+        let l = s.landing(&id).unwrap().unwrap();
+        assert_eq!((l.check.as_str(), l.checked.as_str()), ("make", "make"));
+        set(
+            &s,
+            &id,
+            Edit {
+                check: Some("make all".into()),
+                ..Default::default()
+            },
+        );
+        assert!(!s.landed(&l, "c", "c", || panic!()).unwrap());
+        let l = s.landing(&id).unwrap().unwrap();
+        assert_eq!((l.check.as_str(), l.checked.as_str()), ("make all", "make"));
+        assert!(s.landed(&l, "c", "c", || Ok(())).unwrap());
+    }
+    #[test]
+    fn tasks_of_an_older_isolated_goal_have_their_copies() {
+        let (s, id) = apart(false);
+        begin(&s, &id);
+        let db = s.db.into_inner().unwrap();
+        db.execute_batch("ALTER TABLE tasks DROP COLUMN apart")
+            .unwrap();
+        let s = Store::init(db, "/trees".into(), 10).unwrap();
+        assert!(get(&s, &id, 1).apart);
+        end(&s, &id, 1, json!({"status":"done"}));
+        assert!(s.landing(&id).unwrap().is_some());
     }
     #[test]
     fn a_decision_during_a_landing_wins() {
@@ -4249,7 +4763,7 @@ mod tests {
         assert_eq!(s.queue().unwrap(), [own.as_str()]);
         let v = s.overview(8, None).unwrap();
         // Its agents are not in use, so their accounts are not listed for it.
-        s.set_state(&own, "done").unwrap();
+        s.set_state(&own, "done", false).unwrap();
         let after = s.overview(8, None).unwrap();
         assert_eq!(after["accounts"], json!([]));
         let card = &v["inbox"][0];
@@ -4278,10 +4792,10 @@ mod tests {
             assert_eq!(g[key], "ask", "{key}")
         }
         for state in ["paused", "done"] {
-            let error = s.set_state(&id, state).unwrap_err().to_string();
+            let error = s.set_state(&id, state, false).unwrap_err().to_string();
             assert_eq!(error, UNDECIDED)
         }
-        s.set_state(&id, "active").unwrap();
+        s.set_state(&id, "active", false).unwrap();
         assert_eq!(begin(&s, &id).n, 1);
         assert_eq!(s.overview(8, None).unwrap()["inboxTotal"], 0);
     }
@@ -4305,8 +4819,8 @@ mod tests {
             assert_eq!(left, 0, "{table}")
         }
         let id = suggest(&s, "Second").unwrap();
-        s.set_state(&id, "active").unwrap();
-        s.set_state(&own, "paused").unwrap();
+        s.set_state(&id, "active", false).unwrap();
+        s.set_state(&own, "paused", false).unwrap();
         for id in [&own, &id] {
             assert!(s.discard(id).is_err());
             assert!(
@@ -4316,8 +4830,156 @@ mod tests {
                     .is_empty()
             )
         }
-        s.set_state(&own, "done").unwrap();
+        s.set_state(&own, "done", false).unwrap();
         assert!(s.discard(&own).is_err());
+    }
+    #[test]
+    fn a_project_is_trusted_only_by_the_human() {
+        let (s, _) = setup(false, false, &[]);
+        let make = |suggested| {
+            let g = Goal {
+                trust: true,
+                suggested,
+                max_agents: 1,
+                runners: vec![runner("Claude Code", "")],
+                ..Default::default()
+            };
+            s.create(&g, None, false, &[new("a", &[])]).unwrap()
+        };
+        let trust = |id: &str| s.detail(id).unwrap()["goal"]["trust"].clone();
+        let own = make(false);
+        assert_eq!(
+            (trust(&own), &begin(&s, &own).spec["trust"]),
+            (json!(true), &json!(true))
+        );
+        let id = make(true);
+        assert_eq!(trust(&id), false);
+        let v = s.overview(8, None).unwrap();
+        assert_eq!(v["inbox"][0]["trustAsked"], true);
+        s.set_state(&id, "active", false).unwrap();
+        let spec = begin(&s, &id).spec;
+        assert_eq!((&spec["trust"], &spec["hours"]), (&json!(false), &json!(6)));
+        assert!(
+            spec["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("- If CLAUDE.md or AGENTS.md exists")
+        );
+        set(
+            &s,
+            &id,
+            Edit {
+                trust: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(trust(&id), true);
+        set(&s, &id, Edit::default());
+        assert_eq!(trust(&id), true)
+    }
+    #[test]
+    fn edits_that_are_allowed_later_get_their_own_copies() {
+        let lab = crate::tree::tests::Lab::new();
+        let (s, _) = setup(false, false, &[]);
+        let make = |cwd: &Path, tasks: &[NewTask]| {
+            let g = Goal {
+                cwd: cwd.to_string_lossy().into(),
+                max_agents: 4,
+                runners: vec![runner("Codex", "")],
+                ..Default::default()
+            };
+            s.create(&g, None, false, tasks).unwrap()
+        };
+        let edit = |write, isolate| Edit {
+            write,
+            isolate,
+            ..Default::default()
+        };
+        let row = |id: &str| s.detail(id).unwrap()["goal"].clone();
+        let two = [new("a", &[]), new("b", &[]), new("c", &[1])];
+        let id = make(&lab.trees.repo, &two);
+        begin(&s, &id);
+        begin(&s, &id);
+        end(&s, &id, 2, json!({"status":"done"}));
+        // The folder had no commit when the goal began.
+        let sql = "UPDATE goals SET base='',base_commit='',folder='' WHERE id=?";
+        s.write(|tx| Ok(tx.execute(sql, [&id])?)).unwrap();
+        let refused = |id: &str, e: Edit| s.update(id, &e).unwrap_err().to_string();
+        assert_eq!(refused(&id, edit(None, Some(true))), STARTED);
+        set(&s, &id, edit(Some(true), None));
+        let g = goal(&s.db.lock().unwrap(), &id).unwrap();
+        assert!(g.write && g.isolate);
+        assert_eq!(
+            (g.base.as_str(), g.base_commit, g.folder.as_str()),
+            ("main", lab.trees.base.clone(), "app")
+        );
+        assert_eq!(refused(&id, edit(None, Some(false))), STARTED);
+        // What was running had no copy, and is done as it is. What follows has one.
+        end(&s, &id, 1, json!({"status":"done"}));
+        assert_eq!(state(&s, &id, 1), "done");
+        assert!(
+            begin(&s, &id).spec["cwd"]
+                .as_str()
+                .unwrap()
+                .ends_with("-3-1/app")
+        );
+        // The human goes on with their own work, and the goal keeps the commit it began with.
+        let head = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            git.arg("-C").arg(&lab.trees.repo).args(args);
+            assert!(git.output().unwrap().status.success())
+        };
+        let who = ["-c", "user.name=a", "-c", "user.email=a@a"];
+        head(&[&who[..], &["commit", "-q", "--allow-empty", "-m", "Own"]].concat());
+        // Off and on again changes nothing about the copies.
+        set(&s, &id, edit(Some(false), None));
+        set(&s, &id, edit(Some(true), None));
+        assert_eq!(row(&id)["isolate"], true);
+        let g = goal(&s.db.lock().unwrap(), &id).unwrap();
+        assert_eq!(g.base_commit, lab.trees.base);
+
+        // The human wants it otherwise, or there is no repository.
+        for (cwd, isolate) in [
+            (lab.trees.repo.as_path(), Some(false)),
+            (lab.root.as_path(), None),
+        ] {
+            let id = make(cwd, &two);
+            begin(&s, &id);
+            set(&s, &id, edit(Some(true), isolate));
+            assert_eq!(
+                (&row(&id)["write"], &row(&id)["isolate"]),
+                (&json!(true), &json!(false))
+            );
+            assert_eq!(
+                refused(&id, edit(Some(true), Some(true))),
+                if isolate.is_some() {
+                    STARTED
+                } else {
+                    NO_REPOSITORY
+                }
+            );
+        }
+        // Not started yet, a goal gets them in the same way.
+        let id = make(&lab.trees.repo, &two);
+        set(&s, &id, edit(Some(true), None));
+        assert_eq!(row(&id)["isolate"], true);
+
+        // A review of work from before reads the folder of the goal, not a copy that never was.
+        let id = make(&lab.trees.repo, &[new("a", &[])]);
+        set(
+            &s,
+            &id,
+            Edit {
+                review: Some(true),
+                ..Default::default()
+            },
+        );
+        begin(&s, &id);
+        end(&s, &id, 1, json!({"status":"done"}));
+        set(&s, &id, edit(Some(true), None));
+        assert_eq!(begin(&s, &id).spec["place"], json!(id));
+        end(&s, &id, 2, json!({"status":"done","verdict":"pass"}));
+        assert_eq!(state(&s, &id, 1), "done");
     }
     #[test]
     fn suggestions_are_bounded() {
@@ -4331,7 +4993,7 @@ mod tests {
                 .to_string()
                 .starts_with("20 suggested goals")
         );
-        s.set_state(&ids[0], "active").unwrap();
+        s.set_state(&ids[0], "active", false).unwrap();
         s.discard(&ids[1]).unwrap();
         suggest(&s, "x").unwrap();
         suggest(&s, "y").unwrap();
@@ -4360,7 +5022,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        s.set_state(&paused, "paused").unwrap();
+        s.set_state(&paused, "paused", false).unwrap();
         begin(&s, &needs);
         end(&s, &needs, 1, json!({"status":"blocked","ask":"Which?"}));
         // Something happens to the oldest one, which stays where it is.
@@ -4644,7 +5306,7 @@ mod tests {
         let trees = s.home(&id, "a").unwrap();
         assert_eq!((trees.base.as_str(), trees.folder.as_str()), ("c0", "app"));
         s.step(&run, "new", "sent").unwrap();
-        s.set_state(&id, "done").unwrap();
+        s.set_state(&id, "done", false).unwrap();
         assert!(s.leavings("a").unwrap().is_empty());
         assert!(!s.sweep(&id).unwrap().unwrap().isolate);
         end(&s, &id, 1, json!({"status":"done"}));
@@ -4682,6 +5344,59 @@ mod tests {
         assert_eq!(made.unwrap_err().to_string(), NO_REPOSITORY);
     }
     #[test]
+    fn what_was_kept_elsewhere_stays_until_the_task_is_closed() {
+        let (s, id) = far(true, &[on("a", "Codex")], 1);
+        meet(&s, &[("a", 1)]);
+        let run = begin(&s, &id).run;
+        for (from, to) in [("new", "sent"), ("sent", "going")] {
+            s.step(&run, from, to).unwrap();
+        }
+        let end = Outcome {
+            fault: Some("Your work contains x.".into()),
+            kept: true,
+            ..over(&report(json!({"status":"done"})), true)
+        };
+        s.finalize(&id, 1, &end).unwrap();
+        let t = get(&s, &id, 1);
+        assert_eq!((t.state.as_str(), t.attempts, t.kept), ("todo", 1, true));
+        assert_eq!(t.feedback, "Your work contains x. That folder is on a.");
+        assert_eq!(states(&s, "a"), ["kept"]);
+        // It takes no slot and needs no connection.
+        assert_eq!(s.overview(8, None).unwrap()["machines"][0]["running"], 0);
+        s.update_machine("a", None, Some(false)).unwrap();
+        assert!(s.contacts().unwrap().is_empty());
+        decide(&s, &id, 1, "cancel", "").unwrap();
+        assert_eq!(states(&s, "a"), ["over"]);
+        s.cleaned("a", &id, Some(&[run])).unwrap();
+        assert!(states(&s, "a").is_empty());
+    }
+    #[test]
+    fn a_failure_with_a_repository_in_it_keeps_both_reasons() {
+        let (s, id) = setup(false, false, &[new("a", &[]), new("b", &[])]);
+        begin(&s, &id);
+        begin(&s, &id);
+        let end = |v: Value| Outcome {
+            fault: Some("Remove it.".into()),
+            ..over(&report(v), true)
+        };
+        s.finalize(&id, 1, &end(json!({"status":"failed","summary":"No disk"})))
+            .unwrap();
+        assert_eq!(get(&s, &id, 1).feedback, "No disk\nRemove it.");
+        s.finalize(&id, 2, &end(json!({"status":"blocked","ask":"Why?"})))
+            .unwrap();
+        let t = get(&s, &id, 2);
+        assert_eq!(
+            (t.state.as_str(), t.feedback.as_str()),
+            ("asking", "Remove it.")
+        );
+    }
+    #[test]
+    fn a_machine_with_an_older_version_can_still_report() {
+        let old = json!({"text":"x","ok":true,"session":"","error":"","windows":[],"limited":null,"check":null});
+        let end: Outcome = serde_json::from_value(old).unwrap();
+        assert_eq!((end.fault, end.kept), (None, false));
+    }
+    #[test]
     fn store_survives_reopening() {
         let dir = std::env::temp_dir().join(format!("tyrant-goals-{}", random_id().unwrap()));
         std::fs::create_dir(&dir).unwrap();
@@ -4689,8 +5404,14 @@ mod tests {
             .unwrap()
             .create(&Goal::default(), None, true, &[])
             .unwrap();
+        let mode = |name: &str| dir.join(name).metadata().unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(dir.join("tyrant.db"), fs::Permissions::from_mode(0o644)).unwrap();
         let s = Store::open(&dir, 10).unwrap();
         assert_eq!(s.detail(&id).unwrap()["tasks"][0]["title"], "Plan the work");
+        assert_eq!(
+            ["tyrant.db", "tyrant.db-wal", "tyrant.db-shm"].map(mode),
+            [0o600; 3]
+        );
         assert!(s.detail("missing").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }

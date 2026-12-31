@@ -1,7 +1,9 @@
 use crate::{
     agents, connect,
-    goals::{Landing, Outcome, Running, Status, Store, Sweep, Task, now, parse_report},
-    library::Library,
+    goals::{
+        GONE, Landing, Outcome, Running, Start, Status, Store, Sweep, Task, now, parse_report,
+    },
+    library::{Library, private},
     machine,
     tree::{GIT_ENV, Merge, Trees},
     usage::{self, History},
@@ -11,9 +13,9 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::process::CommandExt,
+    os::unix::{fs::DirBuilderExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, RwLock,
         mpsc::{Receiver, RecvTimeoutError, Sender},
@@ -26,6 +28,20 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 
 /// A check that takes longer has failed.
 const CHECK_TIME: Duration = Duration::from_secs(20 * 60);
+/// How long an agent has to end once it is told to.
+const GRACE: Duration = Duration::from_secs(10);
+/// A wrapper that says nothing for so long will not start.
+const LATE: Duration = Duration::from_secs(30);
+/// How long nothing starts here after an agent could not be started. It doubles each time.
+const REST: Duration = Duration::from_secs(30);
+const LONGEST_REST: Duration = Duration::from_secs(600);
+const DAY: Duration = Duration::from_secs(24 * 3600);
+/// Run directories of a goal go this many days after it is done.
+const KEEP_DAYS: i64 = 30;
+/// An agent that is silent for fewer minutes is only thinking.
+const QUIET: u64 = 10;
+/// Claude Code then ignores what the project itself wants it to run or allow.
+const OWN_SETTINGS: [&str; 3] = ["--setting-sources", "user", "--strict-mcp-config"];
 /// What a reviewer in Claude Code may run to see the change.
 const LOOK: [&str; 3] = ["git diff", "git log", "git show"];
 
@@ -57,12 +73,13 @@ fn agent(dir: &Path) -> Result<i32> {
     // On another machine every run has its own worktree, from the branch of the goal or of the
     // work under review.
     let from = get("from");
-    let sees = kind == "review" && trees.as_ref().is_some_and(|t| t.goal != from);
+    let seen = if from.is_empty() { get("place") } else { from };
+    let sees = kind == "review" && trees.as_ref().is_some_and(|t| t.goal != seen);
     if let Some(trees) = &trees {
         let place = get("place");
         let made = match kind {
             _ if !from.is_empty() => trees.copy(place, from),
-            "review" => trees.open(place),
+            "review" if sees => trees.open(place),
             "work" => trees.prepare().and_then(|()| trees.add(place)),
             _ => trees.prepare(),
         };
@@ -74,9 +91,6 @@ fn agent(dir: &Path) -> Result<i32> {
             let at = prompt.rfind("\n## Your task (").unwrap_or(prompt.len());
             prompt.insert_str(at, &change(trees, place))
         }
-    }
-    if dir.join("stop").exists() {
-        return Ok(-1);
     }
     let mut cmd;
     if get("agent") == "Codex" {
@@ -103,6 +117,11 @@ fn agent(dir: &Path) -> Result<i32> {
         if !get("model").is_empty() {
             cmd.args(["--model", get("model")]);
         }
+        // What other agents wrote is never trusted, and a reviewer trusts nothing.
+        let trust = spec["trust"] == true && kind != "review";
+        if !trust || trees.as_ref().is_some_and(|t| !t.plain(get("place"))) {
+            cmd.args(OWN_SETTINGS);
+        }
         let look = if sees { &LOOK[..] } else { &[] };
         let own = spec["commands"].as_array().into_iter().flatten();
         let allowed: Vec<_> = look
@@ -118,17 +137,36 @@ fn agent(dir: &Path) -> Result<i32> {
     for key in GIT_ENV {
         cmd.env_remove(key);
     }
+    let stop = || dir.join("stop").exists();
+    if stop() {
+        return Ok(-1);
+    }
     let mut child = cmd
         // `tyrant goal` tells its callers apart by this.
         .env("TYRANT_RUN", dir.file_name().unwrap_or_default())
         .current_dir(get("cwd"))
         .stdout(File::create(dir.join("out.jsonl"))?)
         .stderr(File::create(dir.join("err.txt"))?)
+        // It can be stopped with everything it started, and this process is left to tell.
+        .process_group(0)
         .spawn()?;
     let saved = publish(dir, "pid", &child.id().to_string());
-    // An agent that exits early closes the pipe. Its exit code tells the rest.
-    let _ = child.stdin.take().unwrap().write_all(prompt.as_bytes());
-    let status = child.wait()?;
+    // An agent that exits early closes the pipe. Its exit code tells the rest. One that does not
+    // read must not hold up its end.
+    let mut input = child.stdin.take().unwrap();
+    thread::spawn(move || input.write_all(prompt.as_bytes()));
+    let hours = spec["hours"].as_f64().unwrap_or(6.);
+    let (status, stopped) = guard(
+        &mut child,
+        Duration::from_secs_f64(hours * 3600.),
+        GRACE,
+        stop,
+    )?;
+    if stopped && !stop() {
+        let s = if hours == 1. { "" } else { "s" };
+        let text = format!("The agent ran for more than {hours} hour{s}.");
+        publish(dir, "late", &text)?
+    }
     saved?;
     let code = status.code().unwrap_or(-1);
     if kind == "work" && write {
@@ -144,13 +182,14 @@ fn agent(dir: &Path) -> Result<i32> {
 /// Commit what an agent did, then run the check. In this order, so files of the check stay out.
 fn conclude(dir: &Path, spec: &Value, trees: Option<&Trees>, code: i32) -> Result<()> {
     let end = outcome(dir, code);
-    let done = end.limited.is_none() && parse_report(&end.text, end.ok).status == Status::Done;
+    let sound = end.limited.is_none() && end.fault.is_none();
+    let done = sound && parse_report(&end.text, end.ok).status == Status::Done;
     if let Some(trees) = trees {
         commit(dir, spec, trees, done)?
     }
     let check = spec["check"].as_str().unwrap_or("");
     let stop = dir.join("stop");
-    if done && !check.is_empty() && !stop.exists() {
+    if done && !check.is_empty() && !stop.exists() && !dir.join("fault").exists() {
         let cwd = Path::new(spec["cwd"].as_str().unwrap_or(""));
         let log = dir.join("check.txt");
         let code = run_check(cwd, check, &log, None, CHECK_TIME, || stop.exists())?;
@@ -166,17 +205,26 @@ fn commit(dir: &Path, spec: &Value, trees: &Trees, done: bool) -> Result<()> {
         let at = message.find("\n\n").unwrap_or(message.len());
         message.insert_str(at, " (unfinished)")
     }
-    trees.save(run, &message)?;
+    let nested = trees.save(run, &message)?.join(", ");
+    if !nested.is_empty() {
+        let place = trees.root(run);
+        let text = format!(
+            "Your work contains its own Git repository in {nested}. Remove its .git folder. The files of that attempt are still in {}.",
+            place.display()
+        );
+        publish(dir, "fault", &text)?
+    }
     Ok(publish(dir, "commit", "")?)
 }
-/// The same for a run whose wrapper did not get to it.
-pub fn rescue(runs: &Path, trees: &Trees, run: &str) -> Result<()> {
+/// The same for a run whose wrapper did not get to it. False if there was nothing to do.
+pub fn rescue(runs: &Path, trees: &Trees, run: &str) -> Result<bool> {
     let dir = runs.join(run);
     if dir.join("commit").exists() || !trees.root(run).join(".git").exists() {
-        return Ok(());
+        return Ok(false);
     }
     let spec = serde_json::from_slice(&fs::read(dir.join("spec.json"))?)?;
-    commit(&dir, &spec, trees, false)
+    commit(&dir, &spec, trees, false)?;
+    Ok(true)
 }
 /// What a reviewer reads about the work in its worktree.
 fn change(trees: &Trees, run: &str) -> String {
@@ -201,11 +249,50 @@ fn since(pid: i32) -> Option<String> {
     let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (!text.is_empty()).then_some(text)
 }
-fn signal(name: &str, pid: i32) {
-    let _ = Command::new("/bin/kill")
+/// False if there is no such process, or group for a negative number.
+fn signal(name: &str, pid: i32) -> bool {
+    let kill = Command::new("/bin/kill")
         .args([name, "--", &pid.to_string()])
         .stderr(Stdio::null())
         .status();
+    kill.is_ok_and(|s| s.success())
+}
+/// Wait for a child that leads its own process group. At the time limit, or once `stop` says so, the
+/// group is told to end, and whatever is left of it after `grace` is killed. The answer says whether
+/// that was necessary.
+fn guard(
+    child: &mut Child,
+    limit: Duration,
+    grace: Duration,
+    stop: impl Fn() -> bool,
+) -> io::Result<(ExitStatus, bool)> {
+    let group = -(child.id() as i32);
+    let begin = Instant::now();
+    let mut told: Option<Instant> = None;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        match told {
+            None if begin.elapsed() > limit || stop() => {
+                signal("-TERM", group);
+                told = Some(Instant::now())
+            }
+            Some(at) if at.elapsed() > grace => {
+                signal("-KILL", group);
+            }
+            _ => (),
+        }
+        thread::sleep(Duration::from_millis(50))
+    };
+    let Some(told) = told else {
+        return Ok((status, false));
+    };
+    while told.elapsed() < grace && signal("-0", group) {
+        thread::sleep(Duration::from_millis(50))
+    }
+    signal("-KILL", group);
+    Ok((status, true))
 }
 /// Run a shell command in its own process group and return its exit code. The group is stopped at
 /// the time limit, or once `stop` says so. `mark` remembers the process beyond this one's end.
@@ -234,29 +321,13 @@ fn run_check(
         fs::write(path, format!("{pid}\n{}", since(pid).unwrap_or_default()))?
     }
     let begin = Instant::now();
-    let mut stopped = None;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        match stopped {
-            None if begin.elapsed() > limit || stop() => {
-                signal("-TERM", -pid);
-                stopped = Some(Instant::now())
-            }
-            Some(at) if at.elapsed() > Duration::from_secs(2) => signal("-KILL", -pid),
-            _ => (),
-        }
-        thread::sleep(Duration::from_millis(50))
-    };
+    let (status, stopped) = guard(&mut child, limit, Duration::from_secs(2), stop)?;
     if let Some(path) = mark {
         let _ = fs::remove_file(path);
     }
-    if stopped.is_none() {
+    if !stopped {
         return Ok(status.code().unwrap_or(-1));
     }
-    // Whatever did not listen.
-    signal("-KILL", -pid);
     writeln!(
         out,
         "\nStopped after {} seconds.",
@@ -273,7 +344,7 @@ fn stop_orphan(mark: &Path) {
         && let Some(pid) = pid.parse().ok().filter(|p| *p > 1)
         && since(pid).is_some_and(|now| now == begin)
     {
-        signal("-KILL", -pid)
+        signal("-KILL", -pid);
     }
     let _ = fs::remove_file(mark);
 }
@@ -318,33 +389,52 @@ fn is_worker(command: &str, run: &str) -> bool {
         .strip_suffix(run)
         .is_some_and(|c| c.ends_with('/') && c.contains(" worker --run "))
 }
-/// Ask a cancelled run to stop. It may have been launched a moment ago, so wait for its files.
+/// Ask a cancelled run to stop. Its wrapper looks for the file all the time and ends the agent.
 pub fn stop(dir: PathBuf) {
-    thread::spawn(move || {
-        let run = dir.file_name().unwrap_or_default().to_string_lossy();
-        let stop = dir.join("stop");
-        for _ in 0..100 {
-            // The wrapper looks for this before it starts the agent, and while a check runs.
-            if !stop.exists() {
-                let _ = fs::write(&stop, "");
-            }
-            if dir.join("exit").exists() {
-                return;
-            }
-            if let Some(wrapper) = number(&dir, "wpid")
-                && let Some(found) = commands(&[wrapper])
-            {
-                if !found.get(&wrapper).is_some_and(|c| is_worker(c, &run)) {
-                    return;
-                }
-                if let Some(pid) = number(&dir, "pid").filter(|p| *p > 1) {
-                    signal("-TERM", pid);
-                    return;
-                }
-            }
-            thread::sleep(Duration::from_millis(100))
+    thread::spawn(move || insist(&dir, GRACE + Duration::from_secs(5)));
+}
+/// The same, and kill the agent if its wrapper did not do so in time.
+fn insist(dir: &Path, limit: Duration) {
+    let run = dir.file_name().unwrap_or_default().to_string_lossy();
+    let stop = dir.join("stop");
+    let begin = Instant::now();
+    loop {
+        // The directory may be a moment away.
+        if !stop.exists() {
+            let _ = fs::write(&stop, "");
         }
-    });
+        if dir.join("exit").exists() {
+            return;
+        }
+        if begin.elapsed() > limit {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100))
+    }
+    // The agent has this process id only as long as its wrapper is there to wait for it.
+    let known = |wrapper: &i32| {
+        commands(&[*wrapper])
+            .and_then(|found| Some(is_worker(found.get(wrapper)?, &run)))
+            .unwrap_or(false)
+    };
+    if number(dir, "wpid").filter(known).is_some()
+        && let Some(pid) = number(dir, "pid").filter(|p| *p > 1)
+        && !signal("-KILL", -pid)
+    {
+        signal("-KILL", pid);
+    }
+}
+/// For how many minutes a run has said nothing. 0 while that means nothing.
+pub fn quiet(dir: &Path) -> u64 {
+    let age = |name| {
+        let changed = dir.join(name).metadata().and_then(|m| m.modified());
+        changed.ok()?.elapsed().ok()
+    };
+    let all = ["out.jsonl", "err.txt", "check.txt"].into_iter();
+    let least = all.filter_map(age).min().unwrap_or_default();
+    Some(least.as_secs() / 60)
+        .filter(|m| *m >= QUIET)
+        .unwrap_or(0)
 }
 
 /// What has become of a run.
@@ -380,7 +470,7 @@ pub fn look(runs: &Path, names: &[String]) -> Vec<Life> {
             (None, _) => dir
                 .metadata()
                 .and_then(|m| m.modified())
-                .is_ok_and(|t| t.elapsed().is_ok_and(|t| t < Duration::from_secs(30))),
+                .is_ok_and(|t| t.elapsed().is_ok_and(|t| t < LATE)),
         };
         // The exit code is written before the wrapper ends, so now it is there or never will be.
         over(dir).unwrap_or(if alive { Life::Running } else { Life::Gone })
@@ -388,6 +478,12 @@ pub fn look(runs: &Path, names: &[String]) -> Vec<Life> {
     dirs.iter().zip(names).map(life).collect()
 }
 
+/// Why a run does not count, whatever its agent says.
+pub fn fault(dir: &Path) -> Option<String> {
+    let files = ["late", "fault"].map(|name| fs::read_to_string(dir.join(name)).ok());
+    let all: Vec<_> = files.into_iter().flatten().collect();
+    (!all.is_empty()).then(|| all.join("\n"))
+}
 /// Read what a finished run left behind.
 fn outcome(dir: &Path, code: i32) -> Outcome {
     let spec: Value = fs::read(dir.join("spec.json"))
@@ -471,8 +567,16 @@ fn outcome(dir: &Path, code: i32) -> Outcome {
     if end.error.is_empty() {
         end.error = tail(&dir.join("err.txt"), 300)
     }
+    end.fault = fault(dir);
+    if dir.join("late").exists() {
+        end.limited = None
+    }
+    let place = serde_json::from_value::<Option<Trees>>(spec["trees"].clone());
+    if let (Ok(Some(trees)), "work") = (place, spec["kind"].as_str().unwrap_or("")) {
+        end.kept = trees.kept(spec["place"].as_str().unwrap_or(""))
+    }
     let checked = spec["check"].as_str().is_some_and(|c| !c.is_empty());
-    if checked && parse_report(&end.text, end.ok).status == Status::Done {
+    if checked && end.fault.is_none() && parse_report(&end.text, end.ok).status == Status::Done {
         end.check = match number(dir, "check") {
             Some(0) => None,
             Some(n) => Some(format!(
@@ -586,12 +690,20 @@ fn try_land(store: &Store, runs: &Path, l: &Landing) -> Result<()> {
     let mark = trees.dir.join(format!("{}.check", trees.goal));
     stop_orphan(&mark);
     rescue(runs, trees, &l.run)?;
+    if !l.accepted()
+        && let Some(why) = fault(&runs.join(&l.run))
+    {
+        return store.returned(l, &why, false);
+    }
     // The human accepts whatever there is, also from an attempt before the last one.
     let run = match l.accepted() {
         true => trees.unlanded(l.n, l.starts),
         false => None,
     };
     let run = run.as_ref().unwrap_or(&l.run);
+    if trees.tip(run).is_none() && !l.made.is_empty() && !trees.holds(&l.made) {
+        return store.returned(l, GONE, true);
+    }
     match trees.merge(run, &format!("{} (#{})", l.title, l.n))? {
         Merge::Landed(commit) => {
             let tip = trees.tip(&trees.goal).filter(|_| !commit.is_empty());
@@ -609,7 +721,7 @@ fn try_land(store: &Store, runs: &Path, l: &Landing) -> Result<()> {
             after,
             moved,
         } => {
-            if moved && !l.check.is_empty() {
+            if (moved || l.check != l.checked) && !l.check.is_empty() {
                 let dir = runs.join(&l.run);
                 fs::create_dir_all(&dir)?;
                 let log = dir.join("landing.txt");
@@ -618,8 +730,13 @@ fn try_land(store: &Store, runs: &Path, l: &Landing) -> Result<()> {
                 let code = run_check(&cwd, &l.check, &log, Some(&mark), CHECK_TIME, stop)?;
                 if code != 0 {
                     trees.settle()?;
+                    let place = if moved {
+                        " on top of work that landed meanwhile"
+                    } else {
+                        ""
+                    };
                     let text = format!(
-                        "The check failed on top of work that landed meanwhile (exit {code}): {}",
+                        "The check failed{place} (exit {code}): {}",
                         tail(&log, 1500)
                     );
                     return store.returned(l, &text, false);
@@ -646,9 +763,17 @@ fn tidy(store: &Store, runs: &Path, s: &Sweep) -> Result<()> {
     };
     let tasks: HashMap<i64, _> = s.tasks.iter().map(|t| (t.n, t)).collect();
     let busy = |state: &str| matches!(state, "running" | "checking");
+    // Work under review stays, unless the goal is put away and nobody reads it any more.
+    let reads = |n| {
+        let mut all = s.tasks.iter().filter(|t| t.state == "running");
+        all.any(|t| t.target == n)
+    };
+    let needed = |t: &Task| {
+        busy(&t.state) && (t.state == "running" || t.land > 0 || !s.discard || reads(t.n))
+    };
     // A cancelled run may not have made its worktree yet.
     let here = |t: &&Task| t.runner.as_ref().is_none_or(|r| r.machine.is_empty());
-    let stopped = s.tasks.iter().filter(|t| t.state == "cancelled");
+    let stopped = s.tasks.iter().filter(|t| t.state == "cancelled" && !t.gone);
     let stopped = stopped.filter(here);
     let names: BTreeSet<&String> = places
         .iter()
@@ -657,14 +782,23 @@ fn tidy(store: &Store, runs: &Path, s: &Sweep) -> Result<()> {
         .filter(|name| **name != trees.goal)
         .collect();
     let mut wait = false;
+    let of = |name: &str| {
+        let n: i64 = name.split('-').nth(1)?.parse().ok()?;
+        tasks.get(&n)
+    };
+    let open = |t: &Task| matches!(t.state.as_str(), "todo" | "asking" | "failed");
+    // Work that nobody took note of: found here, or from before Tyrant did.
+    let mut found = branches
+        .iter()
+        .any(|name| of(name).is_some_and(|t| open(t) && t.made.is_empty()));
+    let mut gone = vec![];
     for name in names {
-        let n = name.split('-').nth(1).and_then(|n| n.parse().ok());
-        let t = n.and_then(|n: i64| tasks.get(&n));
-        let place = t.is_some_and(|t| t.run == **name && busy(&t.state));
-        let branch = t.is_some_and(|t| {
-            busy(&t.state) || !s.done && matches!(t.state.as_str(), "todo" | "asking" | "failed")
-        });
-        if place || branch && !places.contains(name) {
+        let t = of(name);
+        let place = t.is_some_and(|t| t.run == **name && needed(t));
+        // Work that did not land goes when the task lands or is cancelled, or with the goal if the
+        // human said so.
+        let branch = t.is_some_and(|t| needed(t) || open(t) && !s.discard);
+        if place || branch && !places.contains(name) && !s.done {
             continue;
         }
         if going(&runs.join(name), t.map_or(0, |t| t.updated)) {
@@ -673,17 +807,35 @@ fn tidy(store: &Store, runs: &Path, s: &Sweep) -> Result<()> {
         }
         let tidied = (|| {
             if branch {
-                rescue(runs, trees, name)?
+                found |= rescue(runs, trees, name)?;
+                if trees.kept(name) {
+                    return Ok(());
+                }
             }
+            let last = t.filter(|t| t.run == **name && t.state == "done" && places.contains(name));
+            let lost = last.map(|_| trees.lost(name)).unwrap_or_default();
             trees.drop_tree(name)?;
-            if !branch {
+            if let Some(t) = last.filter(|_| !lost.is_empty()) {
+                store.ignored(&trees.goal, t.n, &lost)?
+            }
+            // It may hold a task of a goal that is done, or one that says so but never landed.
+            let ahead = || trees.tip(name).is_some_and(|tip| !trees.holds(&tip));
+            let own = !s.discard && t.is_some_and(|t| t.state == "done" && t.run == **name);
+            if !(branch && (!s.done || ahead()) || own && ahead()) {
                 trees.drop_branch(name)?
+            }
+            if let Some(t) = t.filter(|t| t.state == "cancelled" && t.run == **name) {
+                gone.push(t.n)
             }
             Result::Ok(())
         })();
         if let Err(e) = tidied {
             eprintln!("Worktree {name}: {e}")
         }
+    }
+    store.gone(&trees.goal, &gone)?;
+    if found {
+        store.remember(trees)?
     }
     if s.done || s.delivered {
         // A task may have started since. Its worker waits for the lock, then makes a new worktree.
@@ -707,7 +859,7 @@ fn going(dir: &Path, updated: i64) -> bool {
         return false;
     }
     let Some(wrapper) = number(dir, "wpid") else {
-        return now() - updated < 30_000;
+        return now() - updated < LATE.as_millis() as i64;
     };
     let run = dir.file_name().unwrap_or_default().to_string_lossy();
     commands(&[wrapper]).is_none_or(|f| f.get(&wrapper).is_some_and(|c| is_worker(c, &run)))
@@ -717,8 +869,8 @@ fn going(dir: &Path, updated: i64) -> bool {
 /// name starts once.
 pub fn launch(runs: &Path, run: &str, spec: &Value) -> Result<Child> {
     let dir = runs.join(run);
-    fs::create_dir_all(runs)?;
-    fs::create_dir(&dir)?;
+    private(runs)?;
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let start = || -> Result<Child> {
         fs::write(dir.join("spec.json"), spec.to_string())?;
         Ok(Command::new(std::env::current_exe()?)
@@ -735,6 +887,25 @@ pub fn launch(runs: &Path, run: &str, spec: &Value) -> Result<Child> {
         let _ = fs::remove_dir_all(&dir);
     }
     child
+}
+
+/// Remove the run directories of goals that are done for long. What they led to stays in the database.
+fn clear(store: &Store, runs: &Path) -> Result<()> {
+    let old = store.old(KEEP_DAYS)?;
+    for e in fs::read_dir(runs).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(trees) = name.split_once('-').and_then(|(id, _)| old.get(id)) else {
+            continue;
+        };
+        // A worktree that is left still needs its run.
+        if trees.check(&name).is_err() || trees.root(&name).exists() || going(&e.path(), 0) {
+            continue;
+        }
+        if let Err(e) = fs::remove_dir_all(e.path()) {
+            eprintln!("Run {name}: {e}")
+        }
+    }
+    Ok(())
 }
 
 /// The only coordinator: finishes runs that ended and starts tasks that are ready.
@@ -755,6 +926,10 @@ pub struct Dispatcher {
     machines: HashMap<String, thread::JoinHandle<()>>,
     /// Whether to ask the agents there about their limits.
     live: bool,
+    /// How long nothing starts here if the next agent cannot start either.
+    rest: Duration,
+    /// When old run directories were last removed.
+    cleared: Option<Instant>,
 }
 impl Dispatcher {
     pub fn new(
@@ -775,6 +950,8 @@ impl Dispatcher {
             keepers: HashMap::new(),
             machines: HashMap::new(),
             live,
+            rest: REST,
+            cleared: None,
         }
     }
     pub fn work(mut self) {
@@ -789,6 +966,15 @@ impl Dispatcher {
         self.children
             .retain_mut(|c| matches!(c.try_wait(), Ok(None)));
         self.connect()?;
+        if self.cleared.is_none_or(|t| t.elapsed() > DAY) {
+            self.cleared = Some(Instant::now());
+            let (store, runs) = (self.store.clone(), self.runs.clone());
+            thread::spawn(move || {
+                if let Err(e) = clear(&store, &runs) {
+                    eprintln!("Old runs: {e}")
+                }
+            });
+        }
         let mut running = self.store.running()?;
         // Runs elsewhere are followed by the thread of their machine. They only count here.
         let all = running.len();
@@ -853,9 +1039,18 @@ impl Dispatcher {
         if dir.join("exit").exists() {
             return Some(number(&dir, "exit").unwrap_or(-1));
         }
-        let Some(wrapper) = number(&dir, "wpid") else {
-            return (now() - r.updated > 30_000).then_some(-1);
-        };
+        let wrapper = number(&dir, "wpid").or_else(|| {
+            if now() - r.updated > LATE.as_millis() as i64 {
+                // One that is only late sees this before it starts the agent.
+                let _ = fs::write(dir.join("stop"), "");
+                // It may have come just before that.
+                return Some(number(&dir, "wpid").unwrap_or(0));
+            }
+            None
+        })?;
+        if wrapper == 0 {
+            return Some(-1);
+        }
         // Without an answer from `ps`, nothing is known to be gone. A new `wpid` waits for the next tick.
         let alive = found.is_none_or(|f| f.get(&wrapper).is_some_and(|c| is_worker(c, &r.run)));
         if alive {
@@ -864,6 +1059,13 @@ impl Dispatcher {
         }
         let since = self.gone.entry(r.run.clone()).or_insert_with(Instant::now);
         (since.elapsed() > Duration::from_secs(3)).then_some(-1)
+    }
+    /// An agent could not start, which says nothing about its task.
+    fn pause(&mut self, start: &Start, why: &str) -> Result<()> {
+        let why = format!("Agents cannot start: {why}");
+        self.store.trouble(&why, self.rest);
+        self.rest = (self.rest * 2).min(LONGEST_REST);
+        self.store.unlaunch(start, &why)
     }
     fn fill(&mut self, mut running: usize) -> Result<()> {
         let mut goals = self.store.queue()?;
@@ -885,11 +1087,13 @@ impl Dispatcher {
                     match launch(&self.runs, &start.run, &start.spec) {
                         Ok(child) => {
                             self.children.push(child);
+                            self.rest = REST;
+                            self.store.trouble("", Duration::ZERO);
                             running += 1
                         }
-                        Err(_) => {
-                            let end = Outcome::default();
-                            self.store.finalize(&start.goal, start.n, &end)?
+                        Err(e) => {
+                            self.pause(&start, &e.to_string())?;
+                            continue;
                         }
                     }
                 }
@@ -905,6 +1109,10 @@ impl Dispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        goals::{Edit, Goal, NewTask, Runner, Which},
+        tree::tests::Lab,
+    };
     use serde_json::json;
     #[test]
     fn interactive_sessions_tell_about_limits() {
@@ -1157,6 +1365,544 @@ mod tests {
         fs::remove_file(dir.join("check")).unwrap();
         assert_eq!(check(), None);
         fs::remove_dir_all(dir).unwrap();
+    }
+    /// A goal in a real repository, whose agents are played by the test.
+    struct Site {
+        lab: Lab,
+        store: Arc<Store>,
+        runs: PathBuf,
+        id: String,
+        trees: Trees,
+    }
+    impl Site {
+        fn new(tasks: usize, check: &str) -> Self {
+            let lab = Lab::new();
+            let data = lab.root.join("data");
+            private(&data).unwrap();
+            let store = Arc::new(Store::open(&data, 10).unwrap());
+            let g = Goal {
+                title: "Site".into(),
+                cwd: lab.trees.repo.to_string_lossy().into(),
+                write: true,
+                max_agents: 9,
+                runners: vec![Runner {
+                    agent: "Codex".into(),
+                    ..Default::default()
+                }],
+                check: check.into(),
+                ..Default::default()
+            };
+            let task = |i| NewTask {
+                title: format!("t{i}"),
+                ..Default::default()
+            };
+            let tasks: Vec<_> = (1..=tasks).map(task).collect();
+            let id = store.create(&g, None, false, &tasks).unwrap();
+            let trees = store.place(&id).unwrap().unwrap().0;
+            trees.prepare().unwrap();
+            let runs = data.join("runs");
+            Self {
+                lab,
+                store,
+                runs,
+                id,
+                trees,
+            }
+        }
+        /// One attempt that writes this file, up to its report. Returns the name of the run.
+        fn attempt(&self, file: &str, report: Value) -> String {
+            let start = self.store.start(&self.id).unwrap().unwrap();
+            let dir = self.runs.join(&start.run);
+            private(&dir).unwrap();
+            fs::write(dir.join("spec.json"), start.spec.to_string()).unwrap();
+            self.trees.add(&start.run).unwrap();
+            if !file.is_empty() {
+                fs::write(self.trees.work(&start.run).join(file), "x\n").unwrap()
+            }
+            commit(&dir, &start.spec, &self.trees, true).unwrap();
+            fs::write(dir.join("last.txt"), format!("```tyrant\n{report}\n```")).unwrap();
+            fs::write(dir.join("check"), "0").unwrap();
+            fs::write(dir.join("exit"), "0").unwrap();
+            let end = outcome(&dir, 0);
+            self.store.finalize(&self.id, start.n, &end).unwrap();
+            start.run
+        }
+        fn keep(&self) {
+            keep(&self.store, &self.runs, &self.id).unwrap()
+        }
+        fn task(&self, n: i64) -> Value {
+            self.store.task(&self.id, n).unwrap()["task"].clone()
+        }
+        fn decide(&self, n: i64, action: &str) -> Result<()> {
+            let out = self.store.decide(&self.id, Which::One(n), action, "");
+            out.map(drop)
+        }
+        fn state(&self, state: &str, discard: bool) -> std::result::Result<(), String> {
+            let set = self.store.set_state(&self.id, state, discard);
+            set.map_err(|e| e.to_string())
+        }
+        fn events(&self, kind: &str) -> Vec<Value> {
+            let v = self.store.detail(&self.id).unwrap();
+            let all = v["events"].as_array().unwrap().iter();
+            let own = all.filter(|e| e["kind"] == kind);
+            own.map(|e| e["text"].clone()).collect()
+        }
+        fn dispatcher(&self) -> Dispatcher {
+            let (hits, _) = std::sync::mpsc::channel();
+            Dispatcher::new(
+                self.store.clone(),
+                self.runs.parent().unwrap(),
+                9,
+                hits,
+                false,
+            )
+        }
+    }
+    #[test]
+    fn work_that_did_not_land_stays_with_a_goal_that_is_done() {
+        let s = Site::new(4, "");
+        let failed = s.attempt("a.txt", json!({"status":"failed"}));
+        for _ in 0..2 {
+            s.attempt("", json!({"status":"failed"}));
+        }
+        let asks = s.attempt("b.txt", json!({"status":"blocked","ask":"Why?"}));
+        // A third one changed nothing, and the last one landed.
+        for _ in 0..3 {
+            s.attempt("", json!({"status":"failed"}));
+        }
+        s.attempt("c.txt", json!({"status":"done"}));
+        s.keep();
+        let unlanded: Vec<_> = (1..5).map(|n| s.task(n)["unlanded"].clone()).collect();
+        assert_eq!(unlanded, [true, true, false, false]);
+        assert_eq!(
+            s.state("done", false).unwrap_err(),
+            "2 tasks have work that did not land."
+        );
+        s.decide(2, "cancel").unwrap();
+        s.keep();
+        assert!(s.trees.tip(&asks).is_none() && s.trees.tip(&failed).is_some());
+        assert_eq!(
+            s.state("done", false).unwrap_err(),
+            "1 task has work that did not land."
+        );
+        assert_eq!(s.store.detail(&s.id).unwrap()["goal"]["state"], "active");
+        s.state("done", true).unwrap();
+        s.keep();
+        assert!(s.trees.tip(&failed).is_none());
+        // It is open again, and nothing is left to accept.
+        s.state("active", false).unwrap();
+        let error = s.decide(1, "accept").unwrap_err().to_string();
+        assert_eq!(error, "The work of this task is gone. Retry it instead.");
+        assert_eq!(s.task(1)["state"], "failed");
+        // A task that changed nothing may still be accepted.
+        s.decide(3, "accept").unwrap();
+        s.keep();
+        assert_eq!(s.task(3)["state"], "done");
+    }
+    #[test]
+    fn work_from_before_an_update_is_noted() {
+        let s = Site::new(1, "");
+        for _ in 0..3 {
+            s.attempt("a.txt", json!({"status":"failed"}));
+        }
+        s.keep();
+        let data = s.runs.parent().unwrap();
+        let db = rusqlite::Connection::open(data.join("tyrant.db")).unwrap();
+        db.execute_batch("ALTER TABLE tasks DROP COLUMN apart; ALTER TABLE tasks DROP COLUMN made")
+            .unwrap();
+        let store = Store::open(data, 10).unwrap();
+        keep(&store, &s.runs, &s.id).unwrap();
+        let v = store.task(&s.id, 1).unwrap();
+        assert_eq!(v["task"]["unlanded"], true);
+        let accepted = store.decide(&s.id, Which::One(1), "accept", "");
+        assert_eq!(accepted.unwrap().done, 1);
+    }
+    #[test]
+    fn a_goal_that_is_done_loses_nothing_that_comes_later() {
+        let s = Site::new(1, "");
+        let start = s.store.start(&s.id).unwrap().unwrap();
+        let dir = s.runs.join(&start.run);
+        private(&dir).unwrap();
+        fs::write(dir.join("spec.json"), start.spec.to_string()).unwrap();
+        s.trees.add(&start.run).unwrap();
+        s.state("done", false).unwrap();
+        fs::write(s.trees.work(&start.run).join("late.txt"), "x").unwrap();
+        fs::write(dir.join("exit"), "-1").unwrap();
+        // The wrapper died before it saved anything.
+        s.store.finalize(&s.id, 1, &Outcome::default()).unwrap();
+        assert_eq!(s.task(1)["unlanded"], false);
+        s.keep();
+        let work = s.trees.unmerged().unwrap();
+        assert_eq!(work.len(), 1);
+        assert!(s.task(1)["unlanded"] == true && !s.trees.root(&start.run).exists());
+    }
+    #[test]
+    fn finished_goals_with_work_that_did_not_land_stay_open() {
+        let s = Site::new(1, "");
+        let run = s.attempt("a.txt", json!({"status":"done"}));
+        s.keep();
+        assert_eq!(s.task(1)["state"], "done");
+        let ids = [s.id.clone()];
+        // As if the landing had been lost.
+        s.trees.add(&run).unwrap();
+        fs::write(s.trees.work(&run).join("b.txt"), "x").unwrap();
+        s.trees.save(&run, "Work").unwrap();
+        let error = s.store.close(&ids).unwrap_err().to_string();
+        assert_eq!(error, "1 goal has work that did not land.");
+        s.state("active", false).unwrap();
+        s.keep();
+        assert!(s.trees.tip(&run).is_some());
+        let g = Goal {
+            max_agents: 1,
+            runners: vec![Runner::default()],
+            ..Default::default()
+        };
+        let other = s
+            .store
+            .create(&g, None, false, &[NewTask::default()])
+            .unwrap();
+        s.store.start(&other).unwrap();
+        let done = Outcome {
+            text: "```tyrant\n{\"status\":\"done\"}\n```".into(),
+            ..Default::default()
+        };
+        s.store.finalize(&other, 1, &done).unwrap();
+        let (out, held) = s.store.close(&[s.id.clone(), other]).unwrap();
+        assert_eq!((out.done, out.skipped, held), (1, 1, 1));
+        s.state("done", true).unwrap();
+        s.keep();
+        assert!(s.trees.tip(&run).is_none());
+    }
+    #[test]
+    fn a_landing_without_its_branch_is_no_landing() {
+        let s = Site::new(1, "");
+        let run = s.attempt("a.txt", json!({"status":"done"}));
+        s.trees.drop_tree(&run).unwrap();
+        s.trees.drop_branch(&run).unwrap();
+        s.keep();
+        let t = s.task(1);
+        assert_eq!(
+            (&t["state"], &t["feedback"]),
+            (&json!("failed"), &json!(GONE))
+        );
+    }
+    #[test]
+    fn a_landing_runs_the_check_of_today() {
+        let log = std::env::temp_dir().join(format!("tyrant-log-{}", agents::random_id().unwrap()));
+        let check = |name: &str| format!("echo {name} >>{}; test ! -f app/bad.txt", log.display());
+        let s = Site::new(2, &check("old"));
+        let change = |name: &str| {
+            let e = Edit {
+                check: Some(check(name)),
+                ..Default::default()
+            };
+            s.store.update(&s.id, &e).unwrap()
+        };
+        let ran = || fs::read_to_string(&log).unwrap_or_default();
+        // It passed this one, and nothing else landed meanwhile.
+        s.attempt("a.txt", json!({"status":"done"}));
+        s.keep();
+        assert_eq!(
+            (s.task(1)["state"].clone(), ran()),
+            (json!("done"), String::new())
+        );
+        s.attempt("bad.txt", json!({"status":"done"}));
+        let text = check("new").replace("app/bad", "bad");
+        let e = Edit {
+            check: Some(text),
+            ..Default::default()
+        };
+        s.store.update(&s.id, &e).unwrap();
+        s.keep();
+        let t = s.task(2);
+        assert_eq!((t["state"].clone(), ran()), (json!("todo"), "new\n".into()));
+        assert_eq!(t["feedback"], "The check failed (exit 1): ");
+        change("newer");
+        s.attempt("good.txt", json!({"status":"done"}));
+        s.keep();
+        assert_eq!(s.task(2)["state"], "done");
+        fs::remove_file(log).unwrap();
+    }
+    #[test]
+    fn a_repository_in_the_work_waits_for_the_next_attempt() {
+        let s = Site::new(1, "");
+        let start = s.store.start(&s.id).unwrap().unwrap();
+        let dir = s.runs.join(&start.run);
+        private(&dir).unwrap();
+        fs::write(dir.join("spec.json"), start.spec.to_string()).unwrap();
+        s.trees.add(&start.run).unwrap();
+        let inner = s.trees.work(&start.run).join("lib");
+        fs::create_dir(&inner).unwrap();
+        let init = Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(&inner)
+            .status();
+        assert!(init.unwrap().success());
+        fs::write(inner.join("x"), "x").unwrap();
+        fs::write(
+            dir.join("last.txt"),
+            "```tyrant\n{\"status\":\"done\"}\n```",
+        )
+        .unwrap();
+        conclude(&dir, &start.spec, Some(&s.trees), 0).unwrap();
+        fs::write(dir.join("exit"), "0").unwrap();
+        s.store.finalize(&s.id, 1, &outcome(&dir, 0)).unwrap();
+        s.keep();
+        let t = s.task(1);
+        let root = s.trees.root(&start.run);
+        let text = format!(
+            "Your work contains its own Git repository in app/lib. Remove its .git folder. The files of that attempt are still in {}.",
+            root.display()
+        );
+        assert_eq!(
+            (&t["state"], &t["attempts"], &t["feedback"]),
+            (&json!("todo"), &json!(1), &json!(text))
+        );
+        assert!(inner.join("x").exists() && t["unlanded"] == true);
+        assert_eq!(
+            s.state("done", false).unwrap_err(),
+            "1 task has work that did not land."
+        );
+        let run = s.attempt("x.txt", json!({"status":"done"}));
+        s.keep();
+        assert!(s.task(1)["state"] == "done" && !root.exists() && !s.trees.root(&run).exists());
+        assert!(!s.trees.kept(&start.run) && s.events("task.ignored").is_empty());
+    }
+    #[test]
+    fn ignored_files_of_landed_work_are_reported() {
+        let s = Site::new(1, "");
+        let start = s.store.start(&s.id).unwrap().unwrap();
+        let dir = s.runs.join(&start.run);
+        private(&dir).unwrap();
+        fs::write(dir.join("spec.json"), start.spec.to_string()).unwrap();
+        s.trees.add(&start.run).unwrap();
+        let work = s.trees.work(&start.run);
+        fs::write(work.join(".gitignore"), "*.env\n").unwrap();
+        fs::write(work.join("key.env"), "x").unwrap();
+        commit(&dir, &start.spec, &s.trees, true).unwrap();
+        fs::write(dir.join("exit"), "0").unwrap();
+        fs::write(
+            dir.join("last.txt"),
+            "```tyrant\n{\"status\":\"done\"}\n```",
+        )
+        .unwrap();
+        s.store.finalize(&s.id, 1, &outcome(&dir, 0)).unwrap();
+        s.keep();
+        assert_eq!(
+            s.events("task.ignored"),
+            ["1 ignored file was not kept: app/key.env"]
+        );
+        assert_eq!(s.task(1)["state"], "done");
+    }
+    #[test]
+    fn a_cancelled_task_is_tidied_once() {
+        let s = Site::new(2, "");
+        let run = s.attempt("a.txt", json!({"status":"failed"}));
+        s.decide(1, "cancel").unwrap();
+        s.keep();
+        assert!(s.trees.tip(&run).is_none());
+        let gone = || {
+            s.decide(2, "cancel").ok();
+            let all = s.store.sweep(&s.id).unwrap().unwrap().tasks;
+            all.iter().map(|t| t.gone).collect::<Vec<_>>()
+        };
+        assert_eq!(gone(), [true, false]);
+        // It may leave something again after a retry.
+        s.decide(1, "retry").unwrap();
+        s.attempt("a.txt", json!({"status":"failed"}));
+        assert!(!s.store.sweep(&s.id).unwrap().unwrap().tasks[0].gone);
+    }
+    #[test]
+    fn an_agent_that_cannot_start_costs_no_attempt() {
+        let s = Site::new(2, "");
+        let mut d = s.dispatcher();
+        let trouble = || s.store.overview(9, None).unwrap()["trouble"].clone();
+        assert_eq!(trouble(), "");
+        // Nothing can be made in a file.
+        fs::write(&s.runs, "").unwrap();
+        d.fill(0).unwrap();
+        for n in [1, 2] {
+            let t = s.task(n);
+            assert_eq!(
+                (&t["state"], &t["attempts"], &t["run"]),
+                (&json!("todo"), &json!(0), &json!(""))
+            );
+        }
+        let text = trouble();
+        assert!(
+            text.as_str().unwrap().starts_with("Agents cannot start: "),
+            "{text}"
+        );
+        assert_eq!(
+            (
+                s.events("task.started").len(),
+                s.events("task.returned").len()
+            ),
+            (1, 1)
+        );
+        // Nothing is tried before the pause is over, and the next pause is longer.
+        d.fill(0).unwrap();
+        assert_eq!((s.events("task.started").len(), d.rest), (1, 2 * REST));
+        for _ in 0..6 {
+            s.store.trouble("x", Duration::ZERO);
+            d.fill(0).unwrap();
+        }
+        assert_eq!((d.rest, s.events("task.started").len()), (LONGEST_REST, 7));
+        assert_eq!(
+            (&s.task(1)["attempts"], &s.task(1)["state"]),
+            (&json!(0), &json!("todo"))
+        );
+        // This starts the test program, which does not know what a worker is and ends.
+        fs::remove_file(&s.runs).unwrap();
+        s.store.trouble("x", Duration::ZERO);
+        d.fill(0).unwrap();
+        assert_eq!((trouble(), d.rest), (json!(""), REST));
+        assert_eq!(d.children.len(), 2);
+        for mut child in d.children {
+            child.wait().unwrap();
+        }
+    }
+    #[test]
+    fn a_wrapper_that_is_late_finds_that_it_is_too_late() {
+        let s = Site::new(0, "");
+        let mut d = s.dispatcher();
+        let dir = s.runs.join("ab12cd34-1-1");
+        private(&dir).unwrap();
+        let run = |ago| Running {
+            goal: "ab12cd34".into(),
+            n: 1,
+            run: "ab12cd34-1-1".into(),
+            updated: now() - ago,
+            codex: true,
+            machine: String::new(),
+        };
+        assert_eq!(d.ended(&run(29_000), None), None);
+        assert!(!dir.join("stop").exists());
+        assert_eq!(d.ended(&run(31_000), None), Some(-1));
+        assert!(dir.join("stop").exists());
+        // The wrapper sees it before it starts anything.
+        let spec = json!({"agent":"Codex","cwd":dir,"kind":"work"});
+        fs::write(dir.join("spec.json"), spec.to_string()).unwrap();
+        super::run(&dir).unwrap();
+        assert_eq!(number(&dir, "exit"), Some(-1));
+        assert!(!dir.join("out.jsonl").exists() && !dir.join("err.txt").exists());
+    }
+    #[test]
+    fn a_group_that_does_not_listen_is_killed() {
+        let dir = std::env::temp_dir().join(format!("tyrant-run-{}", agents::random_id().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        let long = Duration::from_secs(60);
+        let start = |script: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script]).current_dir(&dir).process_group(0);
+            let child = cmd.spawn().unwrap();
+            while !dir.join("pid").exists() {
+                thread::sleep(Duration::from_millis(5))
+            }
+            child
+        };
+        let grace = Duration::from_millis(400);
+        // The leader ends when it is told to, its child does not.
+        let deaf = "(trap '' TERM; echo >pid; while :; do /bin/sleep 1; done)";
+        for script in [format!("{deaf} & wait"), format!("trap '' TERM; {deaf}")] {
+            let _ = fs::remove_file(dir.join("pid"));
+            let mut child = start(&script);
+            let group = -(child.id() as i32);
+            let begin = Instant::now();
+            let (_, stopped) = guard(&mut child, Duration::ZERO, grace, || false).unwrap();
+            assert!(stopped && begin.elapsed() >= grace, "{script}");
+            thread::sleep(Duration::from_millis(50));
+            assert!(!signal("-0", group), "{script}");
+        }
+        // One that listens is not waited for.
+        let _ = fs::remove_file(dir.join("pid"));
+        let mut child = start("echo >pid; /bin/sleep 60");
+        let begin = Instant::now();
+        let (_, stopped) = guard(&mut child, long, long, || true).unwrap();
+        assert!(stopped && begin.elapsed() < Duration::from_secs(20));
+        let mut child = start("exit 3");
+        let (status, stopped) = guard(&mut child, long, long, || false).unwrap();
+        assert_eq!((status.code(), stopped), (Some(3), false));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_run_that_took_too_long_failed() {
+        let dir = std::env::temp_dir().join(format!("tyrant-run-{}", agents::random_id().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("spec.json"), json!({"agent":"Codex"}).to_string()).unwrap();
+        fs::write(
+            dir.join("last.txt"),
+            "```tyrant\n{\"status\":\"done\"}\n```",
+        )
+        .unwrap();
+        fs::write(dir.join("late"), "The agent ran for more than 6 hours.").unwrap();
+        let end = outcome(&dir, -1);
+        assert_eq!(
+            end.fault.as_deref(),
+            Some("The agent ran for more than 6 hours.")
+        );
+        let s = Site::new(1, "");
+        s.store.start(&s.id).unwrap();
+        s.store.finalize(&s.id, 1, &end).unwrap();
+        let t = s.task(1);
+        assert_eq!((&t["state"], &t["attempts"]), (&json!("todo"), &json!(1)));
+        assert_eq!(t["feedback"], "The agent ran for more than 6 hours.");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn silence_counts_from_the_last_output() {
+        let dir = std::env::temp_dir().join(format!("tyrant-run-{}", agents::random_id().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(quiet(&dir), 0);
+        let touch = |name: &str, minutes: u64| {
+            let file = File::create(dir.join(name)).unwrap();
+            let at = SystemTime::now() - Duration::from_secs(60 * minutes + 5);
+            file.set_modified(at).unwrap()
+        };
+        touch("out.jsonl", 9);
+        assert_eq!(quiet(&dir), 0);
+        touch("out.jsonl", 25);
+        assert_eq!(quiet(&dir), 25);
+        // A check that runs is no silence of the agent.
+        touch("check.txt", 1);
+        assert_eq!(quiet(&dir), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn old_runs_go_after_thirty_days() {
+        let s = Site::new(2, "");
+        let run = s.attempt("", json!({"status":"done"}));
+        let next = s.attempt("", json!({"status":"done"}));
+        s.keep();
+        for name in ["ab12cd34-1-1", "notes"] {
+            private(&s.runs.join(name)).unwrap()
+        }
+        let there = || {
+            clear(&s.store, &s.runs).unwrap();
+            [&run, &next, "ab12cd34-1-1", "notes"].map(|name| s.runs.join(name).exists())
+        };
+        assert_eq!(there(), [true; 4]);
+        s.state("done", false).unwrap();
+        s.keep();
+        assert_eq!(there(), [true; 4]);
+        assert_eq!(s.store.old(KEEP_DAYS).unwrap().len(), 0);
+        s.store.age(&s.id, 31);
+        // One may still be ending.
+        fs::remove_file(s.runs.join(&next).join("exit")).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "/bin/sleep 60; :", "x", "worker", "--run"])
+            .arg(s.runs.join(&next))
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        fs::write(s.runs.join(&next).join("wpid"), child.id().to_string()).unwrap();
+        assert_eq!(there(), [false, true, true, true]);
+        signal("-KILL", -(child.id() as i32));
+        child.wait().unwrap();
+        assert_eq!(there(), [false, false, true, true]);
+        assert_eq!(s.task(1)["state"], "done");
+        s.lab.root.join("repo").metadata().unwrap();
     }
     #[test]
     fn a_reused_process_id_is_not_a_worker() {

@@ -5,7 +5,7 @@ use crate::{
     connect::SSH,
     goals::{Away, Hello, Outcome, Store},
     host::{PROTOCOL, TAKEN},
-    library::clip,
+    library::{clip, private},
     usage::Window,
 };
 use serde_json::{Value, json};
@@ -456,6 +456,7 @@ impl Post<'_> {
         for a in open {
             let v = &states[&a.run];
             let state = v["state"].as_str();
+            self.store.hush(&a.run, v["quiet"].as_u64().unwrap_or(0));
             if state == Some("running") {
                 continue;
             }
@@ -495,7 +496,8 @@ impl Post<'_> {
         // For everyone who looks at the run here, it is over and its work is committed.
         let dir = self.runs.join(&a.run);
         let mark = || {
-            fs::create_dir_all(&dir)?;
+            private(self.runs)?;
+            private(&dir)?;
             fs::write(dir.join("commit"), "")?;
             fs::write(dir.join("exit"), if end.ok { "0" } else { "-1" })
         };
@@ -576,7 +578,9 @@ mod tests {
         assert_eq!(text("{\"hello\":{}}"), old);
         assert!(text(&line(PROTOCOL + 1, true)).starts_with("Update Tyrant here"));
         assert_eq!(
-            text("{\"hello\":{\"protocol\":1,\"agents\":3}}"),
+            text(&format!(
+                "{{\"hello\":{{\"protocol\":{PROTOCOL},\"agents\":3}}}}"
+            )),
             "Unexpected answer"
         );
     }

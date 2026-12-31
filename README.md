@@ -59,8 +59,9 @@ goals and decisions; Tyrant manages the agents.
 3. **Coordinate.** Agents never talk to each other. Each one ends with a short
    report, and Tyrant passes its result and notes to the tasks that need them.
 4. **Review.** Optionally, a second agent checks each finished task, preferring a
-   different one from the agent that did the work. Work that fails review goes
-   back with the feedback.
+   different one from the agent that did the work. Only a clear pass counts. Work
+   that fails goes back with the feedback, and work that no agent could review
+   comes to you.
 5. **Decide.** Questions, plans, tasks that failed three times and finished goals
    land in one inbox. Everything else stays out of your way.
 
@@ -96,6 +97,10 @@ When you let agents edit files in a Git repository, each task gets its own copy
 
 Files that Git ignores (`.env`, `node_modules`) are not in the copies. If your
 check needs them, let the check command set them up.
+
+**What can still be lost.** Cancelling a task deletes its unfinished work. Marking
+a goal done warns you first if work has not landed. Merging refuses to overwrite
+files of yours that are not in Git.
 
 Claude Code agents may only run commands you list under "Commands agents may run
 without asking", such as `cargo test`. Codex follows its own sandbox.
@@ -191,6 +196,7 @@ goals and the output of their agents) live in `~/.tyrant`.
 ```text
 tyrant [serve] [--port 4317] [--data-dir DIR] [--workspace DIR] [--read-only]
               [--rex] [--peer SSH_ALIAS] [--no-live] [--max-agents N]
+              [--max-hours N]
               [--reserve PERCENT]
 tyrant goal           Create, watch and answer goals. See tyrant goal --help
 tyrant check          Count local conversations without printing their contents
@@ -203,6 +209,7 @@ tyrant claude-usage   Read a Claude status-line event on stdin and store just it
 | `--workspace DIR` | New sessions may only start in `DIR` or below. Defaults to the current directory |
 | `--port N` | Listen on another port. Default 4317 |
 | `--max-agents N` | How many goal agents may run at once across all goals. 1 to 512, default 8 |
+| `--max-hours N` | An agent that works longer than this on one task is stopped. 1 to 72, default 6 |
 | `--reserve P` | Goal agents leave this percentage of every account's limit for you. 0 to 90, default 10 |
 | `--read-only` | Disables every agent action. Organization edits still work |
 | `--no-live` | Skips live status and account checks. History scanning stays on |
@@ -291,6 +298,13 @@ conversations, read-only. This is separate from running agents there.
 - **Requests are checked.** Each one must carry the expected `Host`, a
   same-origin `Origin` and a per-process token. Pages are served with a strict
   Content Security Policy and no inline script.
+- **A repository cannot command your agents.** Claude Code normally runs hooks and
+  starts MCP servers that a project configures. Goal agents ignore those, and
+  only read the project's `CLAUDE.md` or `AGENTS.md`. Turn on "Use this project's
+  own Claude settings" for a goal only if you trust the repository. Sessions
+  you start with **New agent** do use the project's settings.
+- **One user per computer.** Any user account on the same computer can open
+  Tyrant's page and act as you. Do not run it on a shared computer.
 - **Prompts never go astray.** A prompt goes only to a session Tyrant started,
   or to a Codex thread named by its exact UUID. Tyrant never picks a target from
   a title, a process ID, a working directory or the focused terminal.
@@ -314,6 +328,7 @@ conversations, read-only. This is separate from running agents there.
 | "Access expired. Reload Tyrant." | Tyrant was restarted. Reload the page |
 | "New agent" is missing | Tyrant was started with `--read-only` |
 | Claude limits are empty | Install the status-line wrapper, then send one message in that Claude session |
+| A machine says to update Tyrant there | Both sides need the same version. Copy the new binary to that machine |
 | A machine says "Tyrant is not installed there" | Copy the binary to `~/.tyrant/bin/tyrant` on that machine. It must be built for its system |
 | A peer shows nothing | Check that `ssh ALIAS tyrant check` works from this machine without a prompt |
 
