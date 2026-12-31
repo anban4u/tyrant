@@ -1,57 +1,69 @@
 # Tyrant
 
-<img src="docs/tyrant.svg" alt="Tyrant mascot: a pudgy cartoon king, grinning wickedly and pointing" width="160" align="right">
+<img src="docs/tyrant.svg" alt="Tyrant mascot: a pudgy cartoon king, grinning wickedly and pointing" width="150" align="right">
 
-A personal, local-first dashboard for your AI coding agents. One Rust binary
-serves one page on loopback and shows every Codex, Claude Code, Gemini CLI and
-OpenCode conversation on the machine, whichever terminal or app started it.
+One dashboard for all your AI coding agents. Tyrant is a single Rust binary that
+serves one page on your own machine and shows every Codex, Claude Code, Gemini
+CLI and OpenCode conversation on it, whichever terminal or app started it.
 
-Tyrant reads the history each agent already keeps. It does not copy transcripts
-into its own database, needs no server, and has no frontend build step.
+It reads the history each agent already keeps. It does not copy transcripts into
+its own database, needs no account or server, and sends nothing off your machine.
 
-## What it does
+![The Tyrant dashboard, shown with test data](docs/screenshot.png)
 
-- **One searchable library.** Finds sessions from Codex (JSONL, Zstandard and
-  legacy JSON rollouts), Claude Code (every profile, including subagents),
-  Gemini CLI and OpenCode (read-only SQLite). Search covers titles, projects and
-  message text.
-- **Subagents stay with their parent.** A session's subagents are nested under
-  its row, collapsed until you open them.
-- **Organization that survives.** Rename, pin, group and label any session.
-  Group the list by custom group, status, agent, account profile, project,
-  machine or model. Edits are stored in `~/.tyrant/organization.json` and never
-  touch the agent's own files.
-- **Managed sessions.** Start Codex or Claude Code from the page and follow up.
-  Codex runs through its App Server protocol, with steering, interrupt and
-  per-request approvals. Claude Code runs in plan mode, one process per turn.
-- **Queue to an existing Codex thread** by its exact thread UUID.
-- **Account and usage details.** In a side panel, for each session: the signed-in account, plan
-  and workspace, remaining usage per limit window, and the exact reset time.
-  Current account limits are kept apart from the snapshot recorded in the
-  conversation, and a chat recorded under another account is marked as such.
-- **Several Claude profiles.** Every Claude config directory (`~/.claude`,
-  `~/.claude-*`, `$CLAUDE_CONFIG_DIR`) is scanned, and each session is matched to
-  the account of its own profile.
-- **Optional Rex integration** (`--rex`): list agent panes, preview a screen and
-  jump to a pane.
-- **Read-only history from other machines** over SSH (`--peer`).
+## Quick start
 
-## Requirements
-
-- macOS or Linux, and a recent stable Rust toolchain (edition 2024).
-- The agent CLIs you want to see or control (`codex`, `claude`) on `PATH`.
-- Optional: [Rex](https://www.superlogical.com/rex/) for the pane picker, `ssh`
-  for peers.
-
-## Build and run
+You need a recent stable [Rust](https://rustup.rs) (1.88 at minimum; developed
+on 1.101) and at least one of the agents above already used on this machine.
 
 ```sh
+git clone <this repository's URL> tyrant
+cd tyrant
 cargo build --release
 ./target/release/tyrant serve --workspace ~/code
 ```
 
-Open the printed address (default `http://127.0.0.1:4317/`). Closing the browser
-does not stop anything.
+Open `http://127.0.0.1:4317/`. Your existing conversations appear within a few
+seconds. Replace `~/code` with the folder your projects live in: new agents can
+only be started inside it.
+
+To have `tyrant` on your `PATH`, run `cargo install --path .` instead of the
+build step.
+
+Stop it with Ctrl-C. Closing the browser tab stops nothing.
+
+## Using the dashboard
+
+| To do this | Do this |
+| --- | --- |
+| Find a conversation | Type in the search box (Cmd/Ctrl+K). It searches titles, projects, labels and message text |
+| Narrow the list | Use the left rail: Needs you, Live, Pinned, Managed, or a group, label, account or machine |
+| Change how the list is sectioned | "Group by": attention, group, status, agent, account, project, machine or model |
+| Read a conversation | Click its row. Each message has a Copy button |
+| See a session's subagents | Click "N subagents" under its row. They stay collapsed until you do |
+| Rename, pin, group or label | "Organize" on the open session, or the star to pin. This never changes the agent's own files |
+| Check account and limits | "Account & usage": who is signed in, the plan, how much of each limit is left and when it resets |
+| Start an agent | "New agent": choose Codex or Claude Code, a working directory and a prompt |
+| Follow up | Type in the box under a session Tyrant started. While a Codex turn is running you can steer or interrupt it |
+| Answer an approval request | A Codex session that needs you shows the directory and exact command. Allow it once or decline it there |
+
+Sessions started outside Tyrant are shown as "Observed": you can read, search
+and organize them. Tyrant only sends prompts to sessions it started itself, or
+to a Codex thread you name by its exact thread ID.
+
+## Where it looks
+
+| Agent | Location read |
+| --- | --- |
+| Codex | `~/.codex/sessions` and `archived_sessions` (or `$CODEX_HOME`) |
+| Claude Code | `~/.claude/projects`, every `~/.claude-*/projects`, and `$CLAUDE_CONFIG_DIR/projects` |
+| Gemini CLI | `~/.gemini/tmp` |
+| OpenCode | `~/.local/share/opencode/opencode.db`, opened read-only |
+
+Tyrant's own files (your names, groups, labels and pins, plus recorded Claude
+limits) live in `~/.tyrant`.
+
+## Options
 
 ```text
 tyrant [serve] [--port 4317] [--data-dir DIR] [--workspace DIR] [--read-only]
@@ -64,16 +76,20 @@ tyrant claude-usage   Read a Claude status-line event on stdin and store just it
 | Flag | Effect |
 | --- | --- |
 | `--workspace DIR` | New sessions may only start in `DIR` or below. Defaults to the current directory |
+| `--port N` | Listen on another port. Default 4317 |
 | `--read-only` | Disables every agent action. Organization edits still work |
-| `--rex` | Enables the Rex pane picker |
-| `--peer ALIAS` | Pulls `tyrant snapshot` from that SSH host every two minutes. Repeatable. `tyrant` must be on the peer's `PATH` |
 | `--no-live` | Skips live status and account checks. History scanning stays on |
 | `--data-dir DIR` | Where Tyrant keeps its own files. Defaults to `~/.tyrant` |
+| `--rex` | Enables the [Rex](https://www.superlogical.com/rex/) pane picker: list agent panes, preview a screen, jump to a pane |
+| `--peer ALIAS` | Shows read-only history from another machine. Repeatable. See below |
+
+`tyrant check` is a quick way to confirm what Tyrant can see before you open the
+page.
 
 ## Claude Code usage limits
 
 Claude Code reports its limit windows only to its status line. To record them,
-install Tyrant's wrapper in front of your existing status line:
+put Tyrant's wrapper in front of your status line:
 
 ```sh
 mkdir -p ~/.tyrant/bin
@@ -90,6 +106,8 @@ Then, in the `settings.json` of each Claude profile:
 }
 ```
 
+If you have no status line, leave out the part after the script name.
+
 The wrapper passes the event to your own status line unchanged, so the display
 stays as it was. Tyrant stores window names, remaining percentages and reset
 times under `~/.tyrant/claude-usage/`, one small file per session. It never
@@ -98,23 +116,55 @@ stores the status-line payload, prompts, tokens or keys.
 `~/.tyrant/bin/tyrant` is a separate copy of the binary. Copy it again after you
 rebuild.
 
-## Safety model
+## Several Claude accounts
 
-- The listener binds to IPv4 loopback only. Requests must carry the expected
-  `Host`, a same-origin `Origin` and a per-process token. Pages are served with a
-  strict Content Security Policy and no inline script.
-- A prompt goes only to a session Tyrant started, or to a Codex thread named by
-  its exact UUID. Tyrant never picks a target from a title, a process ID, a
-  working directory or the focused terminal.
-- Every action carries a one-time request ID and the session version it was
-  issued against. A stale or repeated request is rejected, not replayed.
-- Agent requests Tyrant does not understand are declined. Approvals are shown
-  with their directory and exact command, and resolve once.
-- Account details come from the CLIs' own commands (`codex app-server`,
-  `claude auth status`). Tyrant does not read credential files.
-- Each machine keeps its own credentials. A peer only sends transcripts.
+If you run Claude Code under more than one config directory (`~/.claude`,
+`~/.claude-work`, a custom `$CLAUDE_CONFIG_DIR`), Tyrant scans all of them. Each
+session is matched to the account of its own profile, and "New agent" lets you
+choose which profile to start under.
 
-## Tests
+## Other machines
+
+```sh
+tyrant serve --peer my-laptop
+```
+
+`my-laptop` is an SSH host you can already reach without a password prompt, with
+`tyrant` on its `PATH`. Every two minutes Tyrant runs `tyrant snapshot` there and
+lists that machine's conversations, read-only. Credentials stay on the machine
+they belong to; a peer only sends transcripts.
+
+## Privacy and safety
+
+- **Local only.** The listener binds to IPv4 loopback. Tyrant has no telemetry
+  and makes no outbound connections of its own; the only network use is the
+  `ssh` you ask for with `--peer`, and whatever the agent CLIs do themselves.
+- **Requests are checked.** Each one must carry the expected `Host`, a
+  same-origin `Origin` and a per-process token. Pages are served with a strict
+  Content Security Policy and no inline script.
+- **Prompts never go astray.** A prompt goes only to a session Tyrant started,
+  or to a Codex thread named by its exact UUID. Tyrant never picks a target from
+  a title, a process ID, a working directory or the focused terminal.
+- **No replays.** Every action carries a one-time request ID and the session
+  version it was issued against. A stale or repeated request is rejected.
+- **Approvals are explicit.** Agent requests Tyrant does not understand are
+  declined. Approvals are shown with their directory and exact command.
+- **No credential files.** Account details come from the CLIs' own commands
+  (`codex app-server`, `claude auth status`).
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| The port is already in use | Start with `--port 4400` (any free port) |
+| "Another Tyrant process is using this data directory" | Tyrant is already running. Stop it, or give the second one its own `--data-dir` |
+| No conversations appear | Run `tyrant check`. If it counts none, the agents keep their history somewhere other than the locations above |
+| "Access expired. Reload Tyrant." | Tyrant was restarted. Reload the page |
+| "New agent" is missing | Tyrant was started with `--read-only` |
+| Claude limits are empty | Install the status-line wrapper, then send one message in that Claude session |
+| A peer shows nothing | Check that `ssh ALIAS tyrant check` works from this machine without a prompt |
+
+## Development
 
 ```sh
 cargo test
@@ -130,8 +180,6 @@ agent. The browser check needs Playwright on `NODE_PATH`:
 python3 tests/smoke.py node tests/browser.cjs
 ```
 
-## Layout
-
 | Path | Responsibility |
 | --- | --- |
 | `src/main.rs` | Arguments, startup, background threads |
@@ -141,13 +189,18 @@ python3 tests/smoke.py node tests/browser.cjs
 | `src/connect.rs` | Live status, SSH peers, optional Rex integration |
 | `src/usage.rs` | Accounts, limit windows, Claude status-line capture |
 | `src/web.rs` | HTTP API and embedded page |
-| `web/` | The dashboard: plain HTML, CSS and JavaScript |
+| `web/` | The dashboard: plain HTML, CSS and JavaScript, no build step |
 | `scripts/` | Claude status-line wrapper |
 | `docs/design.md` | Design, current state and roadmap |
 
 ## Status
 
-Tyrant is an early personal tool. Managed sessions live in memory, so restarting
-Tyrant ends its control of them (their transcripts remain). Remote machines are
-read-only. See [docs/design.md](docs/design.md) for what is built and what is
-planned.
+Tyrant is an early personal tool, developed and tested on macOS. Linux should
+work but is untested, and Windows has not been tried. Managed sessions live in
+memory, so restarting Tyrant ends its control of them (their transcripts
+remain). Other machines are read-only. See [docs/design.md](docs/design.md) for
+what is built and what is planned.
+
+## License
+
+[MIT](LICENSE)

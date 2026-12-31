@@ -4,6 +4,9 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2026-12-31
 
+- 16:50 Public release prep: README rewritten for new users (quick start, usage,
+  troubleshooting), fixture screenshot, MIT `LICENSE`, package metadata.
+- 16:35 Header logo enlarged to 40 px.
 - 16:30 Logo changed to the "Brat" design (grinning king) in `web/logo.svg` and
   `docs/tyrant.svg`.
 - 16:23 README: logo, subagent nesting, usage side panel.
