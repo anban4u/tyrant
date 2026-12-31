@@ -47,10 +47,17 @@ let mode = '',
   overview = null;
 const collapsed = new Set(),
   expanded = new Map(),
-  drafts = new Map(),
   byId = new Map(),
   children = new Map(),
   limits = new Map();
+// They outlive a reload, which a restart of Tyrant asks for.
+const drafts = {
+  get: (id) => sessionStorage.getItem('draft:' + id) || '',
+  set: (id, text) => sessionStorage.setItem('draft:' + id, text),
+  delete: (id) => sessionStorage.removeItem('draft:' + id),
+};
+// The session from before a reload, until it is found or the human chose another.
+let reopen = sessionStorage.getItem('open');
 const PAGE = 200;
 const filters = { view: 'all', group: '', label: '', account: '', machine: '' };
 const unique = (values) => [...new Set(values)].sort((a, b) => a.localeCompare(b));
@@ -105,7 +112,7 @@ function tone(s) {
   if (s.state === 'Needs you') return 's0';
   if (['Running', 'Starting'].includes(s.state)) return 's1';
   if (['Ready', 'Idle', 'Open'].includes(s.state)) return 's2';
-  return ['Offline', 'Failed', 'Disconnected'].includes(s.state) ? 's4' : 's3';
+  return ['Offline', 'Failed', 'Disconnected', 'Interrupted'].includes(s.state) ? 's4' : 's3';
 }
 const tag = (s) =>
   s.state ? '<span class="tag ' + tone(s) + '">' + esc(s.state) + '</span>' : '<span></span>';
@@ -442,7 +449,8 @@ async function refresh(wanted, manual = false) {
     connected();
     rail();
     list();
-    const wantedRow = byId.get(wanted || current?.id);
+    const wantedRow = byId.get(wanted || (byId.has(reopen) ? reopen : current?.id));
+    if (!result.scanning) reopen = '';
     const first = rows[0] && !isMatch(rows[0]) ? childrenOf(rows[0]).find(isMatch) : rows[0];
     const active = wantedRow && rows.includes(topOf(wantedRow)) ? wantedRow : first;
     if (!active) {
@@ -471,6 +479,7 @@ async function refresh(wanted, manual = false) {
     const refreshTranscript =
       changed ||
       active.managed ||
+      current.managed ||
       active.updated !== current.updated ||
       active.count !== current.count ||
       !signature;
@@ -488,6 +497,7 @@ async function refresh(wanted, manual = false) {
 }
 function select(s) {
   current = s;
+  if (!settings.scanning) sessionStorage.setItem('open', s.id);
   messages = [];
   startAt = 0;
   lastView = '';
@@ -518,7 +528,11 @@ function header() {
       (s.pinned ? 'pinned' : '') +
       '" aria-label="' +
       (s.pinned ? 'Unpin' : 'Pin') +
-      ' session"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24"><path d="M12 3l2.7 5.6 6.1.8-4.5 4.3 1.1 6.1L12 16.9 6.6 19.8l1.1-6.1L3.2 9.4l6.1-.8z"/></svg></button><button id="organize" data-key="organize">Organize</button><button id="details" data-key="details" aria-controls="usagePanel" aria-pressed="' +
+      ' session"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24"><path d="M12 3l2.7 5.6 6.1.8-4.5 4.3 1.1 6.1L12 16.9 6.6 19.8l1.1-6.1L3.2 9.4l6.1-.8z"/></svg></button><button id="organize" data-key="organize">Organize</button>' +
+      (s.managed && !settings.readOnly && !['Starting', 'Running', 'Needs you'].includes(s.state)
+        ? '<button id="forget" data-key="forget" title="Its history stays">Stop managing</button>'
+        : '') +
+      '<button id="details" data-key="details" aria-controls="usagePanel" aria-pressed="' +
       showingUsage +
       '">Account &amp; usage</button></div></div>' +
       (parent
@@ -650,9 +664,16 @@ function composer(t) {
       '</code><span class="path">' +
       esc(t.approval.cwd || s.cwd) +
       '</span><div class="row"><button data-action="accept" class="primary">Allow once</button><button data-action="decline">Deny</button></div></div>';
+  } else if (s.managed && s.state === 'Open elsewhere') {
+    html =
+      '<div class="prompt"><p>' +
+      esc(t.error) +
+      '</p><div class="row"><button data-action="take">Use it here anyway</button></div></div>';
   } else if (
     s.queue ||
-    (s.managed && !s.busy && (s.state === 'Ready' || (s.state === 'Running' && s.agent === 'Codex')))
+    (s.managed &&
+      !s.busy &&
+      (['Ready', 'Interrupted'].includes(s.state) || (s.state === 'Running' && s.agent === 'Codex')))
   ) {
     const action = s.queue ? 'queue' : s.state === 'Running' ? 'steer' : 'send';
     const note = s.queue
@@ -664,7 +685,7 @@ function composer(t) {
       '<div class="box"><textarea id="prompt" rows="2" aria-label="Prompt" placeholder="Message ' +
       esc(s.agent) +
       '…">' +
-      esc(drafts.get(s.id) || '') +
+      esc(drafts.get(s.id)) +
       '</textarea><div class="spread"><div id="composeNote"><span>' +
       note +
       '</span> <span>' +
@@ -696,7 +717,7 @@ function composer(t) {
   $('composer').innerHTML =
     html +
     (s.truncated ? '<small class="truncated">Long messages shortened for display.</small>' : '') +
-    (t.error ? '<p class="error">' + esc(t.error) + '</p>' : '');
+    (t.error && s.state !== 'Open elsewhere' ? '<p class="error">' + esc(t.error) + '</p>' : '');
   for (const button of $('composer').querySelectorAll('[data-action]')) {
     button.disabled = frozen;
     button.onclick = () => control(s, button.dataset.action);
@@ -705,11 +726,12 @@ function composer(t) {
 }
 async function control(s, action) {
   if (frozen || s.id !== current?.id) return;
-  const prompt = drafts.get(s.id) || '';
+  const prompt = drafts.get(s.id);
   if (['queue', 'steer', 'send'].includes(action) && !prompt.trim()) {
     $('prompt')?.focus();
     return;
   }
+  if (action === 'forget' && !confirm('Stop managing ' + s.title + '? Its history stays.')) return;
   if (action === 'interrupt' && !confirm('Interrupt the current turn in ' + s.title + '?')) return;
   if (
     action === 'queue' &&
@@ -858,6 +880,7 @@ $('list').onclick = (e) => {
     return;
   }
   if (b.dataset.id !== undefined) {
+    reopen = '';
     select(byId.get(b.dataset.id));
     document.body.classList.add('detail');
   }
@@ -893,6 +916,7 @@ $('detail').onclick = async (e) => {
       editing = current;
       openEditor();
     }
+    if (b.id === 'forget') await control(current, 'forget');
     if (b.id === 'pin') await organize(current, { ...current.org, pinned: !current.pinned });
     if (b.id === 'earlier') loadThread(false, true);
     if (b.id === 'back') document.body.classList.remove('detail');

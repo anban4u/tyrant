@@ -51,7 +51,7 @@ fn publish(dir: &Path, name: &str, text: &str) -> io::Result<()> {
     fs::write(&tmp, text)?;
     fs::rename(tmp, dir.join(name))
 }
-fn number(dir: &Path, name: &str) -> Option<i32> {
+pub fn number(dir: &Path, name: &str) -> Option<i32> {
     fs::read_to_string(dir.join(name)).ok()?.trim().parse().ok()
 }
 
@@ -114,7 +114,12 @@ fn agent(dir: &Path) -> Result<i32> {
         let mode = if write { "acceptEdits" } else { "plan" };
         cmd.args(["-p", "--output-format", "stream-json", "--verbose"])
             .args(["--permission-mode", mode, "--permission-prompts", "none"])
-            .args(["--session-id", get("session")]);
+            .args([if kind == "follow-up" {
+                "--resume"
+            } else {
+                "--session-id"
+            }])
+            .arg(get("session"));
         if !get("model").is_empty() {
             cmd.args(["--model", get("model")]);
         }
@@ -143,9 +148,11 @@ fn agent(dir: &Path) -> Result<i32> {
         return Ok(-1);
     }
     let program = cmd.get_program().to_string_lossy().into_owned();
-    let child = cmd
+    if !matches!(kind, "turn" | "follow-up") {
         // `tyrant goal` tells its callers apart by this.
-        .env("TYRANT_RUN", dir.file_name().unwrap_or_default())
+        cmd.env("TYRANT_RUN", dir.file_name().unwrap_or_default());
+    }
+    let child = cmd
         .current_dir(get("cwd"))
         .stdout(File::create(dir.join("out.jsonl"))?)
         .stderr(File::create(dir.join("err.txt"))?)
@@ -895,8 +902,8 @@ fn tidy(store: &Store, runs: &Path, s: &Sweep) -> Result<()> {
     }
     if wait { Ok(()) } else { store.swept(s) }
 }
-/// Whether the wrapper of a run that was given up is still there, or about to appear.
-fn going(dir: &Path, updated: i64) -> bool {
+/// Whether the wrapper of a run is still there, or about to appear.
+pub fn going(dir: &Path, updated: i64) -> bool {
     if dir.join("exit").exists() {
         return false;
     }

@@ -745,7 +745,8 @@ a:focus-visible,
   background: white;
   border-bottom: 1px solid var(--line);
 }
-.top .spread {
+.top .spread,
+.top .row {
   flex-wrap: wrap;
 }
 .top .tag {

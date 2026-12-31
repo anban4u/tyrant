@@ -85,6 +85,12 @@ Tyrant process
   server request is declined.
 - **Codex, existing thread.** `codex queue --thread <uuid> --message <text>` for
   a local thread named by its exact UUID. Reported as queued, not as executed.
+- **Across restarts.** The table `managed` holds which sessions were started here,
+  never their text. After a restart they can be continued: Claude Code with
+  `--resume`, Codex with `thread/resume` and the exact stored thread ID, and only
+  when the human sends something. A Claude turn runs in a detached wrapper, like a
+  goal worker, so it finishes on its own. A session that another process holds
+  open, or that changed within the last minute, needs a confirmation first.
 - **Claude Code, managed.** One `claude -p --output-format stream-json` process
   per turn, in plan mode with permission prompts denied, continued with
   `--resume`. The launcher chooses the profile.
@@ -250,8 +256,8 @@ Security Policy, no inline script or style, bodies capped at 64 KB (12 MB for
 
 ## Known limits
 
-- Managed sessions live in memory. Restarting Tyrant ends its control of them;
-  their transcripts stay in the agent's own history.
+- A restart of Tyrant interrupts the running turn of a managed Codex session,
+  whose app-server speaks over stdio.
 - The page polls. There is no event stream and no token-by-token output beyond
   the current reply of a managed session.
 - A peer sends its whole history snapshot each time.
@@ -269,6 +275,8 @@ Security Policy, no inline script or style, bodies capped at 64 KB (12 MB for
 - Open question: the `machines` smoke test failed once in more than twenty runs,
   on a badly overloaded computer, because of a task's extra attempt, machine or
   commit. The cause is unknown. The test now prints the reason of extra attempts.
+- Open question: a browser check once timed out waiting for work to land after
+  "Accept without review". 168 repetitions of that step all landed.
 
 ## Planned
 
@@ -279,9 +287,7 @@ In rough order:
    repository unless `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `--pure` stop it,
    which is not verified, and two runs at the same time can fail with "database
    is locked". Gemini CLI (0.7.0) has no switch to ignore a project's settings.
-2. **Durable interactive sessions.** A journal per managed session so a restart
-   can reattach to it.
-3. **Rex bindings.** Join a pane to a session only through a trusted runtime
+2. **Rex bindings.** Join a pane to a session only through a trusted runtime
    signal or an explicit user binding, re-verified on reconnect.
 
 ## Acceptance checks for the planned work

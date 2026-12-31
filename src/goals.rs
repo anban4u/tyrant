@@ -103,7 +103,7 @@ PRAGMA user_version=1;"#;
 /// started. `homes` says where a goal has a repository. `answers` are the human's, by the question
 /// as `question_key` has it. A rule holds in `folder`, or everywhere, and may come from the answer of
 /// a task. `outcomes` has a row for each attempt that is over, for good. `shares` says who else may read
-/// a goal, and when they last did.
+/// a goal, and when they last did. `managed` are the interactive sessions, see `Managed`.
 const EXTRA: &str = "CREATE INDEX IF NOT EXISTS events_kind ON events(kind,at,goal);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,goal TEXT NOT NULL,n INTEGER NOT NULL);
 INSERT OR IGNORE INTO sessions SELECT session,goal,n FROM tasks WHERE session!='';
@@ -131,7 +131,10 @@ CREATE INDEX IF NOT EXISTS outcomes_at ON outcomes(at);
 CREATE INDEX IF NOT EXISTS outcomes_task ON outcomes(goal,n);
 CREATE TABLE IF NOT EXISTS shares(goal TEXT NOT NULL,login TEXT NOT NULL,notes INTEGER NOT NULL,
  changes INTEGER NOT NULL,created INTEGER NOT NULL,seen INTEGER NOT NULL DEFAULT 0,
- PRIMARY KEY(goal,login));";
+ PRIMARY KEY(goal,login));
+CREATE TABLE IF NOT EXISTS managed(id TEXT PRIMARY KEY,agent TEXT NOT NULL,native TEXT NOT NULL,
+ profile TEXT NOT NULL,cwd TEXT NOT NULL,model TEXT NOT NULL,write INTEGER NOT NULL,
+ created INTEGER NOT NULL,updated INTEGER NOT NULL,state TEXT NOT NULL,error TEXT NOT NULL);";
 /// The first accounts were all on this computer, and their key did not say so. The table is made
 /// again by `EXTRA`.
 const OLD_ACCOUNTS: &str = "BEGIN; ALTER TABLE accounts RENAME TO old_accounts;";
@@ -1900,6 +1903,21 @@ fn reachable(runners: &[Runner], repository: bool, write: bool, isolate: bool) -
     Ok(())
 }
 
+/// An interactive session that Tyrant started, to be managed again after a restart.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Managed {
+    pub id: String,
+    pub agent: String,
+    pub native: String,
+    pub profile: String,
+    pub cwd: String,
+    pub model: String,
+    pub write: bool,
+    /// When its state last changed.
+    pub updated: i64,
+    pub state: String,
+    pub error: String,
+}
 pub struct Store {
     db: Mutex<Connection>,
     /// The percentage of every account's limit that workers leave alone.
@@ -3428,6 +3446,37 @@ impl Store {
         })?;
         Ok(rows.into_iter().collect())
     }
+    /// Add or update an interactive session.
+    pub fn manage(&self, m: &Managed) -> Result<()> {
+        self.db.lock().unwrap().execute(
+            "INSERT INTO managed VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10) ON CONFLICT(id) DO UPDATE
+             SET model=excluded.model,updated=excluded.updated,state=excluded.state,error=excluded.error",
+            params![m.id, m.agent, m.native, m.profile, m.cwd, m.model, m.write, m.updated, m.state, m.error],
+        )?;
+        Ok(())
+    }
+    pub fn managed(&self) -> Result<Vec<Managed>> {
+        let sql = "SELECT id,agent,native,profile,cwd,model,write,updated,state,error FROM managed";
+        collect(&self.db.lock().unwrap(), sql, [], |r| {
+            Ok(Managed {
+                id: r.get(0)?,
+                agent: r.get(1)?,
+                native: r.get(2)?,
+                profile: r.get(3)?,
+                cwd: r.get(4)?,
+                model: r.get(5)?,
+                write: r.get(6)?,
+                updated: r.get(7)?,
+                state: r.get(8)?,
+                error: r.get(9)?,
+            })
+        })
+    }
+    pub fn unmanage(&self, id: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("DELETE FROM managed WHERE id=?", [id])?;
+        Ok(())
+    }
 }
 /// What the page calls this state, and what a filter may.
 fn said(state: &str) -> &'static str {
@@ -3620,6 +3669,31 @@ mod tests {
         all.iter().filter(|e| e["kind"] == kind).count()
     }
 
+    #[test]
+    fn managed_sessions_are_remembered() {
+        let (s, _) = setup(false, false, &[]);
+        let mut m = Managed {
+            id: "Local:Codex:1".into(),
+            agent: "Codex".into(),
+            native: "1".into(),
+            cwd: "/work".into(),
+            model: "m".into(),
+            write: true,
+            updated: 5,
+            state: "Running".into(),
+            ..Default::default()
+        };
+        s.manage(&m).unwrap();
+        (m.updated, m.state, m.error) = (9, "Failed".into(), "why".into());
+        s.manage(&m).unwrap();
+        assert_eq!(s.managed().unwrap(), [m.clone()]);
+        let created: i64 = (s.db.lock().unwrap())
+            .query_row("SELECT created FROM managed", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(created, 5);
+        s.unmanage(&m.id).unwrap();
+        assert!(s.managed().unwrap().is_empty());
+    }
     #[test]
     fn report_last_block_wins() {
         let text = format!(

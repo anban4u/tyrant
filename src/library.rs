@@ -75,6 +75,9 @@ pub struct Session {
     pub messages: Vec<Message>,
     #[serde(skip)]
     pub search: String,
+    /// When its file last changed, in ms.
+    #[serde(skip)]
+    pub changed: i64,
 }
 pub fn clip(s: &str, limit: usize) -> String {
     if s.len() <= limit {
@@ -164,6 +167,8 @@ pub struct Library {
     pub warnings: Vec<String>,
     pub peers: BTreeMap<String, bool>,
     pub live: BTreeMap<String, String>,
+    /// Whether `live` was filled, or never will be.
+    pub looked: bool,
     pub revision: u64,
 }
 /// Make a folder that only this user can enter, or make one that exists so.

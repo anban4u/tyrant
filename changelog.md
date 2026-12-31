@@ -4,6 +4,9 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 01:39 Sessions started with New agent are managed again after a restart, and a
+  running Claude Code answer finishes meanwhile. Tried with real Claude Code; the
+  Codex call was checked against the schema that Codex 0.180.0 exports.
 - 00:53 Share chosen goals, read-only, over Tailscale: `--share PORT`, a Share
   dialog, `tyrant goal share` (`src/share.rs`, `src/goals/shares.rs`). Tested with
   a fake Tailscale only.

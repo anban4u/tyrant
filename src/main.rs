@@ -162,6 +162,7 @@ fn main() -> Result<(), Error> {
         .open(dir.join("tyrant.lock"))?;
     lock.try_lock()
         .map_err(|_| "Another Tyrant process is using this data directory")?;
+    library.looked = !live;
     for peer in &peers {
         library.peers.insert(peer.clone(), false);
     }
@@ -237,14 +238,19 @@ fn main() -> Result<(), Error> {
                     .into_iter()
                     .chain(connect::claude_status(&profiles))
                     .collect();
-                l.write().unwrap().live = live;
+                let mut lib = l.write().unwrap();
+                (lib.live, lib.looked) = (live, true);
+                drop(lib);
                 thread::sleep(Duration::from_secs(12))
             }
         });
     }
+    let sessions = app.clone();
     thread::spawn(move || {
+        let mut back = read_only;
         loop {
             scanner.scan(&shared);
+            sessions.reclaim(&mut back);
             thread::sleep(Duration::from_secs(3));
         }
     });

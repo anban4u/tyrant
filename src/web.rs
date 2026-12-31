@@ -204,6 +204,18 @@ fn summary(
     v
 }
 impl App {
+    /// After each scan: manage the sessions of the last run again, once it is known what other
+    /// programs do with them, and look whether they still do.
+    pub fn reclaim(&self, done: &mut bool) {
+        let lib = self.lib.read().unwrap();
+        if !*done && lib.looked {
+            *done = true;
+            agents::restore(&self.jobs, &self.goals, &self.data_dir.join("turns"), &lib)
+        }
+        for j in self.jobs.lock().unwrap().values_mut() {
+            j.look_around(&lib)
+        }
+    }
     pub fn handle(&self, mut req: Request) {
         if field(&req, "Host") != Some(&self.host)
             || field(&req, "Sec-Fetch-Site").is_some_and(|v| !matches!(v, "none" | "same-origin"))
@@ -881,23 +893,25 @@ impl App {
             return Err("Enter a prompt of 1–32,000 bytes".into());
         }
         self.once(b, "This request was already submitted. Check the session.")?;
+        let (jobs, turns) = (self.jobs.clone(), self.data_dir.join("turns"));
         if action == "start" {
             let model = model(b)?;
             let cwd = self.folder(b)?;
+            let mut info = Session::new(string(b, "agent"), "");
+            info.cwd = cwd.to_string_lossy().into_owned();
+            info.model = model.into();
             let id = match string(b, "agent") {
-                "Codex" => agents::launch_codex(
-                    self.jobs.clone(),
-                    &cwd,
-                    model,
-                    prompt,
-                    b["write"] == true,
-                )?,
+                "Codex" => {
+                    let write = b["write"] == true;
+                    agents::launch_codex(jobs, &self.goals, info, prompt, write, false)?
+                }
                 "Claude Code" => {
                     let profile = string(b, "profile");
                     if !self.profiles.iter().any(|p| p == profile) {
                         return Err("Unknown Claude profile".into());
                     }
-                    agents::launch_claude(self.jobs.clone(), &cwd, model, prompt, profile, None)?
+                    info.profile = profile.into();
+                    agents::launch_claude(jobs, &self.goals, &turns, info, prompt, None)?
                 }
                 _ => return Err("Unsupported agent".into()),
             };
@@ -923,21 +937,31 @@ impl App {
             return Ok(json!({"queued":true}));
         }
         let version = b["version"].as_u64().ok_or("Missing session version")?;
-        let mut jobs = self.jobs.lock().unwrap();
-        let job = jobs.get_mut(id).ok_or("Session is not managed here")?;
-        if job.info.agent == "Claude Code" && action == "send" {
-            let info = job.info.clone();
-            drop(jobs);
-            agents::launch_claude(
-                self.jobs.clone(),
-                std::path::Path::new(&info.cwd),
-                &info.model,
-                prompt,
-                &info.profile,
-                Some((&info.native, version)),
-            )?;
+        let lib = self.lib.read().unwrap();
+        let mut all = jobs.lock().unwrap();
+        let job = all.get_mut(id).ok_or("Session is not managed here")?;
+        job.look_around(&lib);
+        drop(lib);
+        let info = job.info.clone();
+        if action == "send" && info.agent == "Claude Code" {
+            drop(all);
+            agents::launch_claude(jobs, &self.goals, &turns, info, prompt, Some(version))?;
+        } else if action == "send" && job.apart() {
+            job.claim(version)?;
+            let write = job.write;
+            drop(all);
+            let sent = agents::launch_codex(jobs, &self.goals, info, prompt, write, true);
+            if let Err(e) = sent {
+                if let Some(j) = self.jobs.lock().unwrap().get_mut(id) {
+                    j.release(&e)
+                }
+                return Err(e);
+            }
         } else {
-            job.control(action, prompt, version)?
+            job.control(action, prompt, version)?;
+            if action == "forget" {
+                all.remove(id);
+            }
         }
         Ok(json!({"id":id}))
     }

@@ -229,6 +229,11 @@ Sessions started outside Tyrant are shown as "Observed": you can read, search
 and organize them. Tyrant only sends prompts to sessions it started itself, or
 to a Codex thread you name by its exact thread ID.
 
+Sessions you start here survive a restart of Tyrant for 14 days. A Claude Code
+answer that is being written goes on meanwhile; a Codex turn is interrupted, and
+your next message continues the conversation. If a session may be open in another
+program, Tyrant says so and asks before it uses it.
+
 ## Where it looks
 
 | Agent | Location read |
@@ -425,10 +430,8 @@ python3 tests/smoke.py node tests/browser.cjs
 Tyrant is an early personal tool, developed and tested on macOS. Goals are new:
 their tests use fake agents, including a run of 1,000 tasks. With real agents they
 have been tried on small goals with Claude Code. Linux should
-work but is untested, and Windows has not been tried. Managed sessions live in
-memory, so restarting Tyrant ends its control of them (their transcripts
-remain). Running agents on other machines is tested only with a simulated SSH
-connection so far. See [docs/design.md](docs/design.md) for
+work but is untested, and Windows has not been tried. Running agents on other machines is tested only with a simulated SSH
+connection so far, and sharing only with a simulated Tailscale. See [docs/design.md](docs/design.md) for
 what is built and what is planned.
 
 ## License

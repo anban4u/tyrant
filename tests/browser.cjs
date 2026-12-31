@@ -1628,6 +1628,54 @@ const width = Number(process.argv[3]);
     await page.waitForSelector('.agent');
     await select('webhook');
     await page.waitForSelector('#top .chip:has-text("urgent")');
+    // Tyrant is killed and started again while a message is not sent yet.
+    fs.writeFileSync(root + '/history', '');
+    const { id: kept } = await api('action', {
+      action: 'start',
+      agent: 'Claude Code',
+      profile: '',
+      cwd: '.',
+      prompt: 'Sort the parcels',
+      request: crypto.randomUUID(),
+    });
+    await page.evaluate(() => window.eval('refresh')());
+    await select('Sort the parcels');
+    await page.waitForSelector('[data-action=send]');
+    await page.fill('#prompt', 'Then the letters');
+    await fits();
+    await targets('#top');
+    await shot('managed');
+    const far = (await api('sessions')).sessions.filter((s) => s.machine !== 'Local');
+    assert.deepEqual(errors, []);
+    // Its transcript is old, but Claude Code says that it is open.
+    const sessionId = kept.split(':')[2];
+    fs.utimesSync(root + '/.claude/projects/again/' + sessionId + '.jsonl', 1.7e9, 1.7e9);
+    fs.writeFileSync(root + '/agents.json', JSON.stringify([{ sessionId, status: 'idle' }]));
+    fs.writeFileSync(root + '/restart', '');
+    await until(() => !fs.existsSync(root + '/restart'));
+    // Another machine may be known before the sessions of this one.
+    const early = { sessions: far, scanning: true, warnings: [], root: '/', profiles: [''], peers: {} };
+    await page.route('**/api/sessions', (route) => route.fulfill({ json: early }));
+    await page.reload();
+    await page.waitForSelector('#top h1:text-is("Remote history")', { state: 'attached' });
+    await page.unroute('**/api/sessions');
+    // Nothing could be loaded in between.
+    errors.length = 0;
+    if (width !== 1360) await select('Sort the parcels');
+    await page.waitForSelector('[data-action=take]');
+    assert.match(await page.innerText('#composer'), /^This session may be open in another program\. Close it there first\.\s+Use it here anyway$/);
+    await targets('#composer');
+    await shot('elsewhere');
+    await click('[data-action=take]');
+    await page.waitForSelector('[data-action=send]');
+    assert.equal(await page.inputValue('#prompt'), 'Then the letters');
+    await click('[data-action=send]');
+    await page.waitForSelector('.entry:has-text("Claude fixture: Then the letters")');
+    await page.waitForSelector('[data-action=send]');
+    assert.equal(await page.inputValue('#prompt'), '');
+    await click('#forget');
+    await page.waitForSelector('#composer:has-text("Transcript only")');
+    assert.equal(await page.locator('#forget').count(), 0);
     assert.deepEqual(errors, []);
     console.log('Browser checks passed at width ' + width);
     await page.close();

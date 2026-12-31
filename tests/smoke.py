@@ -97,6 +97,12 @@ def refusal(prompt):
  told=re.search(r'\[fake:error:([^\]]*)\]',task(prompt)[0])
  if told:return told.group(1).replace('{n}',str(int(uuid.uuid4())%100000))
  return ERROR if '[fake:error]' in prompt else ''
+def recorded(path,*lines):
+ # The transcript of an interactive session, for the parts that ask for one.
+ if not (Path.home()/'history').exists():return
+ path.parent.mkdir(parents=True,exist_ok=True)
+ with path.open('a') as f:
+  for line in lines:f.write(json.dumps(dict(line,timestamp=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())))+'\n')
 def reply(prompt):
  return 'Working on it.\n```tyrant\n'+json.dumps(worker(prompt))+'\n```'
 tool=Path(sys.argv[0]).name
@@ -134,7 +140,8 @@ elif tool=='rex':
  else:sys.exit(1)
 elif tool=='claude':
  if args[:1]==['agents']:
-  print('[]'); sys.exit()
+  busy=Path.home()/'agents.json'
+  print(busy.read_text() if busy.exists() else '[]'); sys.exit()
  if args[:2]==['auth','status']:
   name='second' if 'CLAUDE_CONFIG_DIR' in os.environ else 'default'
   send(loggedIn=True,email=name+'@example.com',subscriptionType='max',authMethod='claude.ai',orgName='org-'+name,orgId='org-'+name)
@@ -169,6 +176,13 @@ elif tool=='claude':
   send(type='result',is_error=False,result=text)
   sys.exit()
  (Path.home()/'claude-env').write_text(os.environ.get('CLAUDE_CONFIG_DIR',''))
+ with (Path.home()/'turns').open('a') as f:f.write(json.dumps(dict(cwd=os.getcwd(),args=args,run=os.environ.get('TYRANT_RUN')))+'\n')
+ sid=args[args.index('--resume' if '--resume' in args else '--session-id')+1]
+ log=Path(os.environ.get('CLAUDE_CONFIG_DIR',Path.home()/'.claude'))/'projects/again'/(sid+'.jsonl')
+ recorded(log,dict(type='user',sessionId=sid,cwd=os.getcwd(),message=dict(content=prompt)))
+ pause=re.search(r'\[fake:sleep:(\d+)\]',prompt)
+ if pause:time.sleep(int(pause.group(1)))
+ recorded(log,dict(type='assistant',sessionId=sid,cwd=os.getcwd(),message=dict(content='Claude fixture: '+prompt)))
  send(type='assistant',message=dict(content=[dict(type='text',text='Claude fixture: '+prompt)]))
  send(type='result',is_error=False)
 elif args[0]=='exec':
@@ -210,8 +224,13 @@ else:
   elif method=='thread/start':
    assert params['sandbox']=='read-only'
    send(id=o['id'],result=dict(thread=dict(id=tid),model='test-model'))
+  elif method=='thread/resume':
+   with (Path.home()/'resumed').open('a') as f:f.write(json.dumps(params)+'\n')
+   other=(Path.home()/'other-thread').exists()
+   send(id=o['id'],result=dict(thread=dict(id='4'+tid[1:] if other else tid),model='test-model'))
   elif method=='turn/start':
    assert params['threadId']==tid
+   recorded(Path.home()/'.codex/sessions'/('rollout-'+tid+'.jsonl'),dict(type='session_meta',payload=dict(id=tid,cwd=os.getcwd())),dict(type='response_item',payload=dict(type='message',role='user',content=params['input'][0]['text'])))
    send(id=o['id'],result=dict(turn=dict(id='current')))
    send(method='turn/started',params=dict(threadId=tid,turn=dict(id='current')))
    send(method='item/agentMessage/delta',params=dict(threadId=tid,turnId='current',delta='Live fixture'))
@@ -297,9 +316,9 @@ def start(root,*extra,live=False):
 
 @contextmanager
 def served(root,*extra,**options):
-    p=start(root,*extra,**options)
-    try:yield
-    finally:stop(p)
+    up=[start(root,*extra,**options)]
+    try:yield up
+    finally:stop(up[0])
 
 def api(name,expected=200,/,**data):
     headers={'Origin':base,'X-Tyrant':token,'Content-Type':'application/json'}
@@ -881,6 +900,79 @@ def guards(root,data):
         assert (far/'late').read_text()=='The agent ran for more than 0.0001 hours.' and not alive(int((far/'pid').read_text()))
         goal(action='cancel',id=g,n=1)
         until((out.parent/'exit').exists)
+
+def again(root,data):
+    """Interactive sessions are managed again after the server was killed."""
+    (root/'history').touch()
+    codex='Local:Codex:'+C
+    work=str((root/'workspace').resolve())
+    def row(id_):return next((s for s in api('sessions')['sessions'] if s['id']==id_),{})
+    def start_(prompt,**more):return action('start',cwd='.',agent='Claude Code',prompt=prompt,**more)['id']
+    def aged():
+        # As if nobody had worked in any session lately.
+        for p in [*(root/'.codex/sessions').glob('*'),*root.glob('.claude*/projects/again/*')]:os.utime(p,(time.time()-120,)*2)
+    def turn(id_):return data/'turns'/id_.split(':')[2]
+    def read(name):return [json.loads(l) for l in (root/name).read_text().splitlines()]
+    with served(root) as up:
+        second=until(lambda:api('sessions')['profiles'])[1]
+        action('start',cwd='.',agent='Codex',prompt='try this')
+        action('interrupt',id=codex,version=state(codex,'Running')['version'])
+        state(codex,'Ready')
+        quick=start_('hey',profile=second,model='opus')
+        state(quick,'Ready')
+        assert not turn(quick).exists()
+        slow,lost=start_('[fake:sleep:3] slow'),start_('[fake:sleep:60] lost')
+        action('forget',400,id=slow,version=row(slow)['version'])
+        pids=until(lambda:all((turn(i)/'pid').exists() for i in (slow,lost)) and [int((turn(lost)/n).read_text()) for n in ('wpid','pid')])
+        assert turn(slow).stat().st_mode&0o77==0
+        until(lambda:len(read('turns'))==3)
+        up[0].kill()
+    for pid in pids:os.killpg(pid,signal.SIGKILL)
+    # Another process has its number now.
+    (turn(lost)/'wpid').write_text(str(os.getpid()))
+    aged()
+    with served(root) as up:
+        assert until(lambda:row(slow).get('managed') and row(slow))['status']=='Running'
+        state(lost,'Failed')
+        assert not (root/'resumed').exists() and len(read('turns'))==3
+        action('send',id=quick,version=state(quick,'Ready')['version'],prompt='next')
+        state(quick,'Ready')
+        assert api('thread',id=quick)['output']=='Claude fixture: next'
+        last=read('turns')[-1]
+        assert last==dict(cwd=work,run=None,args=['-p','--output-format','stream-json','--verbose','--permission-mode','plan','--permission-prompts','none','--resume',quick.split(':')[2],'--model','opus']),last
+        assert (root/'claude-env').read_text()==second
+        ver=state(codex,'Ready')['version']
+        (root/'other-thread').touch()
+        assert 'another thread' in action('send',400,id=codex,version=ver,prompt='more')['error']
+        (root/'other-thread').unlink()
+        action('send',400,id=codex,version=ver,prompt='stale')
+        action('send',id=codex,version=state(codex,'Ready')['version'],prompt='more')
+        state(codex,'Running')
+        assert read('resumed')==[dict(threadId=C,cwd=work,sandbox='read-only',approvalPolicy='on-request',excludeTurns=True)]*2
+        state(slow,'Ready')
+        assert api('thread',id=slow)['output']=='Claude fixture: [fake:sleep:3] slow'
+        until(lambda:len(api('thread',id=slow)['messages'])==2)
+        assert not list((data/'turns').iterdir())
+        up[0].kill()
+    with served(root):
+        # The transcript of this one is new, so somebody may be there.
+        s=until(lambda:row(codex).get('managed') and row(codex))
+        assert s['status']=='Open elsewhere' and 'Close it there first' in api('thread',id=codex)['error']
+        action('send',400,id=codex,version=s['version'],prompt='on')
+        action('take',id=quick,version=row(quick)['version'])
+        action('send',id=quick,version=state(quick,'Ready')['version'],prompt='on')
+        aged()
+        s=until(lambda:row(codex)['status']=='Interrupted' and row(codex))
+        assert api('thread',id=codex)['error']=='Tyrant was restarted while this agent was working. Send a message to go on.'
+        action('send',id=codex,version=s['version'],prompt='on')
+        action('forget',400,id=codex,version=state(codex,'Running')['version'])
+        action('interrupt',id=codex,version=row(codex)['version'])
+        action('forget',id=codex,version=state(codex,'Ready')['version'])
+        assert not row(codex).get('managed') and api('thread',id=codex)['messages']
+        state(quick,'Ready')
+    db=sqlite3.connect(data/'tyrant.db')
+    assert {i for i, in db.execute('SELECT id FROM managed')}=={quick,slow,lost}
+    db.close()
 
 def restart(root,data):
     """Workers outlive the server."""
@@ -2034,17 +2126,25 @@ def browser(width,part,*command):
         usage(root)
         for name in ('loft','barn'):machine(root,name)
         (root/'machines/loft/.claude-work/projects').mkdir(parents=True)
-        with served(root,'--max-agents','64',*(['--share','0'] if part=='share' else []),live=True):
+        with served(root,'--max-agents','64',*(['--share','0'] if part=='share' else []),live=True) as up:
             indexed()
             if part=='machines':guided(root)
             if part=='all':
                 # A folder for the suggestions of the dialog.
                 (root/'workspace/lately').mkdir()
                 (root/'.codex/sessions'/f'rollout-{B[:-1]}3.jsonl').write_text(json.dumps(dict(type='session_meta',timestamp='2020-01-01T10:00:00Z',payload=dict(id=B[:-1]+'3',cwd=str(root/'workspace/lately'))))+'\n'+json.dumps(dict(type='response_item',timestamp='2020-01-01T10:00:00Z',payload=dict(type='message',role='user',content='Look at the invoices')))+'\n')
-            seeds=json.dumps(dict(root=str(root)) if part=='machines' else matters(width) if part=='attention' else lists(width,root) if part=='each' else shared(root) if part=='share' else board(width,root/'.tyrant'))
+            seeds=json.dumps(dict(root=str(root)) if part=='machines' else matters(width) if part=='attention' else lists(width,root) if part=='each' else shared(root) if part=='share' else dict(board(width,root/'.tyrant'),root=str(root)))
             p=subprocess.Popen([*command,base,width,part],env=dict(os.environ,TYRANT_GOALS=seeds))
             try:
-                if p.wait():sys.exit(1)
+                while p.poll() is None:
+                    if (root/'restart').exists():
+                        # The page asked for this. It stays where it is.
+                        up[0].kill()
+                        up[0].wait()
+                        up[0]=start(root,'--port',base.split(':')[-1],live=True)
+                        (root/'restart').unlink()
+                    time.sleep(.1)
+                if p.returncode:sys.exit(1)
             finally:stop(p)
 
 def together(jobs):
@@ -2079,7 +2179,7 @@ def leave(*_):
     sys.exit(1)
 
 # The longest first, so that none of them is left to run alone at the end.
-PARTS=dict(cli=cli,share=share,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
+PARTS=dict(cli=cli,share=share,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,again=again,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
 def main():
     args=sys.argv[1:]
     if args[:1]==['demo']:return demo(int((args[1:] or [4318])[0]))

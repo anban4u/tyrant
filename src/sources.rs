@@ -538,6 +538,9 @@ impl Scanner {
             let sessions = rows
                 .into_iter()
                 .map(|mut s| {
+                    let changed = st.0.duration_since(SystemTime::UNIX_EPOCH);
+                    let changed = changed.unwrap_or_default().as_millis();
+                    s.changed = changed as i64;
                     if kind == Source::Codex
                         && let Some(row) = metadata.get(&s.native)
                     {
@@ -552,11 +555,7 @@ impl Scanner {
                         }
                     }
                     if s.updated.is_empty() {
-                        s.updated =
-                            st.0.duration_since(SystemTime::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis()
-                                .to_string()
+                        s.updated = changed.to_string()
                     }
                     s.profile = profile.into();
                     s.finish();
