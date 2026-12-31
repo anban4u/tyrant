@@ -3,13 +3,15 @@ use crate::{
     connect,
     goals::{self, Edit, Goal, NewTask, Runner},
     library::{Library, Organization, Session},
+    tree::Stat,
 };
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::Read,
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
 };
 use tiny_http::{Header, Method, Request, Response};
 
@@ -28,6 +30,13 @@ pub struct App {
     pub recent: Mutex<VecDeque<String>>,
     pub goals: Arc<goals::Store>,
     pub capacity: usize,
+    pub changes: Mutex<HashMap<String, Changes>>,
+}
+/// What a goal branch holds, as of `at`.
+pub struct Changes {
+    at: Instant,
+    tip: String,
+    stat: Stat,
 }
 
 fn respond(req: Request, status: u16, mime: &str, data: impl Into<Vec<u8>>) {
@@ -81,6 +90,20 @@ fn flag(v: &Value) -> Result<Option<bool>, String> {
     } else {
         Err("Invalid goal settings".into())
     }
+}
+fn commands(v: &Value) -> Result<Vec<String>, String> {
+    let error = "Use up to 30 commands of 1–200 characters, without parentheses or commas";
+    let list: Vec<String> = serde_json::from_value(v.clone()).map_err(|_| error)?;
+    let list: Vec<_> = list.iter().map(|c| c.trim().to_owned()).collect();
+    let bad = |c: char| c.is_control() || "(),".contains(c);
+    if list.len() > 30
+        || list
+            .iter()
+            .any(|c| !(1..=200).contains(&c.chars().count()) || c.contains(bad))
+    {
+        return Err(error.into());
+    }
+    Ok(list)
 }
 fn numbers(v: &Value) -> Result<Vec<i64>, String> {
     serde_json::from_value(v.clone()).map_err(|_| "Invalid task numbers".into())
@@ -304,7 +327,21 @@ impl App {
                 let n = b["n"].as_i64().ok_or("Unknown task")?;
                 self.goals.task(id, n).map_err(|e| e.to_string())
             }
-            "/api/goal" => self.goals.detail(id).map_err(|e| e.to_string()),
+            "/api/goal" => {
+                let mut v = self.goals.detail(id).map_err(|e| e.to_string())?;
+                if let Some(changes) = self.changes(id) {
+                    v["changes"] = changes
+                }
+                Ok(v)
+            }
+            "/api/goal-diff" => {
+                let n = match &b["n"] {
+                    Value::Null => None,
+                    v => Some(v.as_i64().ok_or("Unknown task")?),
+                };
+                let d = self.goals.diff(id, n, 400_000).map_err(|e| e.to_string())?;
+                Ok(json!({"stat":d.stat,"diff":d.text,"clipped":d.clipped}))
+            }
             "/api/goal-action" if !self.read_only => {
                 self.once(&b, "This request was already submitted. Reload the goal.")?;
                 self.goal_action(&b)
@@ -318,6 +355,23 @@ impl App {
             .goals
             .overview(self.capacity, since)
             .map_err(|e| e.to_string())?;
+        let isolated: HashMap<String, Value> = v["goals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|g| g["isolate"] == true)
+            .map(|g| (string(g, "id").into(), g["base"].clone()))
+            .collect();
+        for i in v["inbox"].as_array_mut().into_iter().flatten() {
+            if i["kind"] == "finished"
+                && let Some(base) = isolated.get(string(i, "goal"))
+                && let Some(changes) = self.changes(string(i, "goal"))
+                && changes["files"] != 0
+            {
+                i["changes"] = changes;
+                i["base"] = base.clone()
+            }
+        }
         let mut inbox = vec![];
         for j in self.jobs.lock().unwrap().values() {
             let Some(a) = &j.approval else { continue };
@@ -334,6 +388,51 @@ impl App {
         inbox.truncate(50);
         v["inbox"] = json!(inbox);
         Ok(v)
+    }
+    /// What an isolated goal changed so far. Git is asked at most every five seconds, and compares
+    /// files only when the goal branch moved.
+    fn changes(&self, id: &str) -> Option<Value> {
+        let (trees, merged) = self.goals.place(id).ok()??;
+        let fresh = |c: &&Changes| c.at.elapsed() < Duration::from_secs(5);
+        let known = self
+            .changes
+            .lock()
+            .unwrap()
+            .get(id)
+            .filter(fresh)
+            .map(|c| (c.tip.clone(), c.stat));
+        let (tip, stat) = match known {
+            Some(known) => known,
+            None => {
+                let tip = trees.tip(&trees.goal).unwrap_or_default();
+                let same = |c: &&Changes| c.tip == tip;
+                let old = self
+                    .changes
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .filter(same)
+                    .map(|c| c.stat);
+                let stat = match old {
+                    Some(stat) => stat,
+                    None if tip.is_empty() => Stat::default(),
+                    None => trees.stat().ok()?,
+                };
+                let at = Instant::now();
+                let new = Changes {
+                    at,
+                    tip: tip.clone(),
+                    stat,
+                };
+                self.changes.lock().unwrap().insert(id.into(), new);
+                (tip, stat)
+            }
+        };
+        let merged = !merged.is_empty() && merged == tip;
+        Some(
+            json!({"files":stat.files,"added":stat.added,"removed":stat.removed,
+            "commits":stat.commits,"merged":merged}),
+        )
     }
     /// Every action carries a fresh request ID, so a repeated delivery changes nothing.
     fn once(&self, b: &Value, repeated: &str) -> Result<(), String> {
@@ -397,6 +496,11 @@ impl App {
                 .map(|v| v.as_i64().filter(|n| (1..=64).contains(n)).ok_or(agents))
                 .transpose()?,
             runners: some("runners").map(|v| self.runners(v)).transpose()?,
+            isolate: flag(&b["isolate"])?,
+            check: some("check")
+                .map(|v| text(v, 0, 2000, "Use a check of up to 2,000 characters"))
+                .transpose()?,
+            commands: some("commands").map(commands).transpose()?,
         })
     }
     fn goal_action(&self, b: &Value) -> Result<Value, String> {
@@ -422,6 +526,9 @@ impl App {
                     max_agents: e.max_agents.unwrap_or(4),
                     review: e.review.unwrap_or(false),
                     runners: e.runners.ok_or("Choose at least one agent")?,
+                    check: e.check.unwrap_or_default(),
+                    commands: e.commands.unwrap_or_default(),
+                    ..Default::default()
                 };
                 let tasks = match &b["tasks"] {
                     Value::Null => vec![],
@@ -434,7 +541,7 @@ impl App {
                 };
                 let plan = flag(&b["plan"])?.unwrap_or(false);
                 return store
-                    .create(&goal, plan, &tasks)
+                    .create(&goal, e.isolate, plan, &tasks)
                     .map(|id| json!({"id":id}))
                     .map_err(|e| e.to_string());
             }
@@ -475,6 +582,7 @@ impl App {
                 store.plan(id, ns.as_deref(), true)
             }
             "reject-plan" => store.plan(id, None, false),
+            "merge" => store.merge(id),
             "resume-account" => store.resume(string(b, "agent"), string(b, "profile")),
             _ => return Err("Action unavailable".into()),
         };

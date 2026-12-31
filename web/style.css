@@ -1571,8 +1571,15 @@ summary.cap {
   border-radius: 5px;
 }
 #goalHead .stats {
+  align-items: center;
   gap: 6px 20px;
   font-size: 14px;
+}
+/* As tall as anything clickable, but not as a line of text. */
+#goalHead .stats .quiet {
+  margin: -8px -6px;
+  font-size: 14px;
+  font-weight: 600;
 }
 #goalHead .stats b {
   font-weight: 650;
@@ -1859,8 +1866,15 @@ dialog .inline > #goalAgents {
 #goalRoot {
   margin-top: -8px;
 }
-#writeHelp {
+:is(#writeHelp, #isolateHelp) {
   margin: 0 0 8px 24px;
+}
+:is(#checkHelp, #commandsHelp) {
+  margin: -8px 0 8px;
+}
+#isolateFixed {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
 }
 :is(#goalDialog, #taskDialog) .actions {
   margin-top: 20px;
@@ -1871,6 +1885,146 @@ dialog .inline > #goalAgents {
   margin-top: 20px;
   justify-content: flex-end;
   gap: 8px;
+}
+#diffDialog {
+  width: min(1400px, calc(100vw - 24px));
+  height: calc(100dvh - 24px);
+  padding: 0;
+  overflow: hidden;
+}
+#diffDialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.diffHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.diffHead > div {
+  min-width: 0;
+}
+.diffHead h1 {
+  overflow-wrap: anywhere;
+}
+.diffHead button {
+  flex: none;
+  min-height: var(--hit);
+}
+.diffBody {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+}
+#diffFiles {
+  overflow: auto;
+  padding: 12px 8px;
+  border-right: 1px solid var(--line);
+}
+#diffFiles button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: var(--hit);
+  padding: 4px 8px;
+  border-color: transparent;
+  text-align: left;
+  font-weight: 450;
+  font-size: 13px;
+}
+#diffFiles button > span:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#diffText {
+  overflow: auto;
+  padding: 16px 20px;
+  background: var(--canvas);
+}
+.counts {
+  flex: none;
+  font: 12px var(--mono);
+}
+.counts .plus {
+  color: #1b6b3a;
+}
+.counts .minus {
+  color: var(--red);
+}
+.file {
+  margin-bottom: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: white;
+  overflow: hidden;
+}
+.file summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: max(36px, var(--hit));
+  padding: 6px 12px;
+  cursor: pointer;
+}
+.file summary:focus-visible,
+.code:focus-visible {
+  outline-offset: -3px;
+}
+.path {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+  font-size: 13px;
+}
+.path small {
+  margin-left: 6px;
+  color: var(--mute);
+  font-weight: 450;
+}
+.code {
+  overflow-x: auto;
+  border-top: 1px solid var(--line);
+}
+.code pre {
+  width: max-content;
+  min-width: 100%;
+  margin: 0;
+  padding: 6px 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--text);
+  font: 12px/1.6 var(--mono);
+  white-space: pre;
+}
+.code pre span {
+  display: block;
+  padding: 0 12px;
+}
+.code .plus {
+  background: #e3f4e8;
+}
+.code .minus {
+  background: #fde8e4;
+}
+.code .hunk {
+  background: var(--tint);
+  color: var(--mute);
+}
+.code .soft {
+  padding: 10px 12px;
+}
+.output {
+  max-height: 320px;
+  overflow: auto;
+  font-family: var(--mono);
 }
 #panes {
   width: min(810px, calc(100vw - 24px));
@@ -2078,5 +2232,19 @@ dialog .inline > #goalAgents {
   }
   .taskBody {
     padding-left: 14px;
+  }
+  .diffBody {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  #diffFiles {
+    max-height: 132px;
+    padding: 6px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .diffHead,
+  #diffText {
+    padding: 14px;
   }
 }

@@ -1,6 +1,7 @@
 use crate::{
     agents::{random_id, safe_id},
     library::clip,
+    tree::{self, Trees},
     usage::Window,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, SystemTime},
 };
@@ -34,6 +35,8 @@ const LIMITED: &str =
 /// How a note with an answer from the human starts.
 const DECISION: &str = "Decision:";
 const STALE: &str = "Task changed. Reload the goal.";
+const NO_REPOSITORY: &str = "This folder is not a Git repository with a commit.";
+const STARTED: &str = "Agents already work on this goal. Start a new goal to change this.";
 const SCHEMA: &str = r#"
 CREATE TABLE goals(id TEXT PRIMARY KEY,title TEXT NOT NULL,brief TEXT NOT NULL,cwd TEXT NOT NULL,
  state TEXT NOT NULL,write INTEGER NOT NULL,max_agents INTEGER NOT NULL,review INTEGER NOT NULL,
@@ -65,6 +68,28 @@ CREATE TRIGGER IF NOT EXISTS task_session AFTER UPDATE OF session ON tasks WHEN 
 CREATE TABLE IF NOT EXISTS accounts(agent TEXT NOT NULL,profile TEXT NOT NULL,
  windows TEXT NOT NULL DEFAULT '[]',at INTEGER NOT NULL DEFAULT 0,hold INTEGER NOT NULL DEFAULT 0,
  reason TEXT NOT NULL DEFAULT '',PRIMARY KEY(agent,profile));";
+/// Columns that came after the first version. Added on start where they are missing.
+/// `folder` is the goal's folder in its repository, `tip` the newest landed commit, `merged` the one
+/// the human merged, and `sweep` counts reasons to tidy the worktrees. `land` says how a task that
+/// is `checking` lands, see `Landing`.
+const COLUMNS: [(&str, &str, &str); 11] = [
+    ("goals", "isolate", "INTEGER NOT NULL DEFAULT 0"),
+    ("goals", "check", "TEXT NOT NULL DEFAULT ''"),
+    ("goals", "commands", "TEXT NOT NULL DEFAULT '[]'"),
+    ("goals", "base", "TEXT NOT NULL DEFAULT ''"),
+    ("goals", "base_commit", "TEXT NOT NULL DEFAULT ''"),
+    ("goals", "folder", "TEXT NOT NULL DEFAULT ''"),
+    ("goals", "tip", "TEXT NOT NULL DEFAULT ''"),
+    ("goals", "merged", "TEXT NOT NULL DEFAULT ''"),
+    ("goals", "sweep", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "commit", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "land", "INTEGER NOT NULL DEFAULT 0"),
+];
+/// Values of `land`.
+const LAND: i64 = 1;
+/// The human accepted the work, so nothing is checked.
+const LAND_ACCEPTED: i64 = 2;
+const LAND_UNREVIEWED: i64 = 3;
 /// A task `t` that may start. A cancelled dependency no longer holds anything up.
 const READY: &str = "(t.state='todo' AND NOT EXISTS(SELECT 1 FROM json_each(t.\"after\") a
  LEFT JOIN tasks d ON d.goal=t.goal AND d.n=a.value
@@ -78,10 +103,11 @@ v AS (SELECT g.*,coalesce(c.at,0) at,coalesce(total,0) total,coalesce(proposed,0
  coalesce(todo,0) todo,coalesce(running,0) running,coalesce(asking,0) asking,
  coalesce(checking,0) checking,coalesce(failed,0) failed,coalesce(done,0) done,
  coalesce(cancelled,0) cancelled,
- coalesce(done>0 AND done+cancelled=total AND g.state!='done',0) finished
+ coalesce(done>0 AND done+cancelled=total AND g.state!='done',0) finished,
+ (g.merged!='' AND g.merged=g.tip) delivered
  FROM goals g LEFT JOIN c ON c.goal=g.id)";
 const ROWS: &str = "SELECT v.*,coalesce(hour,0) done_hour,
- CASE state WHEN 'done' THEN 0 ELSE asking+failed+(proposed>0)+finished END needs,
+ CASE state WHEN 'done' THEN 0 ELSE asking+failed+(proposed>0)+(finished AND NOT delivered) END needs,
  (SELECT text FROM events WHERE goal=v.id ORDER BY id DESC LIMIT 1) last,
  (SELECT at FROM events WHERE goal=v.id ORDER BY id DESC LIMIT 1) last_at
  FROM v LEFT JOIN (SELECT goal,count(*) hour FROM events WHERE kind='task.done'
@@ -96,10 +122,10 @@ const INBOX: &str = "SELECT i.*,(SELECT count(*) FROM tasks w,json_each(w.\"afte
   (SELECT group_concat(title,'; ') FROM (SELECT title FROM tasks WHERE goal=v.id AND state='proposed' ORDER BY n LIMIT 5)),
   '[]',v.proposed,(SELECT min(updated) FROM tasks WHERE goal=v.id AND state='proposed')
   FROM v WHERE proposed>0 AND state!='done'
- UNION ALL SELECT 2,'failed',t.goal,g.title,t.n,t.title,t.feedback,'[]',0,t.updated
+ UNION ALL SELECT 2,'failed',t.goal,g.title,t.n,t.title,t.feedback,'[]',t.attempts,t.updated
   FROM tasks t JOIN goals g ON g.id=t.goal WHERE t.state='failed' AND g.state!='done'
- UNION ALL SELECT 3,'finished',v.id,v.title,0,'Goal finished',v.done||' tasks done','[]',0,v.at
-  FROM v WHERE finished) ORDER BY ord,at,goal,n LIMIT 50) i ORDER BY ord,at,goal,n";
+ UNION ALL SELECT 3,'finished',v.id,v.title,0,'Goal finished',v.done||iif(v.done=1,' task done',' tasks done'),'[]',0,v.at
+  FROM v WHERE finished AND NOT delivered) ORDER BY ord,at,goal,n LIMIT 50) i ORDER BY ord,at,goal,n";
 const RULES: &str = r#"You are one of several agents working toward a shared goal, coordinated by Tyrant. You cannot talk to the other agents. Everything you know about their work is above, and anything they should know must go in your report.
 
 Rules
@@ -135,6 +161,18 @@ pub struct Goal {
     pub max_agents: i64,
     pub review: bool,
     pub runners: Vec<Runner>,
+    /// Each task works in its own worktree.
+    pub isolate: bool,
+    /// A shell command that must pass before work counts.
+    pub check: String,
+    /// What Claude Code may run without asking.
+    pub commands: Vec<String>,
+    /// The human's branch and commit when the goal was created.
+    pub base: String,
+    pub base_commit: String,
+    pub folder: String,
+    /// Where work collects. Empty unless isolated.
+    pub branch: String,
 }
 /// Fields left out keep their value.
 #[derive(Default)]
@@ -145,6 +183,9 @@ pub struct Edit {
     pub max_agents: Option<i64>,
     pub review: Option<bool>,
     pub runners: Option<Vec<Runner>>,
+    pub isolate: Option<bool>,
+    pub check: Option<String>,
+    pub commands: Option<Vec<String>>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct NewTask {
@@ -172,6 +213,9 @@ pub struct Task {
     pub answer: String,
     pub target: i64,
     pub updated: i64,
+    /// The merge that landed it, if there was something to merge.
+    pub commit: String,
+    pub land: i64,
 }
 #[derive(Debug, PartialEq)]
 pub enum Status {
@@ -203,6 +247,32 @@ pub struct Outcome {
     pub windows: Vec<Window>,
     /// The run hit a usage limit: when it ends in ms, or 0 if the agent did not say.
     pub limited: Option<i64>,
+    /// Why finished work does not count, if its check did not pass.
+    pub check: Option<String>,
+}
+/// Work that is finished and goes to the goal branch.
+pub struct Landing {
+    pub n: i64,
+    pub run: String,
+    pub starts: i64,
+    pub title: String,
+    /// Empty when nothing is checked.
+    pub check: String,
+    pub trees: Trees,
+    land: i64,
+}
+impl Landing {
+    pub fn accepted(&self) -> bool {
+        self.land == LAND_ACCEPTED
+    }
+}
+/// What decides which worktrees and branches of a goal are still needed.
+pub struct Sweep {
+    pub trees: Trees,
+    pub done: bool,
+    pub delivered: bool,
+    pub tasks: Vec<Task>,
+    stamp: i64,
 }
 /// What is known about the limits of one sign-in: an agent, and for Claude Code a profile.
 #[derive(Clone, Default)]
@@ -397,6 +467,7 @@ pub fn compose(
         }
     }
     kept.sort_by_key(|(i, _)| std::cmp::Reverse(*i));
+    let work = task.kind == "work";
     let mut add = |title: &str, body: &str| out.push_str(&format!("\n## {title}\n\n{body}\n"));
     if !kept.is_empty() {
         add(
@@ -431,6 +502,16 @@ pub fn compose(
     if !task.feedback.is_empty() {
         add("Feedback on the previous attempt", &task.feedback)
     }
+    let earlier = format!("tyrant/{}", task.run);
+    if goal.isolate && work && !task.run.is_empty() && !task.feedback.contains(&earlier) {
+        let base = &goal.branch;
+        add(
+            "The earlier attempt",
+            &format!(
+                "If it left files, they are on branch {earlier}. See them with: git diff {base}...{earlier}"
+            ),
+        )
+    }
     if !task.answer.is_empty() {
         add(
             "Your earlier question and the answer",
@@ -438,14 +519,24 @@ pub fn compose(
         )
     }
     out.push('\n');
-    out.push_str(&RULES.replace("{cwd}", &goal.cwd).replace(
-        "{access}",
-        if goal.write {
-            "You may create and edit files in that directory."
-        } else {
-            "You have read-only access. Do not create, edit or delete files."
-        },
-    ));
+    let mut access = String::from(if goal.write {
+        "You may create and edit files in that directory."
+    } else {
+        "You have read-only access. Do not create, edit or delete files."
+    });
+    if goal.write && goal.isolate && work {
+        access += "\n- You work in your own copy of the repository. Do not commit, switch branches or push: Tyrant commits every file you leave there when you finish, so remove build output and temporary files first."
+    }
+    if goal.write && work && !goal.check.is_empty() {
+        access +=
+            "\n- When you finish, Tyrant runs this check and your work only counts if it passes: ";
+        access += &goal.check
+    }
+    out.push_str(
+        &RULES
+            .replace("{cwd}", &goal.cwd)
+            .replace("{access}", &access),
+    );
     match task.kind.as_str() {
         "plan" => out.push_str(PLAN),
         "review" => out.push_str(REVIEW),
@@ -479,6 +570,10 @@ pub fn pick<'a>(
     open.get(turn % open.len().max(1)).copied()
 }
 
+fn count_tasks(count: impl TryInto<i64> + Copy) -> String {
+    let count = count.try_into().unwrap_or(0);
+    format!("{count} task{}", if count == 1 { "" } else { "s" })
+}
 fn event(tx: &Transaction, goal: &str, task: i64, kind: &str, text: &str) -> Result<()> {
     let at = now();
     tx.execute(
@@ -487,6 +582,14 @@ fn event(tx: &Transaction, goal: &str, task: i64, kind: &str, text: &str) -> Res
     )?;
     tx.execute("UPDATE goals SET updated=? WHERE id=?", params![at, goal])?;
     Ok(())
+}
+/// The branch of an isolated goal.
+fn branch(r: &Row) -> rusqlite::Result<String> {
+    Ok(if r.get("isolate")? {
+        format!("tyrant/{}", r.get::<_, String>("id")?)
+    } else {
+        String::new()
+    })
 }
 fn goal(c: &Connection, id: &str) -> Result<Goal> {
     let sql = "SELECT * FROM goals WHERE id=?";
@@ -499,6 +602,13 @@ fn goal(c: &Connection, id: &str) -> Result<Goal> {
             max_agents: r.get("max_agents")?,
             review: r.get("review")?,
             runners: decode(r.get("runners")?),
+            isolate: r.get("isolate")?,
+            check: r.get("check")?,
+            commands: decode(r.get("commands")?),
+            base: r.get("base")?,
+            base_commit: r.get("base_commit")?,
+            folder: r.get("folder")?,
+            branch: branch(r)?,
         })
     });
     Ok(found.optional()?.ok_or("Unknown goal")?)
@@ -523,6 +633,8 @@ fn task_row(r: &Row) -> rusqlite::Result<Task> {
         answer: r.get("answer")?,
         target: r.get("target")?,
         updated: r.get("updated")?,
+        commit: r.get("commit")?,
+        land: r.get("land")?,
     })
 }
 fn task(c: &Connection, goal: &str, n: i64) -> Result<Task> {
@@ -577,10 +689,34 @@ fn shift(tx: &Transaction, goal: &str, n: i64, state: &str) -> Result<()> {
     )?;
     Ok(())
 }
+/// Ask for the worktrees of a goal to be tidied.
+fn sweep(tx: &Transaction, goal: &str) -> Result<()> {
+    let sql = "UPDATE goals SET sweep=sweep+1 WHERE id=? AND isolate";
+    tx.execute(sql, [goal])?;
+    Ok(())
+}
+/// Work that is good. It is done now, or once it has landed on the goal branch.
+fn complete(tx: &Transaction, id: &str, t: &Task, land: i64) -> Result<()> {
+    if t.kind == "work" && goal(tx, id)?.isolate {
+        let sql = "UPDATE tasks SET land=? WHERE goal=? AND n=?";
+        tx.execute(sql, params![land, id, t.n])?;
+        return shift(tx, id, t.n, "checking");
+    }
+    done(tx, id, t, land)
+}
+fn done(tx: &Transaction, id: &str, t: &Task, land: i64) -> Result<()> {
+    shift(tx, id, t.n, "done")?;
+    let text = match land {
+        LAND_ACCEPTED => t.title.clone(),
+        LAND_UNREVIEWED => format!("{}: accepted without review", t.title),
+        _ => format!("{}: {}", t.title, t.result),
+    };
+    event(tx, id, t.n, "task.done", &text)
+}
 /// Count a failed attempt. The last one gives up. A review that gives up lets the work through.
 fn fail(tx: &Transaction, goal: &str, t: &Task, feedback: &str) -> Result<()> {
     tx.execute(
-        "UPDATE tasks SET attempts=attempts+1,feedback=? WHERE goal=? AND n=?",
+        "UPDATE tasks SET attempts=attempts+1,feedback=?,land=0 WHERE goal=? AND n=?",
         params![feedback, goal, t.n],
     )?;
     let (state, kind) = match (t.attempts + 1 < MAX_ATTEMPTS, t.kind.as_str()) {
@@ -629,10 +765,8 @@ fn postpone(tx: &Transaction, goal: &str, t: &Task, at: i64, reason: &str) -> Re
 /// Accept work whose review ended without a verdict.
 fn unreviewed(tx: &Transaction, goal: &str, n: i64) -> Result<()> {
     let t = task(tx, goal, n)?;
-    if t.state == "checking" {
-        shift(tx, goal, n, "done")?;
-        let text = format!("{}: accepted without review", t.title);
-        event(tx, goal, n, "task.done", &text)?
+    if t.state == "checking" && t.land == 0 {
+        complete(tx, goal, &t, LAND_UNREVIEWED)?
     }
     Ok(())
 }
@@ -646,7 +780,13 @@ fn finish(tx: &Transaction, goal: &str) -> Result<()> {
     )?
     .unwrap_or(0);
     if done > 0 {
-        event(tx, goal, 0, "goal.finished", &format!("{done} tasks done"))?
+        event(
+            tx,
+            goal,
+            0,
+            "goal.finished",
+            &format!("{} done", count_tasks(done)),
+        )?
     }
     Ok(())
 }
@@ -672,6 +812,12 @@ fn goal_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "last": r.get::<_, Option<String>>("last")?.unwrap_or_default(),
         "lastAt": r.get::<_, Option<i64>>("last_at")?.unwrap_or(0),
         "updated": r.get::<_, i64>("updated")?,
+        "isolate": r.get::<_, bool>("isolate")?,
+        "check": r.get::<_, String>("check")?,
+        "commands": decode::<Vec<String>>(r.get("commands")?),
+        "base": r.get::<_, String>("base")?,
+        "branch": branch(r)?,
+        "merged": r.get::<_, bool>("delivered")?,
     });
     if full {
         v["brief"] = json!(r.get::<_, String>("brief")?);
@@ -692,7 +838,8 @@ fn task_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "ready":r.get::<_, bool>("ready")?,
         "after":t.after,"attempts":t.attempts,"runner":t.runner,"session":session,
         "result":cut(&t.result,2000),"feedback":cut(&t.feedback,1000),"question":t.question,
-        "options":t.options,"answer":t.answer,"target":t.target,"updated":t.updated}),
+        "options":t.options,"answer":t.answer,"target":t.target,"updated":t.updated,
+        "commit":t.commit,"landing":t.land>0}),
     )
 }
 fn collect<T>(
@@ -773,12 +920,15 @@ pub struct Store {
     db: Mutex<Connection>,
     /// The percentage of every account's limit that workers leave alone.
     reserve: u8,
+    /// Holds the worktrees.
+    trees: PathBuf,
 }
 impl Store {
     pub fn open(dir: &Path, reserve: u8) -> Result<Self> {
-        Self::init(Connection::open(dir.join("tyrant.db"))?, reserve)
+        let trees = dir.canonicalize()?.join("trees");
+        Self::init(Connection::open(dir.join("tyrant.db"))?, trees, reserve)
     }
-    fn init(db: Connection, reserve: u8) -> Result<Self> {
+    fn init(db: Connection, trees: PathBuf, reserve: u8) -> Result<Self> {
         db.busy_timeout(Duration::from_millis(5000))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA trusted_schema=OFF;")?;
         match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
@@ -786,11 +936,29 @@ impl Store {
             1 => (),
             _ => return Err("tyrant.db was written by a newer version of Tyrant".into()),
         }
+        for (table, column, kind) in COLUMNS {
+            let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)";
+            if !db.query_row(sql, [table, column], |r| r.get(0))? {
+                db.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN \"{column}\" {kind}"
+                ))?
+            }
+        }
         db.execute_batch(EXTRA)?;
         Ok(Self {
             db: Mutex::new(db),
             reserve,
+            trees,
         })
+    }
+    fn trees(&self, id: &str, g: &Goal) -> Trees {
+        Trees {
+            dir: self.trees.clone(),
+            repo: g.cwd.clone().into(),
+            folder: g.folder.clone(),
+            goal: id.into(),
+            base: g.base_commit.clone(),
+        }
     }
     /// Run `f` in one transaction. An error rolls everything back.
     fn write<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
@@ -800,14 +968,29 @@ impl Store {
         tx.commit()?;
         Ok(out)
     }
-    pub fn create(&self, g: &Goal, plan: bool, tasks: &[NewTask]) -> Result<String> {
+    /// Tasks get their own worktrees where that is possible, unless `isolate` says otherwise.
+    pub fn create(
+        &self,
+        g: &Goal,
+        isolate: Option<bool>,
+        plan: bool,
+        tasks: &[NewTask],
+    ) -> Result<String> {
         let id = random_id()?[..8].to_owned();
+        let place = tree::probe(Path::new(&g.cwd));
+        if isolate == Some(true) && place.is_none() {
+            return Err(NO_REPOSITORY.into());
+        }
+        let isolate = g.write && place.is_some() && isolate.unwrap_or(true);
+        let place = place.unwrap_or_default();
         self.write(|tx| {
             let at = now();
             tx.execute(
-                "INSERT INTO goals(id,title,brief,cwd,state,write,max_agents,review,runners,created,updated)
-                 VALUES(?1,?2,?3,?4,'active',?5,?6,?7,?8,?9,?9)",
-                params![id, g.title, g.brief, g.cwd, g.write, g.max_agents, g.review, json!(g.runners).to_string(), at],
+                "INSERT INTO goals(id,title,brief,cwd,state,write,max_agents,review,runners,created,updated,
+                 isolate,\"check\",commands,base,base_commit,folder)
+                 VALUES(?1,?2,?3,?4,'active',?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,?14,?15)",
+                params![id, g.title, g.brief, g.cwd, g.write, g.max_agents, g.review, json!(g.runners).to_string(), at,
+                    isolate, g.check, json!(g.commands).to_string(), place.branch, place.commit, place.folder],
             )?;
             event(tx, &id, 0, "goal.created", &g.title)?;
             let first = NewTask {
@@ -827,15 +1010,35 @@ impl Store {
         Ok(id)
     }
     pub fn update(&self, id: &str, e: &Edit) -> Result<()> {
+        let old = goal(&self.db.lock().unwrap(), id)?;
+        let place = match e.isolate {
+            Some(true) => Some(tree::probe(Path::new(&old.cwd)).ok_or(NO_REPOSITORY)?),
+            _ => None,
+        };
         self.write(|tx| {
-            goal(tx, id)?;
+            let old = goal(tx, id)?;
+            let isolate = if started(tx, id)? {
+                if e.isolate.is_some_and(|x| x != old.isolate) {
+                    return Err(STARTED.into());
+                }
+                old.isolate
+            } else {
+                e.write.unwrap_or(old.write) && e.isolate.unwrap_or(old.isolate)
+            };
             tx.execute(
                 "UPDATE goals SET title=coalesce(?2,title),brief=coalesce(?3,brief),write=coalesce(?4,write),
                  max_agents=coalesce(?5,max_agents),review=coalesce(?6,review),runners=coalesce(?7,runners),
-                 updated=?8 WHERE id=?1",
+                 updated=?8,isolate=?9,\"check\"=coalesce(?10,\"check\"),commands=coalesce(?11,commands)
+                 WHERE id=?1",
                 params![id, e.title, e.brief, e.write, e.max_agents, e.review,
-                    e.runners.as_ref().map(|r| json!(r).to_string()), now()],
+                    e.runners.as_ref().map(|r| json!(r).to_string()), now(), isolate, e.check,
+                    e.commands.as_ref().map(|c| json!(c).to_string())],
             )?;
+            // The folder became a repository after the goal was created.
+            if let Some(p) = place.filter(|_| old.base_commit.is_empty()) {
+                let sql = "UPDATE goals SET base=?,base_commit=?,folder=? WHERE id=?";
+                tx.execute(sql, params![p.branch, p.commit, p.folder, id])?;
+            }
             Ok(())
         })
     }
@@ -844,7 +1047,8 @@ impl Store {
             goal(tx, id)?;
             let sql = "UPDATE goals SET state=?1 WHERE id=?2 AND state!=?1";
             if tx.execute(sql, params![state, id])? > 0 {
-                event(tx, id, 0, "goal.state", &format!("Goal is now {state}"))?
+                event(tx, id, 0, "goal.state", &format!("Goal is now {state}"))?;
+                sweep(tx, id)?
             }
             Ok(())
         })
@@ -878,18 +1082,25 @@ impl Store {
             _ => return Err("Action unavailable".into()),
         };
         self.write(|tx| {
-            goal(tx, id)?;
+            let g = goal(tx, id)?;
             let t = task(tx, id, n)?;
             if !from.contains(&t.state.as_str()) {
                 return Err(STALE.into());
             }
-            if action == "retry"
-                && t.kind == "review"
-                && task(tx, id, t.target)?.state != "checking"
-            {
-                return Err("This review is no longer needed.".into());
+            if action == "retry" && t.kind == "review" {
+                let target = task(tx, id, t.target)?;
+                if target.state != "checking" || target.land > 0 {
+                    return Err("This review is no longer needed.".into());
+                }
             }
-            shift(tx, id, n, to)?;
+            let lands = action == "accept" && t.kind == "work" && g.isolate;
+            if lands {
+                complete(tx, id, &t, LAND_ACCEPTED)?
+            } else {
+                let sql = "UPDATE tasks SET land=0 WHERE goal=? AND n=?";
+                tx.execute(sql, params![id, n])?;
+                shift(tx, id, n, to)?
+            }
             let mut text = t.title;
             let mut runs = vec![];
             if t.state == "running" {
@@ -909,10 +1120,13 @@ impl Store {
                 }
                 _ => (),
             }
-            event(tx, id, n, kind, &text)?;
+            if !lands {
+                event(tx, id, n, kind, &text)?
+            }
             if to == "todo" {
                 return Ok(runs);
             }
+            sweep(tx, id)?;
             if t.kind == "review" {
                 unreviewed(tx, id, t.target)?
             }
@@ -953,7 +1167,7 @@ impl Store {
                     id,
                     0,
                     "plan.approved",
-                    &format!("{count} tasks approved"),
+                    &format!("{} approved", count_tasks(count)),
                 )
             } else {
                 event(
@@ -961,7 +1175,7 @@ impl Store {
                     id,
                     0,
                     "plan.rejected",
-                    &format!("{count} tasks rejected"),
+                    &format!("{} rejected", count_tasks(count)),
                 )?;
                 finish(tx, id)
             }
@@ -1058,6 +1272,24 @@ impl Store {
             let notes = collect(tx, &sql, [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let session = random_id()?;
             let run = format!("{id}-{n}-{}", t.starts + 1);
+            let trees = g.isolate.then(|| self.trees(id, &g));
+            // Where the task works: its own worktree, the one it reviews, or the landing worktree.
+            let place = match &target {
+                Some(t) => &t.run,
+                None if t.kind == "work" => &run,
+                None => id,
+            };
+            // Only work is committed, so nothing else may write in a worktree.
+            let mut own = g.clone();
+            if let Some(trees) = &trees {
+                own.cwd = trees.work(place).to_string_lossy().into_owned();
+                own.write = g.write && t.kind == "work"
+            }
+            let check = if g.write && t.kind == "work" {
+                &g.check
+            } else {
+                ""
+            };
             let known = if runner.agent == "Codex" {
                 ""
             } else {
@@ -1070,8 +1302,10 @@ impl Store {
             shift(tx, id, n, "running")?;
             event(tx, id, n, "task.started", &t.title)?;
             let spec = json!({"agent":runner.agent,"profile":runner.profile,"model":runner.model,
-                "cwd":g.cwd,"write":g.write,"session":session,
-                "prompt":compose(&g, &t, &notes, &after, target.as_ref())});
+                "cwd":own.cwd,"write":own.write,"session":session,"kind":t.kind,
+                "trees":trees,"place":place,"check":check,"commands":g.commands,
+                "commit":message(id, &t),
+                "prompt":compose(&own, &t, &notes, &after, target.as_ref())});
             Ok(Some(Start {
                 goal: id.into(),
                 n,
@@ -1088,10 +1322,11 @@ impl Store {
         }
         self.write(|tx| {
             let g = goal(tx, id)?;
-            let t = task(tx, id, n)?;
+            let mut t = task(tx, id, n)?;
             if t.state != "running" {
                 return Ok(());
             }
+            sweep(tx, id)?;
             if safe_id(&end.session) {
                 let sql = "UPDATE tasks SET session=? WHERE goal=? AND n=?";
                 tx.execute(sql, params![end.session, id, n])?;
@@ -1113,7 +1348,7 @@ impl Store {
             }
             let target = match t.target {
                 0 => None,
-                n => Some(task(tx, id, n)?).filter(|t| t.state == "checking"),
+                n => Some(task(tx, id, n)?).filter(|t| t.state == "checking" && t.land == 0),
             };
             let summary = if r.unreported {
                 format!("{} (no report): {}", t.title, r.summary)
@@ -1124,6 +1359,10 @@ impl Store {
                 Status::Done => {
                     let sql = "UPDATE tasks SET result=? WHERE goal=? AND n=?";
                     tx.execute(sql, params![r.summary, id, n])?;
+                    t.result.clone_from(&r.summary);
+                    if let Some(why) = &end.check {
+                        return fail(tx, id, &t, why);
+                    }
                     if t.kind == "review" {
                         shift(tx, id, n, "done")?;
                         event(tx, id, n, "task.done", &summary)?;
@@ -1131,9 +1370,7 @@ impl Store {
                             if r.verdict == "fail" {
                                 fail(tx, id, &target, &r.summary)?
                             } else {
-                                shift(tx, id, target.n, "done")?;
-                                let text = format!("{}: {}", target.title, target.result);
-                                event(tx, id, target.n, "task.done", &text)?
+                                complete(tx, id, &target, LAND)?
                             }
                         }
                     } else {
@@ -1147,8 +1384,10 @@ impl Store {
                             let k = insert(tx, id, "review", "todo", n, &check)?;
                             event(tx, id, k, "task.added", &check.title)?
                         } else {
-                            shift(tx, id, n, "done")?;
-                            event(tx, id, n, "task.done", &summary)?
+                            if r.unreported {
+                                t.title += " (no report)"
+                            }
+                            complete(tx, id, &t, LAND)?
                         }
                     }
                 }
@@ -1166,6 +1405,155 @@ impl Store {
                 Status::Failed => fail(tx, id, &t, &r.summary)?,
             }
             finish(tx, id)
+        })
+    }
+
+    /// Goals with work that lands, or worktrees to tidy.
+    pub fn chores(&self) -> Result<Vec<String>> {
+        let sql = "SELECT goal FROM tasks WHERE state='checking' AND land>0
+            UNION SELECT id FROM goals WHERE sweep>0";
+        collect(&self.db.lock().unwrap(), sql, [], |r| r.get(0))
+    }
+    /// The goal's next work to land, in the order it was finished.
+    pub fn landing(&self, id: &str) -> Result<Option<Landing>> {
+        let db = self.db.lock().unwrap();
+        let sql = "SELECT * FROM tasks WHERE goal=? AND state='checking' AND land>0
+            ORDER BY updated,n LIMIT 1";
+        let Some(t) = db.query_row(sql, [id], task_row).optional()? else {
+            return Ok(None);
+        };
+        let g = goal(&db, id)?;
+        Ok(Some(Landing {
+            n: t.n,
+            trees: self.trees(id, &g),
+            check: if t.land == LAND_ACCEPTED || !g.write {
+                String::new()
+            } else {
+                g.check
+            },
+            run: t.run,
+            starts: t.starts,
+            title: t.title,
+            land: t.land,
+        }))
+    }
+    /// Whether the human has not decided otherwise about this work meanwhile.
+    pub fn lands(&self, l: &Landing) -> bool {
+        let t = task(&self.db.lock().unwrap(), &l.trees.goal, l.n);
+        t.is_ok_and(|t| t.state == "checking" && t.land == l.land)
+    }
+    /// The work is good. `advance` puts it on the goal branch, unless the human decided otherwise
+    /// meanwhile: then the answer is false. `tip` is the new commit, empty if nothing was merged.
+    pub fn landed(
+        &self,
+        l: &Landing,
+        commit: &str,
+        tip: &str,
+        advance: impl FnOnce() -> std::result::Result<(), String>,
+    ) -> Result<bool> {
+        let id = &l.trees.goal;
+        self.write(|tx| {
+            let t = task(tx, id, l.n)?;
+            if t.state != "checking" || t.land != l.land {
+                return Ok(false);
+            }
+            advance()?;
+            let sql = "UPDATE tasks SET \"commit\"=?,land=0 WHERE goal=? AND n=?";
+            tx.execute(sql, params![commit, id, l.n])?;
+            let sql = "UPDATE goals SET tip=?1 WHERE id=?2 AND ?1!=''";
+            tx.execute(sql, params![tip, id])?;
+            done(tx, id, &t, l.land)?;
+            sweep(tx, id)?;
+            finish(tx, id)?;
+            Ok(true)
+        })
+    }
+    /// The work could not land. An agent tries again, unless it is `beyond` what an agent can solve.
+    pub fn returned(&self, l: &Landing, feedback: &str, beyond: bool) -> Result<()> {
+        let id = &l.trees.goal;
+        self.write(|tx| {
+            let mut t = task(tx, id, l.n)?;
+            if t.state != "checking" || t.land != l.land {
+                return Ok(());
+            }
+            if beyond {
+                t.attempts = MAX_ATTEMPTS
+            }
+            fail(tx, id, &t, feedback)?;
+            sweep(tx, id)
+        })
+    }
+    pub fn sweep(&self, id: &str) -> Result<Option<Sweep>> {
+        let db = self.db.lock().unwrap();
+        let sql = "SELECT sweep,state='done',merged!='' AND merged=tip FROM goals WHERE id=?";
+        let (stamp, done, delivered) =
+            db.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        if stamp == 0 {
+            return Ok(None);
+        }
+        let sql = "SELECT * FROM tasks WHERE goal=?";
+        Ok(Some(Sweep {
+            trees: self.trees(id, &goal(&db, id)?),
+            tasks: collect(&db, sql, [id], task_row)?,
+            stamp,
+            done,
+            delivered,
+        }))
+    }
+    /// Everything is tidy, unless there was a new reason meanwhile.
+    pub fn swept(&self, s: &Sweep) -> Result<()> {
+        let sql = "UPDATE goals SET sweep=0 WHERE id=? AND sweep=?";
+        let db = self.db.lock().unwrap();
+        db.execute(sql, params![s.trees.goal, s.stamp])?;
+        Ok(())
+    }
+    /// The goal's worktrees and the commit the human merged last. None unless it is isolated.
+    pub fn place(&self, id: &str) -> Result<Option<(Trees, String)>> {
+        let db = self.db.lock().unwrap();
+        let g = goal(&db, id)?;
+        let sql = "SELECT merged FROM goals WHERE id=?";
+        let merged = db.query_row(sql, [id], |r| r.get(0))?;
+        Ok(g.isolate.then(|| (self.trees(id, &g), merged)))
+    }
+    pub fn diff(&self, id: &str, n: Option<i64>, max: usize) -> Result<tree::Diff> {
+        let (trees, _) = self.place(id)?.ok_or("This goal has no branch.")?;
+        let Some(n) = n else {
+            return Ok(trees.goal_diff(max)?);
+        };
+        let t = task(&self.db.lock().unwrap(), id, n)?;
+        if !t.commit.is_empty() {
+            return Ok(trees.commit_diff(&t.commit, max)?);
+        }
+        let run = trees.unlanded(n, t.starts).ok_or("No changes to show.")?;
+        Ok(trees.run_diff(&run, max)?)
+    }
+    /// Merge the goal branch into the human's own.
+    pub fn merge(&self, id: &str) -> Result<()> {
+        // Two requests at once must not both start.
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let (trees, _) = self.place(id)?.ok_or("This goal has no branch.")?;
+        let (g, tip) = {
+            let db = self.db.lock().unwrap();
+            let sql = "SELECT EXISTS(SELECT 1 FROM tasks WHERE goal=?
+                AND state IN ('running','checking'))";
+            if db.query_row(sql, [id], |r| r.get(0))? {
+                return Err(
+                    "Tasks are still running or being checked. Wait for them first.".into(),
+                );
+            }
+            let sql = "SELECT tip FROM goals WHERE id=?";
+            let tip: String = db.query_row(sql, [id], |r| r.get(0))?;
+            (goal(&db, id)?, tip)
+        };
+        let merged = trees.deliver(&g.base, &g.title)?;
+        self.write(|tx| {
+            // Work that landed during the merge is not part of it.
+            let sql =
+                "UPDATE goals SET merged=?1,tip=CASE tip WHEN ?2 THEN ?1 ELSE tip END WHERE id=?3";
+            tx.execute(sql, params![merged, tip, id])?;
+            event(tx, id, 0, "goal.merged", &format!("Merged into {}", g.base))?;
+            sweep(tx, id)
         })
     }
 
@@ -1229,6 +1617,7 @@ impl Store {
             })
             .optional()?
             .ok_or("Unknown goal")?;
+        goal["started"] = json!(started(&db, id)?);
         waiting(&db, &mut goal, &limits(&db, self.reserve.into())?)?;
         let sql = format!("SELECT t.*,{READY} ready FROM tasks t WHERE goal=? ORDER BY n");
         let tasks = collect(&db, &sql, [id], |r| task_json(r, false))?;
@@ -1265,6 +1654,14 @@ impl Store {
         Ok(rows.into_iter().collect())
     }
 }
+fn started(c: &Connection, id: &str) -> Result<bool> {
+    let sql = "SELECT EXISTS(SELECT 1 FROM tasks WHERE goal=? AND starts>0)";
+    Ok(c.query_row(sql, [id], |r| r.get(0))?)
+}
+/// The commit message for the work on a task.
+pub fn message(id: &str, t: &Task) -> String {
+    format!("{}\n\nTyrant goal {id}, task {}", t.title, t.n)
+}
 /// Insert the tasks an agent suggested. `after` may only point at earlier ones, so no cycle can form.
 fn propose(tx: &Transaction, id: &str, n: i64, tasks: &[NewTask]) -> Result<()> {
     let mut numbers: Vec<i64> = vec![];
@@ -1278,7 +1675,7 @@ fn propose(tx: &Transaction, id: &str, n: i64, tasks: &[NewTask]) -> Result<()> 
         numbers.push(insert(tx, id, "work", "proposed", 0, &t)?)
     }
     if !numbers.is_empty() {
-        let text = format!("{} tasks proposed", numbers.len());
+        let text = format!("{} proposed", count_tasks(numbers.len()));
         event(tx, id, n, "plan.proposed", &text)?
     }
     Ok(())
@@ -1302,7 +1699,7 @@ mod tests {
         }
     }
     fn setup(review: bool, plan: bool, tasks: &[NewTask]) -> (Store, String) {
-        let s = Store::init(Connection::open_in_memory().unwrap(), 10).unwrap();
+        let s = Store::init(Connection::open_in_memory().unwrap(), "/trees".into(), 10).unwrap();
         let g = Goal {
             title: "Ship it".into(),
             brief: "The goal brief".into(),
@@ -1311,8 +1708,9 @@ mod tests {
             max_agents: 2,
             review,
             runners: vec![runner("Codex", ""), runner("Claude Code", "")],
+            ..Default::default()
         };
-        let id = s.create(&g, plan, tasks).unwrap();
+        let id = s.create(&g, None, plan, tasks).unwrap();
         (s, id)
     }
     fn report(v: Value) -> String {
@@ -2210,12 +2608,138 @@ mod tests {
         assert!(s.task(&id, 2).is_err() && s.task("none", 1).is_err());
     }
     #[test]
+    fn a_database_of_the_first_version_gets_the_new_columns() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "INSERT INTO goals VALUES('ab12cd34','Old','','/work','active',1,2,0,'[]',1,1);
+             INSERT INTO tasks(goal,n,title,brief,kind,state,created,updated)
+             VALUES('ab12cd34',1,'a','','work','todo',1,1);",
+        )
+        .unwrap();
+        let s = Store::init(db, "/trees".into(), 10).unwrap();
+        let v = s.detail("ab12cd34").unwrap();
+        let g = &v["goal"];
+        assert_eq!(
+            (&g["title"], &g["write"], &g["isolate"], &g["merged"]),
+            (&json!("Old"), &json!(true), &json!(false), &json!(false))
+        );
+        assert_eq!(
+            (&g["check"], &g["commands"], &g["base"], &g["branch"]),
+            (&json!(""), &json!([]), &json!(""), &json!(""))
+        );
+        let t = &v["tasks"][0];
+        assert_eq!((&t["commit"], &t["landing"]), (&json!(""), &json!(false)));
+        // A second start changes nothing.
+        let db = s.db.into_inner().unwrap();
+        let s = Store::init(db, "/trees".into(), 10).unwrap();
+        assert_eq!(s.detail("ab12cd34").unwrap(), v);
+        assert!(s.chores().unwrap().is_empty() && s.place("ab12cd34").unwrap().is_none());
+    }
+    /// A goal that is isolated, without a repository behind it.
+    fn apart(review: bool) -> (Store, String) {
+        let (s, id) = setup(review, false, &[new("a", &[])]);
+        let sql = "UPDATE goals SET isolate=1,write=1,folder='app',\"check\"='make'";
+        s.write(|tx| Ok(tx.execute(sql, [])?)).unwrap();
+        (s, id)
+    }
+    #[test]
+    fn isolated_work_is_done_once_it_landed() {
+        let (s, id) = apart(true);
+        let start = begin(&s, &id);
+        assert_eq!(start.spec["cwd"], format!("/trees/{id}-1-1/app"));
+        let prompt = start.spec["prompt"].as_str().unwrap();
+        assert!(prompt.contains("your own copy") && prompt.contains("if it passes: make"));
+        assert!(!prompt.contains("The earlier attempt"));
+        end(&s, &id, 1, json!({"status":"done","summary":"ok"}));
+        assert!(s.landing(&id).unwrap().is_none());
+        let review = begin(&s, &id).spec;
+        assert_eq!(review["cwd"], format!("/trees/{id}-1-1/app"));
+        assert_eq!(
+            (&review["write"], &review["check"]),
+            (&json!(false), &json!(""))
+        );
+        end(&s, &id, 2, json!({"status":"done","verdict":"pass"}));
+        assert_eq!(
+            (state(&s, &id, 1).as_str(), events(&s, &id, "goal.finished")),
+            ("checking", 0)
+        );
+        assert_eq!(s.chores().unwrap(), std::slice::from_ref(&id));
+        let l = s.landing(&id).unwrap().unwrap();
+        assert_eq!((l.check.as_str(), l.accepted()), ("make", false));
+        // A branch that cannot move leaves the task as it is.
+        assert!(s.landed(&l, "c1", "c1", || Err("locked".into())).is_err());
+        assert!(s.lands(&l));
+        assert!(s.landed(&l, "c1", "c1", || Ok(())).unwrap());
+        assert_eq!(
+            (state(&s, &id, 1).as_str(), events(&s, &id, "goal.finished")),
+            ("done", 1)
+        );
+        assert_eq!(get(&s, &id, 1).commit, "c1");
+        let error = s.update(
+            &id,
+            &Edit {
+                isolate: Some(false),
+                ..Default::default()
+            },
+        );
+        assert_eq!(error.unwrap_err().to_string(), STARTED);
+        // Tidied only if nothing happened meanwhile.
+        let sweep = s.sweep(&id).unwrap().unwrap();
+        s.set_state(&id, "done").unwrap();
+        s.swept(&sweep).unwrap();
+        s.swept(&s.sweep(&id).unwrap().unwrap()).unwrap();
+        assert!(s.sweep(&id).unwrap().is_none());
+    }
+    #[test]
+    fn a_decision_during_a_landing_wins() {
+        let (s, id) = apart(false);
+        begin(&s, &id);
+        end(&s, &id, 1, json!({"status":"done"}));
+        let old = s.landing(&id).unwrap().unwrap();
+        s.decide(&id, 1, "accept", "").unwrap();
+        assert!(!s.landed(&old, "c", "c", || panic!()).unwrap());
+        s.returned(&old, "The check failed", false).unwrap();
+        let l = s.landing(&id).unwrap().unwrap();
+        assert!(l.accepted() && l.check.is_empty() && !s.lands(&old));
+        s.decide(&id, 1, "cancel", "").unwrap();
+        assert!(!s.landed(&l, "c", "c", || panic!()).unwrap());
+        assert!(s.landing(&id).unwrap().is_none() && state(&s, &id, 1) == "cancelled");
+        // The next attempt knows where the files of the earlier one are.
+        s.decide(&id, 1, "retry", "").unwrap();
+        let prompt = begin(&s, &id).spec["prompt"].to_string();
+        assert!(prompt.contains(&format!("git diff tyrant/{id}...tyrant/{id}-1-1")));
+        // What no agent can solve goes to the human at once.
+        end(&s, &id, 1, json!({"status":"done"}));
+        let l = s.landing(&id).unwrap().unwrap();
+        s.returned(&l, "Disk full", true).unwrap();
+        let t = get(&s, &id, 1);
+        assert_eq!((t.state.as_str(), t.attempts, t.land), ("failed", 1, 0));
+    }
+    #[test]
+    fn a_failed_check_is_a_failed_attempt() {
+        let (s, id) = setup(true, false, &[new("a", &[])]);
+        begin(&s, &id);
+        let done = Outcome {
+            check: Some("The check failed (exit 2): no".into()),
+            ..over(
+                &report(json!({"status":"done","tasks":[{"title":"x"}]})),
+                true,
+            )
+        };
+        s.finalize(&id, 1, &done).unwrap();
+        let t = get(&s, &id, 1);
+        assert_eq!((t.state.as_str(), t.attempts), ("todo", 1));
+        assert_eq!(t.feedback, "The check failed (exit 2): no");
+        assert_eq!(s.detail(&id).unwrap()["goal"]["total"], 1);
+    }
+    #[test]
     fn store_survives_reopening() {
         let dir = std::env::temp_dir().join(format!("tyrant-goals-{}", random_id().unwrap()));
         std::fs::create_dir(&dir).unwrap();
         let id = Store::open(&dir, 10)
             .unwrap()
-            .create(&Goal::default(), true, &[])
+            .create(&Goal::default(), None, true, &[])
             .unwrap();
         let s = Store::open(&dir, 10).unwrap();
         assert_eq!(s.detail(&id).unwrap()["tasks"][0]["title"], "Plan the work");

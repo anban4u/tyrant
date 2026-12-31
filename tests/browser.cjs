@@ -14,6 +14,11 @@ const width = Number(process.argv[3]);
       if (m.type() === 'error') errors.push(m.text());
     });
     page.setDefaultTimeout(9000);
+    const confirmed = [];
+    page.on('dialog', (d) => {
+      confirmed.push(d.message());
+      d.accept();
+    });
     const click = async (sel) => page.locator(sel).first().click();
     async function back() {
       if (await page.locator('#back').isVisible()) await click('#back');
@@ -221,6 +226,29 @@ const width = Number(process.argv[3]);
     assert.match(await page.innerText('#notesTab'), /Shared notes · 4/);
     assert.match(await page.innerText('#sideList'), /note from Step three/);
 
+    // A goal whose tasks work in their own copies, from the dialog to the merge.
+    await click('#newGoal');
+    assert.ok(!(await page.locator('#goalIsolate').isVisible()));
+    await page.check('#goalWrite');
+    assert.ok(await page.isChecked('#goalIsolate'));
+    await page.fill('#goalName', 'Handle rate limits ' + width);
+    await page.fill('#goalCheck', 'test -f app/client.py');
+    await page.fill('#goalCommands', 'cargo test\n\n npm run lint ');
+    await page.uncheck('#goalReview');
+    await page.check('#startTasks');
+    await page.fill('#goalTasks', 'Describe the limits\nWait and try again\nTest the retries');
+    await page.locator('#goalCommands').scrollIntoViewIfNeeded();
+    await shot('isolate');
+    await targets('#goalDialog');
+    await click('#saveGoal');
+    await page.waitForSelector('#goalError:text("not a Git repository")');
+    assert.match(errors.join(), /^[^,]*status of 400[^,]*$/);
+    errors.length = 0;
+    await page.fill('#goalFolder', 'client');
+    await click('#saveGoal');
+    await page.waitForSelector('#goalHead h1:text("Handle rate limits")');
+    const copy = new URL(page.url()).hash.split('/').at(-1);
+
     // A goal with tasks in every state.
     await page.goto(process.argv[2] + '/#/goal/' + show);
     await page.waitForSelector('#goalHead h1:text("Show every state")');
@@ -275,6 +303,97 @@ const width = Number(process.argv[3]);
     await page.waitForSelector('#goalHead [data-do=active]:text("Resume")');
     await click('#goalHead [data-do=done]');
     await page.waitForSelector('#goalHead [data-do=active]:text("Reopen")');
+
+    // Its tasks are done by now.
+    await page.goto(process.argv[2] + '/#/goal/' + copy);
+    await page.waitForSelector('#goalHead h1:text("Handle rate limits")');
+    await finished(3);
+    const { goal: apart } = await api('goal', { id: copy });
+    assert.deepEqual(
+      [apart.isolate, apart.base, apart.check, apart.commands],
+      [true, 'main', 'test -f app/client.py', ['cargo test', 'npm run lint']],
+    );
+    const total = page.locator('#goalHead [data-do=diff]');
+    await page.waitForSelector('#goalHead [data-do=diff]:text("3 files changed · +")');
+    await page.waitForSelector('#goalHead .primary:text("Merge into main")');
+    await fitsIn('#goalView');
+    await targets('#goalView');
+    await shot('unmerged');
+    await click('#goalHead [data-do=settings]');
+    assert.match(await page.innerText('#isolateFixed'), /own copy .* branch tyrant\//);
+    assert.ok(!(await page.locator('#goalIsolate').isVisible()));
+    await click('#goalDialog [data-close]');
+    await total.click();
+    await page.waitForSelector('#diffText .file');
+    assert.equal(await page.locator('#diffText .file[open]').count(), 3);
+    assert.equal(await page.innerText('#diffStat'), await total.innerText());
+    const lines = page.locator('#diffText .plus');
+    assert.ok((await lines.allTextContents()).some((t) => t.startsWith('+Requests over the limit')));
+    assert.ok((await page.locator('#diffText .code .minus').first().textContent()).startsWith('-'));
+    await fitsIn('#diffText');
+    await targets('#diffDialog');
+    await shot('diff');
+    await click('#diffDialog [data-close]');
+    await row(3).locator('.taskHead').click();
+    await row(3).locator('[data-do=diff]').click();
+    await page.waitForSelector('#diffText .file :text("app/test_client.py")');
+    assert.equal(await page.locator('#diffText .file').count(), 1);
+    await page.keyboard.press('Escape');
+    // The output of a check keeps its form.
+    assert.match(
+      await page.evaluate(() => window.eval('feedback')('The check failed (exit 1): a\n<b>')),
+      /The check failed \(exit 1\)<pre class="output">a\n&lt;b&gt;<\/pre>/,
+    );
+    // Markup in a file is text, names are read from every form of header, a long diff is folded.
+    const odd = [
+      'diff --git a/<b>x</b> b/<b>x</b>',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/<b>x</b>',
+      '@@ -0,0 +1,3 @@',
+      '+<img src=x onerror=alert(1)>',
+      '+diff --git a/no b/no',
+      '+++ b/still text',
+      'diff --git a/old name b/new name',
+      'similarity index 100%',
+      'rename from old name',
+      'rename to new name',
+      'diff --git a/logo.png b/logo.png',
+      'Binary files a/logo.png and b/logo.png differ',
+      'diff --git a/long b/long',
+      '--- a/long',
+      '+++ b/long',
+      '@@ -1,2100 +0,0 @@',
+      ...Array(2100).fill('-gone'),
+    ];
+    await page.route('**/api/goal-diff', (route) =>
+      route.fulfill({ json: { stat: '', diff: odd.join('\n') + '\n', clipped: false } }),
+    );
+    await total.click();
+    await page.waitForSelector('#diffText .file');
+    assert.deepEqual(
+      (await page.locator('#diffText .path').allInnerTexts()).map((t) => t.replace(/\s+/g, ' ')),
+      ['<b>x</b> new', 'new name renamed from old name', 'logo.png binary', 'long'],
+    );
+    assert.equal(await page.locator('#diffText .file[open], #diffDialog img').count(), 0);
+    await click('#diffText summary');
+    await page.locator('#diffText .code .plus').first().waitFor();
+    assert.equal(await page.locator('#diffText .code .plus').count(), 3);
+    assert.equal(await page.innerText('#diffStat'), '4 files changed · +3 −2100');
+    await page.unroute('**/api/goal-diff');
+    await click('#diffDialog [data-close]');
+    await click('.crumb a');
+    await card('finished', copy).locator('p:text("3 files changed · +")').waitFor();
+    await card('finished', copy).scrollIntoViewIfNeeded();
+    await shot('merge');
+    confirmed.length = 0;
+    await card('finished', copy).locator('[data-do=merge]').click();
+    await gone(card('finished', copy));
+    assert.match(confirmed.join(), /^Merge “Handle rate limits \d+” into the branch main in .*client\?$/);
+    await click('#goalRows [href="#/goal/' + copy + '"]');
+    await page.waitForSelector('#goalHead .pill:text-is("Merged")');
+    assert.equal(await page.locator('#goalHead [data-do=merge]').count(), 0);
+    await page.waitForSelector('#sideList :text("Merged into main.")');
 
     // The digest after an absence.
     await page.evaluate(() => (localStorage.tyrantSeen = Date.now() - 3600000));

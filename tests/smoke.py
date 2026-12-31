@@ -8,12 +8,13 @@
 """
 from contextlib import contextmanager
 from pathlib import Path
-import os, random, signal, subprocess, json, re, sqlite3, sys, tempfile, time, urllib.request, uuid
+import os, random, shutil, signal, subprocess, json, re, sqlite3, sys, tempfile, time, urllib.request, uuid
 
 BIN = Path(__file__).resolve().parents[1] / 'target/release/tyrant'
 A = '11111111-1111-4111-8111-111111111111'
 B = '22222222-2222-4222-8222-222222222222'
 C = '33333333-3333-4333-8333-333333333333'
+GIT = shutil.which('git')
 FAKE = r"""
 import json, os, re, sys, time, uuid
 from pathlib import Path
@@ -33,6 +34,17 @@ def worker(prompt):
  done=dict(status='done',summary='Finished: '+title,notes=['note from '+title])
  pause=re.search(r'\[fake:sleep:(\d+)\]',own)
  if pause:time.sleep(int(pause.group(1)))
+ # Files to write: from a marker, or by the title of the task.
+ files=dict(re.findall(r'\[fake:write:([^:\]]+):([^\]]*)\]',own))
+ listed=Path.home()/'files.json'
+ if listed.exists():files.update(json.loads(listed.read_text()).get(title,{}))
+ for name,text in files.items():
+  if 'The check failed' in own:name='good.txt'
+  file=Path(name)
+  # Someone else's line is kept once Tyrant told about it.
+  old=file.read_text() if 'conflicts' in own and file.exists() else ''
+  file.parent.mkdir(parents=True,exist_ok=True)
+  file.write_text(old+text+'\n')
  # The demo writes down what each of its tasks reports.
  script=Path.home()/'demo.json'
  if script.exists():
@@ -43,6 +55,7 @@ def worker(prompt):
   if answer:return dict(done,summary='Went with this answer: '+answer.group(1))
   return {**done,**told}
  if review:
+  with (Path.home()/'reviews').open('a') as f:f.write(json.dumps(dict(cwd=os.getcwd(),prompt=prompt))+'\n')
   if '[fake:reviewcrash]' in prompt:sys.exit(1)
   if '[fake:reviewsleep]' in prompt:time.sleep(30)
   target=re.search(r'^## Work to review\n\nTask (\d+)',prompt,re.M).group(1)
@@ -91,6 +104,7 @@ elif tool=='claude':
    sys.exit(1)
   sid=args[args.index('--session-id')+1]
   assert args[:9]==['-p','--output-format','stream-json','--verbose','--permission-mode','acceptEdits' if WRITE in prompt else 'plan','--permission-prompts','none','--session-id'],args
+  with (Path.home()/'argv').open('a') as f:f.write(json.dumps(dict(cwd=os.getcwd(),args=args[10:]))+'\n')
   log=Path(os.environ.get('CLAUDE_CONFIG_DIR',Path.home()/'.claude'))/'projects/goals'/(sid+'.jsonl')
   log.parent.mkdir(parents=True,exist_ok=True)
   def record(role,text):
@@ -164,6 +178,8 @@ def fixtures(root):
         # Without site packages a fake agent starts faster.
         path.write_text('#!'+sys.executable+' -IS\n'+FAKE)
         path.chmod(0o700)
+    # The server sees nothing but this folder in its PATH.
+    (root/'git').symlink_to(GIT)
     for id_,title,body in [(A,'Fix duplicate webhook delivery','I added a regression test. The word aubergine occurs only here.'),(B,'Review the offline cache','Two paths refresh stale data.')]:
         file=root/'.codex/sessions'/('rollout-'+id_+'.jsonl')
         file.parent.mkdir(parents=True,exist_ok=True)
@@ -253,6 +269,38 @@ def settle(id_,*want,seconds=30):
 def inbox(id_):
     return [i for i in api('overview')['inbox'] if i['goal']==id_]
 
+def git(folder,*args):
+    """Run Git in a throwaway repository, as a human with a name."""
+    env={k:v for k,v in os.environ.items() if not k.startswith('GIT_')}
+    env.update(GIT_CONFIG_GLOBAL='/dev/null',GIT_CONFIG_NOSYSTEM='1')
+    return subprocess.run([GIT,'-C',str(folder),'-c','user.name=Human','-c','user.email=human@example.com',*args],env=env,check=True,capture_output=True,text=True).stdout.strip()
+def repository(root,name,**files):
+    """A repository in the workspace, with one commit on main."""
+    top=root/'workspace'/name
+    for file,text in dict({'app/line.txt':'one\n'},**files).items():
+        (top/file).parent.mkdir(parents=True,exist_ok=True)
+        (top/file).write_text(text)
+    git(top,'init','-q','-b','main')
+    git(top,'add','-A')
+    git(top,'commit','-q','-m','Start')
+    return top
+def isolated(name,title,*briefs,folder='',**data):
+    return create(title,*briefs,**dict(dict(write=True,isolate=True,cwd=name+folder),**data))
+def snapshot(top):
+    """The human's checkout: every file, the index, HEAD and main."""
+    files=[p for p in top.rglob('*') if p.is_file() and '.git' not in p.relative_to(top).parts]
+    files+=[top/'.git'/n for n in ('HEAD','index','refs/heads/main')]
+    return {str(p):p.read_bytes() for p in files}
+def branches(top):
+    return git(top,'for-each-ref','--format=%(refname:short)','refs/heads').split()
+def swept(top,data,id_,landing=True):
+    """Only the goal branch, and its landing worktree, are left."""
+    until(lambda:branches(top)==['main','tyrant/'+id_] and [p.name for p in (data/'trees').glob(id_+'*') if p.is_dir()]==[id_]*landing)
+def alive(pid):
+    try:os.kill(pid,0)
+    except ProcessLookupError:return False
+    return True
+
 def thousand():
     """Start 20 goals of 50 tasks each. Returns their ids and a check that all tasks are done."""
     many={create(f'Scale {i}',*['default']*50,maxAgents=16) for i in range(20)}
@@ -275,8 +323,53 @@ def limit(data,agent,profile='',hold=0,reason='',**windows):
     rows=[dict(name=name.replace('_',' '),left=left,reset=int(now+hours*3600)) for name,(left,hours) in windows.items()]
     edit(data,'INSERT OR REPLACE INTO accounts(agent,profile,windows,at,hold,reason) VALUES(?,?,?,?,?,?)',[(agent,profile,json.dumps(rows),int(now*1000),int((now+hold*3600)*1000) if hold else 0,reason)])
 
+GUIDE={'app/limits.md':"""# Limits
+
+Every account may send 100 requests per minute.
+Requests over the limit fail.
+
+See the status page for current load.
+""",'app/client.py':"""import time
+
+
+def send(request):
+    response = post(request)
+    if response.status == 429:
+        raise LimitReached()
+    return response
+"""}
+CHANGES={'Describe the limits':{'app/limits.md':"""# Limits
+
+Every account may send 100 requests per minute. Search counts five times.
+Requests over the limit fail with status 429.
+The header `Retry-After` says how many seconds to wait before the next request is accepted again.
+
+See the status page for current load."""},
+'Wait and try again':{'app/client.py':"""import time
+
+
+def send(request, attempts=3):
+    for attempt in range(attempts):
+        response = post(request)
+        if response.status != 429:
+            return response
+        time.sleep(int(response.headers.get('Retry-After', 1)))
+    raise LimitReached()"""},
+'Test the retries':{'app/test_client.py':"""from client import send
+
+
+def test_waits_and_tries_again(server):
+    server.replies(429, 200)
+    assert send(server.request).status == 200
+    assert server.count == 2"""}}
+def guided(root):
+    """A small project, and what the agents will write in it."""
+    repository(root,'client',**GUIDE)
+    (root/'files.json').write_text(json.dumps(CHANGES))
+
 def board(width,data):
     """Goals for the browser check at one width."""
+    guided(data.parent)
     many,finished=thousand()
     ids=dict(ask=create(f'Choose a region {width}','[fake:ask]'),
         keys=create(f'Choose a second region {width}','[fake:ask]'),
@@ -649,6 +742,148 @@ def limits(root,data):
         time.sleep(1.2)
         assert states(g)==['todo'] and not list((data/'runs').glob(g+'*'))
 
+def trees(root,data):
+    """Tasks in worktrees of their own: landing, conflicts, checks, reviews and the merge."""
+    names=('ten','clash','bad','review','stop','part')
+    top={name:repository(root,name) for name in names}
+    before={name:snapshot(t) for name,t in top.items()}
+    pid=root/'checking'
+    with served(root,'--max-agents','64'):
+        # Only a repository with a commit can be isolated.
+        no='This folder is not a Git repository with a commit.'
+        ok=dict(action='create',title='x',cwd='.',write=True,runners=[CODEX])
+        assert goal(400,isolate=True,**ok)['error']==no
+        for bad in (dict(check='x'*2001),dict(commands=['x']*31),dict(commands=['a(b)']),dict(commands=['a,b']),dict(commands=['a\nb']),dict(commands=[''])):goal(400,**ok,**bad)
+        g=goal(**ok)['id']
+        v=api('goal',id=g)
+        assert (v['goal']['isolate'],v['goal']['branch'],v['goal']['base'])==(False,'','') and 'changes' not in v
+        assert goal(400,action='update',id=g,isolate=True)['error']==no
+        assert api('goal-diff',400,id=g)['error']=='This goal has no branch.'
+        g=goal(**dict(ok,cwd='ten',plan=False))['id']
+        assert api('goal',id=g)['goal']['isolate']
+        goal(action='update',id=g,write=False)
+        assert not api('goal',id=g)['goal']['isolate']
+        goal(action='update',id=g,write=True,isolate=True)
+        v=api('goal',id=g)['goal']
+        assert v['isolate'] and v['base']=='main' and v['branch']=='tyrant/'+g and not v['started']
+        # Everything at once.
+        ten=isolated('ten','Ten',*[f'[fake:write:{i}.txt:file {i}]' for i in range(10)],folder='/app',maxAgents=10)
+        clash=isolated('clash','Clash','[fake:write:line.txt:A]','[fake:sleep:1][fake:write:line.txt:B]')
+        bad=isolated('bad','Bad','[fake:write:bad.txt:x]',check='echo looking; test ! -f bad.txt')
+        review=isolated('review','Seen','[fake:write:seen.txt:look here]',folder='/app',review=True,runners=[CLAUDE],commands=['cargo test','npm run lint'],plan=True)
+        shared=create('Shared','[fake:write:bad.txt:x]',write=True,check='test -f good.txt')
+        halt=isolated('stop','Stop','[fake:write:a.txt:a]',check=f'echo $$ >{pid}; /bin/sleep 60; true')
+        part=isolated('part','Part','[fake:write:half.txt:half][fake:fail]')
+        # Ten tasks side by side all land. The human's checkout does not change.
+        settle(ten,*['done']*10)
+        swept(top['ten'],data,ten)
+        shown=git(top['ten'],'ls-tree','--name-only','tyrant/'+ten,'app/').split()
+        assert shown==[f'app/{i}.txt' for i in range(10)]+['app/line.txt']
+        assert snapshot(top['ten'])==before['ten'] and git(top['ten'],'status','--porcelain')==''
+        # The two goals made on this repository above have no agents, so no branch.
+        assert all(t['commit'] and not t['landing'] for t in tasks(ten))
+        want=dict(files=10,added=10,removed=0,commits=10,merged=False)
+        until(lambda:api('goal',id=ten)['changes']==want)
+        assert until(lambda:[(i['kind'],i['base'],i['changes']) for i in inbox(ten) if i.get('changes')==want])==[('finished','main',want)]
+        assert git(top['ten'],'log','--merges','--format=%s','tyrant/'+ten).count('Ten 3 (#3)')==1
+        assert f'Tyrant goal {ten}, task 3' in git(top['ten'],'log','--no-merges','--format=%b','tyrant/'+ten)
+        d=api('goal-diff',id=ten,n=3)
+        assert '+++ b/app/2.txt' in d['diff'] and '+file 2' in d['diff'] and d['diff'].count('diff --git')==1 and not d['clipped']
+        d=api('goal-diff',id=ten)
+        assert d['diff'].count('diff --git')==10 and '10 files changed' in d['stat']
+        error='Agents already work on this goal. Start a new goal to change this.'
+        assert goal(400,action='update',id=ten,isolate=False)['error']==error
+        goal(action='update',id=ten,isolate=True,title='Ten')
+        # Two tasks change one line. The second one hears about it and tries again.
+        settle(clash,'done','done')
+        swept(top['clash'],data,clash)
+        t=tasks(clash)[1]
+        assert t['attempts']==1 and t['feedback'].startswith('Your work conflicts with work that landed meanwhile, in: line.txt.') and f'tyrant/{clash}-2-1' in t['feedback']
+        assert git(top['clash'],'show',f'tyrant/{clash}:line.txt').split()==['A','B']
+        # A failed check returns the work with its output.
+        settle(bad,'done')
+        t,=tasks(bad)
+        assert (t['attempts'],t['feedback'])==(1,'The check failed (exit 1): looking')
+        assert git(top['bad'],'ls-tree','--name-only','tyrant/'+bad).split()==['app','good.txt']
+        spec=json.loads((data/'runs'/(bad+'-1-1')/'spec.json').read_text())
+        assert 'only counts if it passes: echo looking' in spec['prompt'] and 'your own copy' in spec['prompt']
+        # Without worktrees the check runs in the shared folder.
+        settle(shared,'done')
+        assert tasks(shared)[0]['feedback']=='The check failed (exit 1): ' and (root/'workspace/good.txt').exists()
+        # The reviewer sees the change in the worktree, then it lands.
+        settle(review,'done','done','done')
+        swept(top['review'],data,review)
+        seen,=[r for r in map(json.loads,(root/'reviews').read_text().splitlines()) if '# Goal: Seen' in r['prompt']]
+        tree=(data/'trees').resolve()
+        assert seen['cwd']==str(tree/(review+'-2-1')/'app') and f'git diff tyrant/{review}...HEAD' in seen['prompt'] and '+look here' in seen['prompt'] and '1 file changed' in seen['prompt'] and 'read-only access' in seen['prompt']
+        # What Claude Code may run without asking.
+        argv={r['cwd']:r['args'] for r in map(json.loads,(root/'argv').read_text().splitlines())}
+        own=['Bash(cargo test:*)','Bash(npm run lint:*)']
+        used=[json.loads((data/'runs'/f'{review}-{n}-1'/'spec.json').read_text()) for n in (1,2,3)]
+        assert used[0]['cwd']==str(tree/review/'app') and not used[0]['write']
+        assert argv[used[0]['cwd']]==['--allowedTools',*own]
+        rows=[r['args'] for r in map(json.loads,(root/'argv').read_text().splitlines()) if r['cwd']==seen['cwd']]
+        assert rows==[['--allowedTools',*own],['--allowedTools',*[f'Bash(git {x}:*)' for x in ('diff','log','show')],*own]]
+        # Cancelling stops a check and leaves nothing behind.
+        until(lambda:pid.exists() and pid.read_text().strip())
+        assert states(halt)==['running']
+        goal(action='cancel',id=halt,n=1)
+        until(lambda:not alive(int(pid.read_text())))
+        swept(top['stop'],data,halt)
+        # Unfinished work is kept, and lands if the human accepts it.
+        settle(part,'failed')
+        until(lambda:'half.txt' in api('goal-diff',id=part,n=1)['stat'])
+        goal(action='accept',id=part,n=1)
+        settle(part,'done')
+        assert git(top['part'],'show',f'tyrant/{part}:half.txt')=='half'
+        swept(top['part'],data,part)
+        # The human merges, once their checkout is ready for it.
+        t=top['ten']
+        merge=lambda expected=200:goal(expected,action='merge',id=ten)
+        folder=(t/'app').resolve()
+        (t/'app/line.txt').write_text('mine\n')
+        assert merge(400)['error']==f'Commit or stash your own changes in {folder} first.'
+        git(t,'checkout','-q','app/line.txt')
+        git(t,'checkout','-q','-b','other')
+        assert merge(400)['error']==f'{folder} is on branch other, not main.'
+        git(t,'checkout','-q','main')
+        assert git(t,'status','--porcelain')=='' and not (t/'app/9.txt').exists()
+        merge()
+        assert (t/'app/9.txt').read_text()=='file 9\n' and git(t,'status','--porcelain')==''
+        assert git(t,'log','-1','--format=%s|%an')=='Ten|Tyrant' and api('goal',id=ten)['changes']['merged']
+        assert not inbox(ten) and any(e['kind']=='goal.merged' for e in api('goal',id=ten)['events'])
+        until(lambda:not (data/'trees'/ten).exists() and 'tyrant/'+ten in branches(t))
+        # More work after the merge starts from the goal branch again.
+        goal(action='add-task',id=ten,title='More',brief='[fake:write:more.txt:more]')
+        settle(ten,*['done']*11)
+        until(lambda:[i['changes']['files'] for i in inbox(ten)]==[11])
+        assert not (t/'app/more.txt').exists()
+        goal(action='state',id=ten,state='done')
+        until(lambda:not (data/'trees'/ten).exists())
+
+def landing(root,data):
+    """The server ends during a landing with a slow check. Everything lands once."""
+    top=repository(root,'site')
+    # Slow only on top of the other task's work, which is when it runs for a landing.
+    log=root/'checks'
+    check=f'echo $$ >>{log}; if test -f a.txt && test -f b.txt; then /bin/sleep 1.5; fi; true'
+    with served(root,'--max-agents','64'):
+        g=isolated('site','Slow','[fake:write:a.txt:a]','[fake:write:b.txt:b]',check=check)
+        until((data/'trees'/(g+'.check')).exists)
+        assert sorted(states(g))==['checking','done']
+        assert sum(t['landing'] for t in tasks(g))==1
+        orphan=int(log.read_text().split()[-1])
+        tip=git(top,'rev-parse','tyrant/'+g)
+    assert git(top,'rev-parse','tyrant/'+g)==tip and alive(orphan)
+    with served(root,'--max-agents','64'):
+        until(lambda:len(log.read_text().split())==4)
+        assert not alive(orphan) and git(top,'rev-parse','tyrant/'+g)==tip
+        settle(g,'done','done')
+        swept(top,data,g)
+        assert git(top,'rev-list','--count','--merges','tyrant/'+g)=='2'
+        assert sum(e['kind']=='task.done' for e in api('goal',id=g)['events'])==2
+        assert git(top,'ls-tree','--name-only','tyrant/'+g).split()==['a.txt','app','b.txt'] and all(t['attempts']==0 for t in tasks(g))
+
 def scale(root,data):
     """A thousand tasks, 64 at once."""
     with served(root,'--max-agents','64'):
@@ -688,6 +923,12 @@ def demo(port):
             reach(g,lambda s:set(s)=={'done'})
             goal(action='state',id=g,state='done')
             # Finished, waiting to be closed.
+            guided(root)
+            g=add('Handle rate limits in the client','The client fails on the first refused request. It should wait and try again, and the docs should say so.',[
+                job('Describe the limits','The page now names the status code and the Retry-After header.'),
+                job('Wait and try again','The client waits as long as the server asks, up to three times.'),
+                job('Test the retries','Added a test with one refused and one accepted request.')],cwd='client',check='test -f app/client.py')
+            reach(g,lambda s:set(s)=={'done'})
             g=add('Write the HTTP API reference','Every public endpoint needs a description, its parameters and one working example.',[
                 job('List the public endpoints','Found 34 public endpoints. Six had no description at all.',notes=['Endpoints under /internal are not public and must stay out of the reference.']),
                 job('Document the search endpoints','Described 9 endpoints with one tested example each.'),
@@ -789,7 +1030,7 @@ def leave(*_):
     for s in (signal.SIGINT,signal.SIGTERM):signal.signal(s,signal.SIG_IGN)
     sys.exit(1)
 
-PARTS=dict(sessions=sessions,basics=basics,failures=failures,reviews=reviews,workers=workers,restart=restart,limits=limits,scale=scale)
+PARTS=dict(sessions=sessions,basics=basics,failures=failures,reviews=reviews,workers=workers,restart=restart,limits=limits,trees=trees,landing=landing,scale=scale)
 def main():
     args=sys.argv[1:]
     if args[:1]==['demo']:return demo(int((args[1:] or [4318])[0]))

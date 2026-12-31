@@ -3,6 +3,7 @@ mod connect;
 mod goals;
 mod library;
 mod sources;
+mod tree;
 mod usage;
 mod web;
 mod worker;
@@ -178,6 +179,7 @@ fn main() -> Result<(), Error> {
         capacity,
         live,
         recent: Default::default(),
+        changes: Default::default(),
     });
     println!("Tyrant is listening at http://{host}/");
     println!("History stays local. Press Ctrl+C to stop.");

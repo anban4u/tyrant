@@ -137,6 +137,18 @@ operator manages; sessions are detail underneath it.
 - **Decisions are shared.** An answer from the human also becomes a note that
   starts with "Decision:", which is kept in later prompts ahead of agents'
   notes. Agents cannot write one.
+- **Every writing task works in its own copy.** In a Git repository a task gets
+  a worktree and branch, `tyrant/<goal>-<n>-<start>`, from the tip of the goal
+  branch `tyrant/<goal>`. The wrapper commits what the agent leaves and runs the
+  human's check. Landing is serial per goal: merge on a detached HEAD in the
+  goal's own worktree, check again if the branch moved, and only then advance
+  the branch in the step that marks the task done. A restart therefore never
+  finds an unchecked merge on it. Conflicts and failed checks go back to an
+  agent, which is told the branch of the earlier attempt. Git runs without the
+  human's hooks and signing there, and refuses any name that is not the goal's.
+- **Merging is the human's act.** Only the Merge button changes their checkout.
+  It needs the original branch checked out and no uncommitted changes, uses
+  their hooks and signing, and aborts on a conflict.
 - **Cross-model review.** With review on, finished work goes to a review task
   that prefers a different agent than the one that did it. A failed verdict
   sends the task back with the reviewer's feedback.
@@ -198,8 +210,8 @@ Security Policy, no inline script or style, bodies capped at 64 KB.
 
 In rough order:
 
-1. **Worktrees.** A separate Git worktree and branch per writing task, so
-   parallel workers in one repository cannot collide.
+1. **Command line.** `tyrant goal` to create, watch and answer goals from a
+   terminal, so that any agent can hand work to Tyrant.
 2. **Remote workers.** The same `tyrant worker` on another machine, started
    through SSH, with the run directory as the durable record on that machine
    and the hub collecting results. No new port.

@@ -4,6 +4,13 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2026-12-31
 
+- 19:08 Each task that edits a Git repository works in its own worktree. A check
+  command must pass before work lands on the goal's branch; Merge brings it to
+  the human's branch. Diff view. Allowed commands per goal for Claude Code
+  (`src/tree.rs`).
+- 19:08 Tried end to end with real Claude Code agents on a small throwaway
+  repository; prompts now ask for build output to be removed and tell reviewers
+  what the branch holds.
 - 18:29 Usage limits: tasks go to the account with the most limit left; an agent
   that hits a limit no longer uses up an attempt; `--reserve` keeps 10% of every
   account for the human; accounts are shown on Command.

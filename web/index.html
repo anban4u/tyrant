@@ -224,6 +224,39 @@
           Off: agents can read and run read-only commands. On: Claude Code runs with acceptEdits, Codex
           in its workspace-write sandbox.
         </p>
+        <div id="copyField">
+          <label class="check" id="isolateField"
+            ><input type="checkbox" id="goalIsolate" aria-describedby="isolateHelp" /> Give each task its
+            own copy (Git worktree)</label
+          >
+          <p id="isolateFixed" hidden></p>
+          <p class="sub" id="isolateHelp">
+            Work collects on a branch. Your own checkout changes only when you press Merge.
+          </p>
+          <label
+            >Check that must pass<input
+              id="goalCheck"
+              maxlength="2000"
+              placeholder="e.g. cargo test"
+              aria-describedby="checkHelp"
+              autocomplete="off"
+              spellcheck="false"
+          /></label>
+          <p class="sub" id="checkHelp">
+            Runs after each task. Work that fails goes back to an agent with the output.
+          </p>
+        </div>
+        <label
+          >Commands agents may run without asking<textarea
+            id="goalCommands"
+            rows="2"
+            aria-describedby="commandsHelp"
+            spellcheck="false"
+          ></textarea>
+        </label>
+        <p class="sub" id="commandsHelp">
+          One per line. For Claude Code, e.g. cargo test. Codex follows its own sandbox.
+        </p>
         <label class="check"
           ><input type="checkbox" id="goalReview" /> Have a second agent review each finished task</label
         >
@@ -243,6 +276,19 @@
           <button type="button" data-close>Cancel</button><button class="primary" id="saveGoal"></button>
         </div>
       </form>
+    </dialog>
+    <dialog id="diffDialog" aria-labelledby="diffTitle">
+      <div class="diffHead">
+        <div>
+          <h1 id="diffTitle"></h1>
+          <p class="sub" id="diffStat" role="status"></p>
+        </div>
+        <button type="button" data-close>Close</button>
+      </div>
+      <div class="diffBody">
+        <nav id="diffFiles" aria-label="Changed files"></nav>
+        <div id="diffText"></div>
+      </div>
     </dialog>
     <dialog id="taskDialog" aria-labelledby="taskDialogTitle">
       <form id="taskForm">

@@ -14,6 +14,8 @@ const actButton = (verb, label, look = '', data = '') =>
   '>' +
   label +
   '</button>';
+/** What a goal changed: "3 files changed · +20 −4". */
+const changeText = (c) => plural(c.files, 'file') + ' changed · +' + c.added + ' −' + c.removed;
 const joined = (names) =>
   names.length > 1 ? names.slice(0, -1).join(', ') + ' and ' + names.at(-1) : names.join('');
 // Read-only until the server has said otherwise.
@@ -228,6 +230,7 @@ const changes = {
   active: setState('active'),
   paused: setState('paused'),
   done: setState('done'),
+  merge: (t) => goalAction('merge', { id: t.goal }),
   allow: decideApproval('accept'),
   decline: decideApproval('decline'),
   'resume-account': ({ agent, profile }) => goalAction('resume-account', { agent, profile }),
@@ -235,6 +238,7 @@ const changes = {
 const questions = {
   cancel: (t) => 'Cancel the task “' + t.title + '”?',
   'reject-plan': (t) => 'Reject all proposed tasks of “' + t.goalTitle + '”?',
+  merge: (t) => 'Merge “' + t.goalTitle + '” into the branch ' + t.base + ' in ' + t.cwd + '?',
 };
 const visits = {
   open: (t) => openGoal(t.goal),
@@ -244,6 +248,7 @@ const visits = {
     openTaskDialog(t.goal);
   },
   settings: () => openGoalDialog(board.goal),
+  diff: (t) => openDiff(t.goal, t.n, t.n ? '#' + t.n + ' ' + t.title : t.goalTitle),
   session: (t) => openSession(t.session, 'all'),
   transcript: (t) => openSession(t.session, 'workers'),
 };
@@ -325,19 +330,29 @@ const cards = {
   },
   failed: (i) => ({
     pill: pill('s4', 'Failed'),
-    main: 'Gave up after 3 attempts',
+    main: i.count < 3 ? 'The work could not be landed' : 'Gave up after 3 attempts',
     more: i.text,
     change: actButton('retry', 'Retry'),
     visit: actButton('open-task', 'Open task'),
     last: actButton('cancel', 'Cancel task'),
   }),
-  finished: (i) => ({
-    pill: pill('s2', 'Goal finished'),
-    main: i.text,
-    change: actButton('done', 'Mark goal done', 'primary'),
-    visit: actButton('open', 'Open'),
-    last: actButton('add-task', 'Add a task'),
-  }),
+  finished: (i) =>
+    i.changes
+      ? {
+          pill: pill('s2', 'Goal finished'),
+          main: changeText(i.changes),
+          more: i.text,
+          change: i.base ? actButton('merge', 'Merge into ' + esc(i.base), 'primary') : '',
+          visit: actButton('diff', 'Show changes'),
+          last: actButton('done', 'Mark goal done') + actButton('open', 'Open'),
+        }
+      : {
+          pill: pill('s2', 'Goal finished'),
+          main: i.text,
+          change: actButton('done', 'Mark goal done', 'primary'),
+          visit: actButton('open', 'Open'),
+          last: actButton('add-task', 'Add a task'),
+        },
   approval: (i) => ({
     pill: pill('s0', 'Approval'),
     code: i.text,
@@ -402,7 +417,7 @@ function renderInbox() {
 listen($('inbox'), (b) => {
   const el = b.closest('.card'),
     i = inbox.get(el.dataset.key);
-  return [el, { ...i, n: i.task }];
+  return [el, { ...i, n: i.task, cwd: i.cwd || overview.goals.find((g) => g.id === i.goal)?.cwd }];
 });
 
 /* Command: the accounts */
@@ -510,6 +525,7 @@ function goalPill(g) {
   if (c.asking) return pill('s0', plural(c.asking, 'question'));
   if (c.proposed) return pill('s0', 'Plan ready');
   if (c.failed) return pill('s0', c.failed + ' failed');
+  if (g.merged) return g.finished ? pill('s2', 'Merged') : '';
   return g.finished ? pill('s0', 'Finished') : '';
 }
 function goalMarkup(g) {
@@ -685,7 +701,7 @@ function secondLine(t, closed) {
     case 'running':
       return 'Running · ' + (age(t.updated) === 'now' ? 'just now' : age(t.updated));
     case 'checking':
-      return 'Being reviewed';
+      return t.landing ? 'Joining the work of the other tasks' : 'Being reviewed';
     case 'todo':
       return t.ready
         ? 'Ready to start'
@@ -705,7 +721,12 @@ function taskChips(t) {
   const { runners } = board.goal;
   const runner = t.runner || (runners.length === 1 ? runners[0] : null);
   const waiting = ['todo', 'proposed'].includes(t.state);
-  const [tone, label] = t.state === 'todo' && !t.ready ? ['s3', 'Waiting'] : stateChips[t.state];
+  const [tone, label] =
+    t.state === 'todo' && !t.ready
+      ? ['s3', 'Waiting']
+      : t.landing
+        ? ['s1', 'Landing']
+        : stateChips[t.state];
   return (
     (runner ? pill('s3', runnerName(runner)) : waiting ? pill('s3', 'Any') : '') +
     (t.kind === 'plan' ? pill('s3', 'Plan') : t.kind === 'review' ? pill('s3', 'Review') : '') +
@@ -722,6 +743,16 @@ const offers = {
   cancelled: ['retry'],
 };
 const verbNames = { retry: 'Retry', accept: 'Accept as done', cancel: 'Cancel task', approve: 'Approve' };
+/** Feedback, with the output of a check as it was printed. */
+function feedback(text) {
+  if (!text) return '';
+  const [, lead, output] = /^(The check failed[^:]*\(exit -?\d+\)): ([^]*)$/.exec(text) || [];
+  return (
+    '<div><h4 class="cap">Feedback</h4><div class="text">' +
+    (lead ? esc(lead) + '<pre class="output">' + esc(output || 'No output') + '</pre>' : rich(text, '')) +
+    '</div></div>'
+  );
+}
 function taskBody(t) {
   if (full?.n !== t.n) return '<div class="taskBody"><p class="soft">Loading…</p></div>';
   const field = (name, text) =>
@@ -735,17 +766,23 @@ function taskBody(t) {
         .map((v) =>
           actButton(
             v,
-            v === 'accept' && t.state === 'checking' ? 'Accept without review' : verbNames[v],
+            v === 'accept' && t.state === 'checking'
+              ? 'Accept without ' + (t.landing ? 'check' : 'review')
+              : verbNames[v],
             v === 'approve' ? 'primary' : '',
           ),
         )
         .join('');
-  const visit = full.session ? actButton('transcript', 'Open transcript') : '';
+  // Work that waits for a decision has not landed, so its changes are shown from its own branch.
+  const changed = full.commit || ['checking', 'failed', 'asking'].includes(t.state);
+  const visit =
+    (board.goal.isolate && t.kind === 'work' && changed ? actButton('diff', 'Show changes') : '') +
+    (full.session ? actButton('transcript', 'Open transcript') : '');
   return (
     '<div class="taskBody">' +
     field('Brief', full.brief) +
     field('Result', full.result) +
-    field('Feedback', full.feedback) +
+    feedback(full.feedback) +
     field('Question', full.question) +
     field('Answer', full.answer) +
     (full.attempts ? '<p class="soft">Attempts: ' + full.attempts + '</p>' : '') +
@@ -851,9 +888,14 @@ function renderHead() {
   const [tone, label] = { active: ['s2', 'Active'], paused: ['s3', 'Paused'], done: ['s3', 'Done'] }[
     g.state
   ];
+  const { changes: changed } = board,
+    open = changed?.files && !changed.merged && g.base && canChange(),
+    ready = open && g.finished;
   const setup = [
     joined([...new Set(g.runners.map(runnerName))]),
     g.write ? 'edits allowed' : 'read-only',
+    g.isolate ? 'each task in its own copy' : '',
+    g.write && g.check ? 'every task checked' : '',
     g.review ? 'every task reviewed' : '',
   ];
   paint(
@@ -863,6 +905,8 @@ function renderHead() {
       '</h1><div class="goalActs">' +
       pill(tone, label) +
       waitPill(g) +
+      (changed?.merged ? pill('s2', 'Merged') : '') +
+      (open ? actButton('merge', 'Merge into ' + esc(g.base), ready ? 'primary' : '') : '') +
       (canChange()
         ? (g.state === 'active'
             ? actButton('paused', 'Pause')
@@ -871,7 +915,7 @@ function renderHead() {
               : '') +
           (g.state === 'done' ? actButton('active', 'Reopen') : actButton('done', 'Mark done')) +
           actButton('settings', 'Settings') +
-          actButton('add-task', 'Add task', 'primary')
+          actButton('add-task', 'Add task', ready ? '' : 'primary')
         : '') +
       '</div></div>' +
       bar(g) +
@@ -884,6 +928,7 @@ function renderHead() {
       ' running of ' +
       g.maxAgents +
       ' allowed</span>' +
+      (changed?.files ? actButton('diff', changeText(changed), 'quiet') : '') +
       (g.needs ? '<span class="s0">' + plural(g.needs, 'needs you', 'need you') + '</span>' : '') +
       (g.doneHour ? '<span>' + g.doneHour + ' finished in the last hour</span>' : '') +
       '<span>' +
@@ -914,6 +959,7 @@ const leads = {
   'goal.created': () => 'Goal created.',
   'goal.state': (e) => e.text + '.',
   'goal.finished': () => 'Goal finished.',
+  'goal.merged': (e) => e.text + '.',
   'plan.proposed': () => 'Plan proposed.',
   'plan.approved': () => 'Plan approved.',
   'plan.rejected': () => 'Plan rejected.',
@@ -953,7 +999,7 @@ function renderSide() {
     activity
       ? events.map((e) => [
           'e' + e.id,
-          row((leads[e.kind] || (() => e.kind))(e), e.kind === 'goal.state' ? '' : e.text, e.at),
+          row((leads[e.kind] || (() => e.kind))(e), ['goal.state', 'goal.merged'].includes(e.kind) ? '' : e.text, e.at),
         ])
       : notes.map((n, i) => ['n' + i, row(n.task ? '#' + n.task : 'Note', n.text, n.at)]).reverse(),
   );
@@ -975,7 +1021,12 @@ function renderGoal() {
   head.focus({ preventScroll: true });
   head.scrollIntoView({ block: 'center' });
 }
-const goalTarget = () => ({ goal: goalId, goalTitle: board.goal.title });
+const goalTarget = () => ({
+  goal: goalId,
+  goalTitle: board.goal.title,
+  base: board.goal.base,
+  cwd: board.goal.cwd,
+});
 listen($('goalHead'), () => [$('goalHead'), goalTarget()]);
 listen($('taskGroups'), (b) => {
   const row = b.closest('.task');
@@ -1011,6 +1062,121 @@ for (const id of ['activityTab', 'notesTab']) {
     other.focus();
   };
 }
+
+/* What changed */
+
+const LONG = 2000;
+let diffAsked = 0,
+  diffFiles = [];
+/** The files of a unified diff: {name, note, added, removed, lines}. */
+function parseDiff(text) {
+  const files = [];
+  let file = null,
+    inside = false;
+  const bare = (name) => name.replace(/\t$/, '').replace(/^"(.*)"$/, '$1');
+  for (const line of text.replace(/\n$/, '').split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      // Both names are the same here unless a later line says otherwise.
+      const names = line.slice(11);
+      file = { name: names.slice(2, (names.length - 1) / 2), note: '', added: 0, removed: 0, lines: [] };
+      files.push(file);
+      inside = false;
+      continue;
+    }
+    if (!file) continue;
+    inside ||= line.startsWith('@@');
+    if (inside) {
+      if (line[0] === '+') file.added++;
+      if (line[0] === '-') file.removed++;
+      file.lines.push(line);
+      continue;
+    }
+    const [, key, value] =
+      /^(\+\+\+|new file|deleted file|rename from|rename to|Binary files)(?: (.*))?$/.exec(line) || [];
+    if (key === '+++' && value !== '/dev/null') file.name = bare(value).replace(/^b\//, '');
+    if (key === 'rename to') file.name = bare(value);
+    if (key === 'rename from') file.note = 'renamed from ' + bare(value);
+    if (key === 'new file') file.note = 'new';
+    if (key === 'deleted file') file.note = 'deleted';
+    if (key === 'Binary files') file.note = [file.note, 'binary'].filter(Boolean).join(', ');
+  }
+  return files;
+}
+const lineTone = { '+': 'plus', '-': 'minus', '@': 'hunk' };
+const counts = (f) =>
+  '<span class="counts"><span class="plus">+' +
+  f.added +
+  '</span> <span class="minus">−' +
+  f.removed +
+  '</span></span>';
+/** Fill a file that is open. A long diff would otherwise cost thousands of elements at once. */
+function fillFile(el) {
+  const box = el.querySelector('.code');
+  if (!el.open || box.firstChild) return;
+  const { lines } = diffFiles[el.dataset.file];
+  box.innerHTML = lines.length
+    ? '<pre>' +
+      lines.map((l) => '<span class="' + (lineTone[l[0]] || '') + '">' + esc(l) + '\n</span>').join('') +
+      '</pre>'
+    : '<p class="soft">No text to show.</p>';
+}
+async function openDiff(id, n, title) {
+  const serial = ++diffAsked;
+  $('diffTitle').textContent = title;
+  $('diffStat').textContent = 'Loading…';
+  $('diffFiles').replaceChildren();
+  $('diffText').replaceChildren();
+  $('diffDialog').showModal();
+  let v;
+  try {
+    v = await api('goal-diff', n ? { id, n } : { id });
+  } catch (e) {
+    if (serial === diffAsked) $('diffStat').textContent = e.message;
+    return;
+  }
+  if (serial !== diffAsked) return;
+  diffFiles = parseDiff(v.diff);
+  const sum = (key) => diffFiles.reduce((n, f) => n + f[key], 0),
+    long = diffFiles.reduce((n, f) => n + f.lines.length, 0) > LONG;
+  $('diffStat').textContent = v.clipped
+    ? 'This change is too long to show in full. These are its first ' + plural(diffFiles.length, 'file') + '.'
+    : diffFiles.length
+      ? changeText({ files: diffFiles.length, added: sum('added'), removed: sum('removed') })
+      : 'No changes.';
+  $('diffFiles').innerHTML = diffFiles
+    .map((f, i) => '<button data-to="' + i + '"><span>' + esc(f.name) + '</span>' + counts(f) + '</button>')
+    .join('');
+  $('diffText').innerHTML = diffFiles
+    .map(
+      (f, i) =>
+        '<details class="file" data-file="' +
+        i +
+        '"' +
+        (long ? '' : ' open') +
+        '><summary><span class="path">' +
+        esc(f.name) +
+        (f.note ? ' <small>' + esc(f.note) + '</small>' : '') +
+        '</span>' +
+        counts(f) +
+        '</summary><div class="code" tabindex="0" role="region" aria-label="Changes in ' +
+        esc(f.name) +
+        '"></div></details>',
+    )
+    .join('');
+  for (const el of $('diffText').children) {
+    fillFile(el);
+    el.ontoggle = () => fillFile(el);
+  }
+}
+$('diffFiles').onclick = (e) => {
+  const b = e.target.closest('[data-to]');
+  if (!b) return;
+  const el = $('diffText').children[b.dataset.to];
+  el.open = true;
+  fillFile(el);
+  el.scrollIntoView({ block: 'start' });
+  el.querySelector('summary').focus({ preventScroll: true });
+};
 
 /* Dialogs */
 
@@ -1075,6 +1241,15 @@ function openGoalDialog(goal = null) {
   $('goalRoot').textContent = 'Workspace root · ' + settings.root;
   $('goalAgents').value = goal ? goal.maxAgents : 4;
   $('goalWrite').checked = !!goal?.write;
+  $('goalIsolate').checked = goal?.write ? goal.isolate : true;
+  $('goalCheck').value = goal?.check || '';
+  $('goalCommands').value = goal?.commands.join('\n') || '';
+  $('isolateField').hidden = $('isolateHelp').hidden = !!goal?.started;
+  $('isolateFixed').hidden = !goal?.started;
+  $('isolateFixed').textContent = goal?.isolate
+    ? 'Each task works in its own copy (Git worktree). Work collects on the branch ' + goal.branch + '.'
+    : 'All tasks work directly in the folder.';
+  showCopy();
   $('goalReview').checked = goal ? goal.review : readRunners().length > 1;
   reviewTouched = !!goal;
   $('folderField').hidden = $('startField').hidden = !!goal;
@@ -1090,6 +1265,8 @@ $('goalDialog').onclose = () => {
 $('runnerRows').onchange = () => {
   if (!reviewTouched) $('goalReview').checked = readRunners().length > 1;
 };
+const showCopy = () => ($('copyField').hidden = !$('goalWrite').checked);
+$('goalWrite').onchange = showCopy;
 $('goalReview').onchange = () => (reviewTouched = true);
 $('startPlan').onchange = $('startTasks').onchange = () => {
   $('ownTasks').hidden = $('startPlan').checked;
@@ -1105,7 +1282,13 @@ $('goalForm').onsubmit = (e) => {
       maxAgents: Number($('goalAgents').value),
       write: $('goalWrite').checked,
       review: $('goalReview').checked,
+      check: $('goalCheck').value.trim(),
+      commands: $('goalCommands')
+        .value.split('\n')
+        .map((c) => c.trim())
+        .filter(Boolean),
     };
+    if (!edited?.started) data.isolate = data.write && $('goalIsolate').checked;
     if (edited) {
       // Runners this dialog cannot show stay as they are, unless the rows were changed.
       if (JSON.stringify(runners) !== before) data.runners = runners;

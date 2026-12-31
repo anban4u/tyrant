@@ -68,6 +68,27 @@ your own tasks.
 | Change the limit, the agents or their permissions | "Settings" on the goal |
 | Find the agents' transcripts | Sessions, "Goal workers". They are kept out of your own session list |
 
+### Many agents, one repository
+
+When you let agents edit files in a Git repository, each task gets its own copy
+(a Git worktree), so agents cannot trip over each other:
+
+1. The agent works in its copy. Tyrant commits what it leaves there.
+2. Your **check** runs, for example `cargo test`. If it fails, the task goes back
+   to an agent with the output.
+3. A second agent reviews the change, if you turned review on.
+4. The work is merged into the goal's branch, `tyrant/<goal>`. If other work
+   landed meanwhile, the check runs again on the result. A conflict goes back to
+   an agent, not to you.
+5. When the goal is finished, look at **Show changes** and press **Merge**. Until
+   then, your own checkout is not touched.
+
+Files that Git ignores (`.env`, `node_modules`) are not in the copies. If your
+check needs them, let the check command set them up.
+
+Claude Code agents may only run commands you list under "Commands agents may run
+without asking", such as `cargo test`. Codex follows its own sandbox.
+
 Agents are read-only unless you allow edits for that goal. Goals are saved in
 `~/.tyrant/tyrant.db`, and running agents carry on if Tyrant restarts.
 
@@ -253,6 +274,7 @@ python3 tests/smoke.py node tests/browser.cjs
 | `src/usage.rs` | Accounts, limit windows, Claude status-line capture |
 | `src/goals.rs` | Goals, tasks, notes and events; prompts and reports |
 | `src/worker.rs` | Runs goal agents and decides what starts next |
+| `src/tree.rs` | Git worktrees, landing and merging |
 | `src/web.rs` | HTTP API and embedded page |
 | `web/` | The dashboard: plain HTML, CSS and JavaScript, no build step |
 | `scripts/` | Claude status-line wrapper |
@@ -261,7 +283,8 @@ python3 tests/smoke.py node tests/browser.cjs
 ## Status
 
 Tyrant is an early personal tool, developed and tested on macOS. Goals are new:
-their tests use fake agents, including a run of 1,000 tasks. Linux should
+their tests use fake agents, including a run of 1,000 tasks. With real agents they
+have been tried on small goals with Claude Code. Linux should
 work but is untested, and Windows has not been tried. Managed sessions live in
 memory, so restarting Tyrant ends its control of them (their transcripts
 remain). Other machines are read-only. See [docs/design.md](docs/design.md) for
