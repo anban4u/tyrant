@@ -284,6 +284,7 @@ summary:focus-visible {
 }
 .brand img {
   display: block;
+  margin: -2px 0;
 }
 #search {
   flex: 1 1 280px;
