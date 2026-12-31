@@ -119,6 +119,8 @@ fn agent(dir: &Path) -> Result<i32> {
         cmd.env_remove(key);
     }
     let mut child = cmd
+        // `tyrant goal` tells its callers apart by this.
+        .env("TYRANT_RUN", dir.file_name().unwrap_or_default())
         .current_dir(get("cwd"))
         .stdout(File::create(dir.join("out.jsonl"))?)
         .stderr(File::create(dir.join("err.txt"))?)

@@ -78,26 +78,44 @@
           <div id="inboxNote"></div>
         </section>
         <section id="goals" aria-labelledby="goalsTitle">
-          <section id="accounts" aria-labelledby="accountsTitle" hidden>
-            <div class="spread">
-              <h2 class="cap" id="accountsTitle">Machines and accounts</h2>
+          <section id="accounts" aria-label="Machines and accounts" hidden>
+            <div class="hosts">
+              <span id="hostsText"></span>
+              <span id="hostsTrouble"></span>
+              <button
+                class="quiet"
+                id="hostsToggle"
+                aria-label="Show machines and accounts"
+                aria-expanded="false"
+                aria-controls="accountRows"
+                hidden
+              ></button>
               <button class="quiet" id="addMachine" hidden>Add machine</button>
             </div>
-            <div id="accountRows"></div>
+            <div id="accountRows" hidden></div>
           </section>
           <div class="columnHead">
             <h2 id="goalsTitle">Goals</h2>
             <span id="goalsCount"></span>
             <small id="slots"></small>
           </div>
+          <div id="goalFind" hidden>
+            <input id="goalFilter" type="search" aria-label="Filter goals" placeholder="Filter goals" autocomplete="off" />
+            <small id="goalShown" role="status"></small>
+          </div>
           <div id="goalRows"></div>
+          <button id="moreGoals" hidden></button>
           <div id="noGoals" class="panel" hidden>
             <strong>No goals yet</strong>
-            <p>
-              A goal is an outcome you want. Tyrant breaks it into tasks, runs agents on them and brings
-              you only the decisions.
-            </p>
-            <button class="primary" id="firstGoal">New goal</button>
+            <ol>
+              <li>Say what done looks like. An agent splits it into tasks, or you list them.</li>
+              <li>Agents work side by side. Only their questions and results reach you.</li>
+              <li>Your own branch changes only when you press Merge.</li>
+            </ol>
+            <div class="row" id="firstSteps">
+              <button class="primary" id="firstGoal">New goal</button>
+              <button id="tryExample">Try an example</button>
+            </div>
           </div>
           <button id="doneToggle" aria-expanded="false" aria-controls="doneRows" hidden></button>
           <div id="doneRows" hidden></div>
@@ -226,7 +244,8 @@
           ></textarea>
         </label>
         <div id="folderField">
-          <label>Working directory<input id="goalFolder" placeholder="Project folder" /></label>
+          <label>Working directory<input id="goalFolder" list="folders" placeholder="Project folder" /></label>
+          <datalist id="folders"></datalist>
           <div id="goalRoot" class="sub"></div>
         </div>
         <fieldset>
@@ -236,9 +255,6 @@
             Other machines get what was committed when the goal was created, and the work of its tasks.
           </p>
         </fieldset>
-        <label class="inline"
-          >Agents at once<input id="goalAgents" type="number" min="1" max="64" required
-        /></label>
         <label class="check"
           ><input type="checkbox" id="goalWrite" aria-describedby="writeHelp" /> Let agents create and
           edit files in this folder</label
@@ -256,30 +272,7 @@
           <p class="sub" id="isolateHelp">
             Work collects on a branch. Your own checkout changes only when you press Merge.
           </p>
-          <label
-            >Check that must pass<input
-              id="goalCheck"
-              maxlength="2000"
-              placeholder="e.g. cargo test"
-              aria-describedby="checkHelp"
-              autocomplete="off"
-              spellcheck="false"
-          /></label>
-          <p class="sub" id="checkHelp">
-            Runs after each task. Work that fails goes back to an agent with the output.
-          </p>
         </div>
-        <label
-          >Commands agents may run without asking<textarea
-            id="goalCommands"
-            rows="2"
-            aria-describedby="commandsHelp"
-            spellcheck="false"
-          ></textarea>
-        </label>
-        <p class="sub" id="commandsHelp">
-          One per line. For Claude Code, e.g. cargo test. Codex follows its own sandbox.
-        </p>
         <label class="check"
           ><input type="checkbox" id="goalReview" /> Have a second agent review each finished task</label
         >
@@ -307,6 +300,46 @@
           >
           <label id="ownTasks" hidden>One task per line<textarea id="goalTasks" rows="4"></textarea></label>
         </fieldset>
+        <details id="moreOptions">
+          <summary>
+            <svg class="chevron" aria-hidden="true" width="10" height="10" viewBox="0 0 10 10">
+              <path d="M3.5 2l3 3-3 3" />
+            </svg>
+            <span>More options</span> <small id="moreLine"></small>
+          </summary>
+          <label class="inline"
+            >Agents at once<input id="goalAgents" type="number" min="1" max="64" required
+          /></label>
+          <div id="checkField">
+            <label
+              >Check that must pass<input
+                id="goalCheck"
+                maxlength="2000"
+                placeholder="e.g. cargo test"
+                aria-describedby="checkHelp"
+                autocomplete="off"
+                spellcheck="false"
+            /></label>
+            <p class="sub" id="checkHelp">
+              Runs after each task. Work that fails goes back to an agent with the output.
+            </p>
+          </div>
+          <label
+            >Commands agents may run without asking<textarea
+              id="goalCommands"
+              rows="2"
+              aria-describedby="commandsHelp"
+              spellcheck="false"
+            ></textarea>
+          </label>
+          <p class="sub" id="commandsHelp">
+            One per line. For Claude Code, e.g. cargo test. Codex follows its own sandbox.
+          </p>
+          <fieldset>
+            <legend>Models</legend>
+            <div id="modelRows"></div>
+          </fieldset>
+        </details>
         <p class="error" id="goalError" role="alert"></p>
         <div class="row actions">
           <button type="button" data-close>Cancel</button><button class="primary" id="saveGoal"></button>

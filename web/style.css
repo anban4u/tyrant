@@ -1343,6 +1343,56 @@ summary.cap {
   gap: 6px;
   margin-bottom: 4px;
 }
+/* All of them in one line, with what is wrong. */
+.hosts {
+  min-height: var(--hit);
+  display: flex;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: 13px;
+  color: var(--mute);
+}
+#hostsText {
+  flex: none;
+  font-weight: 600;
+  color: var(--soft);
+}
+#hostsTrouble {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px 6px;
+}
+#hostsTrouble small {
+  flex: none;
+}
+#hostsTrouble .pill {
+  flex: 0 1 auto;
+  min-width: 0;
+  line-height: 22px;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hosts button {
+  flex: none;
+  padding: 0 6px;
+}
+#goalFind {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+#goalFilter {
+  flex: 1;
+}
+#goalShown:empty {
+  display: none;
+}
+#moreGoals {
+  align-self: flex-start;
+}
 /* One line per machine, above its accounts. */
 .machine {
   grid-column: 1 / -1;
@@ -1608,8 +1658,11 @@ summary.cap {
   gap: 10px;
   padding: 18px;
 }
-#noGoals p {
-  color: var(--mute);
+#noGoals ol {
+  margin: 0;
+  padding-left: 18px;
+  line-height: 1.6;
+  color: var(--soft);
 }
 #goalGone {
   margin: 20px;
@@ -1971,8 +2024,43 @@ dialog .check {
 .runnerRow .check {
   flex: 1 1 190px;
 }
-.runnerRow > input {
-  flex: 1 1 200px;
+/* The less used fields, folded. */
+#moreOptions {
+  margin: 14px 0;
+}
+#moreOptions summary {
+  list-style: none;
+  min-height: var(--hit);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+#moreOptions summary > span {
+  flex: none;
+  font-weight: 600;
+}
+#moreLine {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#moreOptions[open] #moreLine {
+  display: none;
+}
+#modelRows label {
+  margin: 6px 0 0;
+  font-weight: 450;
+}
+#modelRows span {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+dialog #modelRows input {
+  flex: 1 1 0;
+  margin: 0;
 }
 .away {
   color: var(--mute);
@@ -2260,6 +2348,20 @@ dialog .inline > :is(#goalAgents, #goalBudget, #machineSlots) {
   .windows,
   .account .wide,
   .stuck .working {
+    display: none;
+  }
+  .hosts {
+    flex-wrap: wrap;
+  }
+  #hostsText {
+    flex: 1;
+  }
+  #hostsTrouble {
+    order: 1;
+    flex-basis: 100%;
+    flex-wrap: wrap;
+  }
+  #hostsTrouble:empty {
     display: none;
   }
   /* One line per account. */

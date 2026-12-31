@@ -48,6 +48,10 @@ const LISTED_GOALS: usize = 20;
 const FINISHED_APART: usize = 3;
 pub const INBOX_SIZE: usize = 50;
 const STALE: &str = "Task changed. Reload the goal.";
+const UNDECIDED: &str = "Start or discard this goal first.";
+/// How many suggested goals may wait for the human, and how many agents each may ask for.
+const MAX_SUGGESTED: i64 = 20;
+const SUGGESTED_AGENTS: i64 = 4;
 const NO_REPOSITORY: &str = "This folder is not a Git repository with a commit.";
 const NO_COPIES: &str = "Give each task its own copy to use other machines.";
 const STARTED: &str = "Agents already work on this goal. Start a new goal to change this.";
@@ -106,7 +110,8 @@ const NEW_ACCOUNTS: &str = "INSERT INTO accounts(agent,profile,windows,at,hold,r
 /// is `checking` lands, see `Landing`. `decide`, `follow` and `approve` say what a goal does without
 /// the human: see `Goal`. `origin` is the kind of the task that proposed this one. `repeats` counts
 /// the earlier answers a task was given again, and `told` that it was told to decide by itself.
-const COLUMNS: [(&str, &str, &str); 19] = [
+/// `author` is who suggested a goal.
+const COLUMNS: [(&str, &str, &str); 20] = [
     ("goals", "isolate", "INTEGER NOT NULL DEFAULT 0"),
     ("goals", "check", "TEXT NOT NULL DEFAULT ''"),
     ("goals", "commands", "TEXT NOT NULL DEFAULT '[]'"),
@@ -126,6 +131,7 @@ const COLUMNS: [(&str, &str, &str); 19] = [
     ("tasks", "origin", "TEXT NOT NULL DEFAULT ''"),
     ("tasks", "repeats", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "told", "INTEGER NOT NULL DEFAULT 0"),
+    ("goals", "author", "TEXT NOT NULL DEFAULT ''"),
 ];
 /// Values of `land`.
 const LAND: i64 = 1;
@@ -153,7 +159,7 @@ v AS (SELECT g.*,coalesce(c.at,0) at,coalesce(total,0) total,coalesce(proposed,0
  iif(g.approve='auto',coalesce(planned,0),0)+iif(g.follow='run',coalesce(followups,0),0) held
  FROM goals g LEFT JOIN c ON c.goal=g.id)";
 const ROWS: &str = "SELECT v.*,coalesce(hour,0) done_hour,
- CASE state WHEN 'done' THEN 0 ELSE asking+failed+(proposed>held)+(held>0)+(finished AND NOT delivered) END needs,
+ CASE state WHEN 'done' THEN 0 WHEN 'suggested' THEN 1 ELSE asking+failed+(proposed>held)+(held>0)+(finished AND NOT delivered) END needs,
  (SELECT count(*) FROM notes WHERE goal=v.id AND text GLOB 'Assumption:*' AND at>seen_assumptions) assumptions,
  (SELECT text FROM events WHERE goal=v.id ORDER BY id DESC LIMIT 1) last,
  (SELECT at FROM events WHERE goal=v.id ORDER BY id DESC LIMIT 1) last_at
@@ -169,8 +175,8 @@ const WAITING: &str = "SELECT q.goal,q.n,w.n FROM tasks w CROSS JOIN json_each(w
  CROSS JOIN tasks q ON q.goal=w.goal AND q.n=a.value AND q.state='asking'
  WHERE w.goal IN (SELECT DISTINCT goal FROM tasks WHERE state='asking')
  AND w.state IN ('proposed','todo','running','asking','checking','failed')";
-/// Cards that are about a whole goal: 1 a plan, 2 a budget that is used up, 4 a goal that is finished,
-/// where `extra` says whether it has work to merge.
+/// Cards that are about a whole goal: 1 a plan, 2 a budget that is used up, 4 a goal that an agent
+/// suggests, 5 one that is finished, where `extra` says whether it has work to merge.
 const WHOLE: &str = "SELECT 1 ord,v.id,v.title,proposed-held count,
   (SELECT group_concat(title,'; ') FROM (SELECT title FROM tasks WHERE goal=v.id AND state='proposed'
    AND NOT (origin='plan' AND v.approve='auto' OR origin='work' AND v.follow='run') ORDER BY n LIMIT 5)) text,
@@ -179,7 +185,9 @@ const WHOLE: &str = "SELECT 1 ord,v.id,v.title,proposed-held count,
  UNION ALL SELECT 2,v.id,v.title,held,v.budget,total-proposed,
   (SELECT min(updated) FROM tasks WHERE goal=v.id AND state='proposed')
   FROM v WHERE held>0 AND state!='done'
- UNION ALL SELECT 4,v.id,v.title,0,v.done||iif(v.done=1,' task done',' tasks done'),tip!='',v.at
+ UNION ALL SELECT 4,v.id,v.title,total,'',
+  EXISTS(SELECT 1 FROM tasks WHERE goal=v.id AND kind='plan'),v.created FROM v WHERE state='suggested'
+ UNION ALL SELECT 5,v.id,v.title,0,v.done||iif(v.done=1,' task done',' tasks done'),tip!='',v.at
   FROM v WHERE finished AND NOT delivered";
 /// The tasks of a goal that start without approval once there is room for them.
 const HELD: &str = "SELECT t.n FROM tasks t JOIN goals g ON g.id=t.goal WHERE t.goal=?1
@@ -255,6 +263,10 @@ pub struct Goal {
     pub approve: bool,
     /// as long as the goal has fewer tasks than this.
     pub budget: i64,
+    /// An agent created it. Nothing starts until the human agrees,
+    pub suggested: bool,
+    /// who sees this name.
+    pub by: String,
 }
 /// Fields left out keep their value.
 #[derive(Default)]
@@ -874,6 +886,8 @@ fn goal(c: &Connection, id: &str) -> Result<Goal> {
             follow: r.get::<_, String>("follow")? == "run",
             approve: r.get::<_, String>("approve")? == "auto",
             budget: r.get("budget")?,
+            suggested: r.get::<_, String>("state")? == "suggested",
+            by: r.get("author")?,
         })
     });
     Ok(found.optional()?.ok_or("Unknown goal")?)
@@ -1168,6 +1182,7 @@ fn goal_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
     if full {
         v["brief"] = json!(r.get::<_, String>("brief")?);
         v["created"] = json!(r.get::<_, i64>("created")?);
+        v["by"] = json!(r.get::<_, String>("author")?);
         v["repository"] = json!(!r.get::<_, String>("base_commit")?.is_empty())
     }
     Ok(v)
@@ -1193,7 +1208,7 @@ fn task_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "after":t.after,"attempts":t.attempts,"runner":t.runner,"session":session,
         "result":cut(&t.result,2000),"feedback":cut(&t.feedback,1000),"question":t.question,
         "options":t.options,"answer":t.answer,"target":t.target,"updated":t.updated,
-        "commit":t.commit,"landing":t.land>0}),
+        "commit":t.commit,"landing":t.land>0,"origin":r.get::<_, String>("origin")?}),
     )
 }
 fn collect<T>(
@@ -1302,11 +1317,18 @@ fn cards(c: &Connection) -> Result<(Vec<Value>, usize)> {
         let (kind, name) = match ord {
             1 => ("plan", "Plan ready"),
             2 => ("budget", "Task limit reached"),
+            4 => ("goal", "An agent suggests a goal"),
             _ => ("finished", "Goal finished"),
         };
         card["kind"] = json!(kind);
         card["title"] = json!(name);
-        if ord == 2 {
+        if ord == 4 {
+            let g = self::goal(c, card["goal"].as_str().unwrap_or(""))?;
+            card["text"] = json!(clip(&g.brief, 600));
+            card["plan"] = json!(extra > 0);
+            card["write"] = json!(g.write);
+            card["by"] = json!(g.by)
+        } else if ord == 2 {
             card["budget"] = json!(r.get::<_, i64>(4)?);
             card["used"] = json!(extra);
             card["text"] = json!(format!("{} proposed", count_tasks(count)))
@@ -1314,7 +1336,7 @@ fn cards(c: &Connection) -> Result<(Vec<Value>, usize)> {
             card["text"] = json!(r.get::<_, String>(4)?)
         }
         let row = ((ord, at, id, 0), card);
-        if ord == 4 && extra == 0 {
+        if ord == 5 && extra == 0 {
             finished.push(row)
         } else {
             behind += 1;
@@ -1334,7 +1356,7 @@ fn cards(c: &Connection) -> Result<(Vec<Value>, usize)> {
         // `ids` has all of them, to be handed to `finish`.
         let card = json!({"kind":"finished-many","title":"Goals finished","count":finished.len(),
             "goals":goals,"ids":ids,"at":at});
-        all.push(((4, at, String::new(), 0), card))
+        all.push(((5, at, String::new(), 0), card))
     } else {
         all.append(&mut finished)
     }
@@ -1397,7 +1419,7 @@ fn accounts(c: &Connection, limits: &Limits) -> Result<Vec<Value>> {
         .collect();
     let sql =
         "SELECT DISTINCT coalesce(r.value->>'machine',''),r.value->>'agent',r.value->>'profile'
-        FROM goals,json_each(runners) r WHERE state!='done'";
+        FROM goals,json_each(runners) r WHERE state NOT IN ('done','suggested')";
     for key in collect(c, sql, [], key)? {
         let known = limits.accounts.get(&key).cloned().unwrap_or_default();
         all.insert(key, known);
@@ -1506,15 +1528,27 @@ impl Store {
         let isolate = g.write && place.is_some() && isolate.unwrap_or(true);
         reachable(&g.runners, place.is_some(), g.write, isolate)?;
         let place = place.unwrap_or_default();
+        let mut g = g.clone();
+        if g.suggested {
+            // What the human did not ask for does nothing by itself, now or once it started.
+            (g.decide, g.follow, g.approve) = (false, false, false);
+            g.max_agents = g.max_agents.min(SUGGESTED_AGENTS)
+        }
         self.write(|tx| {
             let at = now();
+            let sql = "SELECT count(*) FROM goals WHERE state='suggested'";
+            if g.suggested && tx.query_row(sql, [], |r| r.get::<_, i64>(0))? >= MAX_SUGGESTED {
+                let error = format!("{MAX_SUGGESTED} suggested goals already wait for the human.");
+                return Err(error.into());
+            }
+            let state = if g.suggested { "suggested" } else { "active" };
             tx.execute(
                 "INSERT INTO goals(id,title,brief,cwd,state,write,max_agents,review,runners,created,updated,
-                 isolate,\"check\",commands,base,base_commit,folder,decide,follow,approve,budget)
-                 VALUES(?1,?2,?3,?4,'active',?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                 isolate,\"check\",commands,base,base_commit,folder,decide,follow,approve,budget,author)
+                 VALUES(?1,?2,?3,?4,?20,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?21)",
                 params![id, g.title, g.brief, g.cwd, g.write, g.max_agents, g.review, json!(g.runners).to_string(), at,
                     isolate, g.check, json!(g.commands).to_string(), place.branch, place.commit, place.folder,
-                    choice(g.decide, "decide"), choice(g.follow, "run"), choice(g.approve, "auto"), g.budget],
+                    choice(g.decide, "decide"), choice(g.follow, "run"), choice(g.approve, "auto"), g.budget, state, g.by],
             )?;
             event(tx, &id, 0, "goal.created", &g.title)?;
             let first = NewTask {
@@ -1576,9 +1610,39 @@ impl Store {
         })
     }
     pub fn set_state(&self, id: &str, state: &str) -> Result<()> {
+        let old = goal(&self.db.lock().unwrap(), id)?;
+        // A suggested goal may have waited for days, and its work starts from today's commit.
+        let place = old.suggested.then(|| tree::probe(Path::new(&old.cwd)));
+        let place = place.flatten();
         self.write(|tx| {
-            goal(tx, id)?;
+            if goal(tx, id)?.suggested {
+                if state != "active" {
+                    return Err(UNDECIDED.into());
+                }
+                if place.is_none() && old.isolate {
+                    return Err(NO_REPOSITORY.into());
+                }
+                reachable(&old.runners, place.is_some(), old.write, old.isolate)?;
+                let p = place.unwrap_or_default();
+                let sql = "UPDATE goals SET base=?,base_commit=?,folder=? WHERE id=?";
+                tx.execute(sql, params![p.branch, p.commit, p.folder, id])?;
+            }
             put_state(tx, id, state)
+        })
+    }
+    /// Forget a goal that was only suggested. Nothing of any other goal is ever deleted.
+    pub fn discard(&self, id: &str) -> Result<()> {
+        self.write(|tx| {
+            if !goal(tx, id)?.suggested {
+                return Err("Only a suggested goal can be discarded.".into());
+            }
+            for table in [
+                "tasks", "notes", "events", "sessions", "answers", "away", "homes",
+            ] {
+                tx.execute(&format!("DELETE FROM {table} WHERE goal=?"), [id])?;
+            }
+            tx.execute("DELETE FROM goals WHERE id=?", [id])?;
+            Ok(())
         })
     }
     /// Mark finished goals done. Those with more work by now are skipped.
@@ -1612,13 +1676,15 @@ impl Store {
         Ok(())
     }
     /// `rule` is a decision that every later task gets to know, if there is one.
-    pub fn add_task(&self, id: &str, t: &NewTask, rule: &str) -> Result<i64> {
+    pub fn add_task(&self, id: &str, t: &NewTask, rule: &str, suggested: bool) -> Result<i64> {
         self.write(|tx| {
             goal(tx, id)?;
             for n in &t.after {
                 task(tx, id, *n)?;
             }
-            let n = insert(tx, id, "work", "todo", 0, t)?;
+            // One that an agent suggests waits for the human, in every mode.
+            let state = if suggested { "proposed" } else { "todo" };
+            let n = insert(tx, id, "work", state, 0, t)?;
             event(tx, id, n, "task.added", &t.title)?;
             if !rule.is_empty() {
                 note(tx, id, 0, &format!("{DECISION} {rule}"))?
@@ -2417,13 +2483,19 @@ impl Store {
         let limits = self.limits(&db)?;
         let mut goals = collect(
             &db,
-            &format!("{VIEW} {ROWS} ORDER BY state='done',needs>0 DESC,updated DESC,id"),
+            &format!("{VIEW} {ROWS} ORDER BY created DESC,id"),
             [],
             |r| goal_json(r, false),
         )?;
         for g in &mut goals {
             waiting(&db, g, &limits)?
         }
+        // Only what the human would see as a change moves a goal: not each event of an agent.
+        goals.sort_by_key(|g| {
+            let waits = g["waitingUntil"] != 0 || g["waitingFor"] != "";
+            let rests = g["state"] == "paused" || waits;
+            (g["state"] == "done", g["needs"] == 0, rests)
+        });
         let (mut inbox, behind) = cards(&db)?;
         let total = inbox.len();
         inbox.truncate(INBOX_SIZE);
@@ -3133,7 +3205,7 @@ mod tests {
         let (s, id) = busy(9);
         for (n, after) in [(10, vec![1, 2]), (11, vec![2]), (12, vec![4])] {
             let t = new("later", &after);
-            assert_eq!(s.add_task(&id, &t, "").unwrap(), n)
+            assert_eq!(s.add_task(&id, &t, "", false).unwrap(), n)
         }
         for n in [3, 1, 2] {
             ask(&s, &id, n, ["Which?", " which? ", "WHICH?"][n as usize - 1]);
@@ -3299,7 +3371,7 @@ mod tests {
         assert_eq!(notes(&s, &id).len(), 1);
         // The newest answer counts.
         decide(&s, &id, 2, "answer", "y").unwrap();
-        s.add_task(&id, &new("c", &[]), "").unwrap();
+        s.add_task(&id, &new("c", &[]), "", false).unwrap();
         begin(&s, &id);
         begin(&s, &id);
         ask(&s, &id, 3, "Which?");
@@ -3370,7 +3442,7 @@ mod tests {
         s.seen_assumptions(&id).unwrap();
         assert!(count() == 0 && s.seen_assumptions("none").is_err());
         let fix = new("Correct: eu", &[]);
-        s.add_task(&id, &fix, "Always use us").unwrap();
+        s.add_task(&id, &fix, "Always use us", false).unwrap();
         let prompt = begin(&s, &id).spec["prompt"].as_str().unwrap().to_owned();
         assert!(prompt.contains("\n- Task 1: Assumption: eu is meant\n"));
         assert!(prompt.contains("\n- Decision: Always use us\n"));
@@ -3561,7 +3633,7 @@ mod tests {
                 .any(|i| i["kind"] == "finished" && i["goal"] == json!(ids[4]))
         );
         // More work came meanwhile.
-        s.add_task(&ids[1], &new("b", &[]), "").unwrap();
+        s.add_task(&ids[1], &new("b", &[]), "", false).unwrap();
         let v = s.overview(8, None).unwrap();
         assert!(
             v["inbox"]
@@ -4151,6 +4223,158 @@ mod tests {
         assert_eq!(s.detail(&id).unwrap()["goal"]["total"], 1);
     }
     /// Machines that are connected and have both agents, each with these slots.
+    fn suggest(s: &Store, title: &str) -> Result<String> {
+        let g = Goal {
+            title: title.into(),
+            brief: "b".repeat(900),
+            cwd: "/work".into(),
+            write: true,
+            max_agents: 9,
+            runners: vec![runner("Codex", "")],
+            decide: true,
+            follow: true,
+            approve: true,
+            budget: 200,
+            suggested: true,
+            by: "Codex session 1".into(),
+            ..Default::default()
+        };
+        s.create(&g, None, true, &[new("a", &[])])
+    }
+    #[test]
+    fn a_suggested_goal_does_nothing_until_the_human_agrees() {
+        let (s, own) = setup(false, false, &[new("a", &[])]);
+        let id = suggest(&s, "Port the tests").unwrap();
+        assert!(s.start(&id).unwrap().is_none());
+        assert_eq!(s.queue().unwrap(), [own.as_str()]);
+        let v = s.overview(8, None).unwrap();
+        // Its agents are not in use, so their accounts are not listed for it.
+        s.set_state(&own, "done").unwrap();
+        let after = s.overview(8, None).unwrap();
+        assert_eq!(after["accounts"], json!([]));
+        let card = &v["inbox"][0];
+        assert_eq!(
+            (v["inboxTotal"].as_i64(), &card["kind"]),
+            (Some(1), &json!("goal"))
+        );
+        assert_eq!(card["title"], "An agent suggests a goal");
+        assert_eq!(card["text"].as_str().unwrap().chars().count(), 601);
+        assert_eq!(
+            [&card["count"], &card["plan"], &card["write"], &card["by"]],
+            [
+                &json!(2),
+                &json!(true),
+                &json!(true),
+                &json!("Codex session 1")
+            ]
+        );
+        let g = s.detail(&id).unwrap()["goal"].clone();
+        assert_eq!((&g["state"], &g["needs"]), (&json!("suggested"), &json!(1)));
+        assert_eq!(
+            (&g["maxAgents"], &g["by"]),
+            (&json!(4), &json!("Codex session 1"))
+        );
+        for key in ["decide", "follow", "approve"] {
+            assert_eq!(g[key], "ask", "{key}")
+        }
+        for state in ["paused", "done"] {
+            let error = s.set_state(&id, state).unwrap_err().to_string();
+            assert_eq!(error, UNDECIDED)
+        }
+        s.set_state(&id, "active").unwrap();
+        assert_eq!(begin(&s, &id).n, 1);
+        assert_eq!(s.overview(8, None).unwrap()["inboxTotal"], 0);
+    }
+    #[test]
+    fn only_a_suggested_goal_can_be_discarded() {
+        let (s, own) = setup(false, false, &[new("a", &[])]);
+        let id = suggest(&s, "First").unwrap();
+        s.add_task(&id, &new("b", &[1]), "Use tabs", false).unwrap();
+        s.discard(&id).unwrap();
+        assert!(s.detail(&id).is_err() && s.discard(&id).is_err());
+        for table in ["goals", "tasks", "events", "notes"] {
+            let sql = format!(
+                "SELECT count(*) FROM {table} WHERE {}=?",
+                if table == "goals" { "id" } else { "goal" }
+            );
+            let left: i64 =
+                s.db.lock()
+                    .unwrap()
+                    .query_row(&sql, [&id], |r| r.get(0))
+                    .unwrap();
+            assert_eq!(left, 0, "{table}")
+        }
+        let id = suggest(&s, "Second").unwrap();
+        s.set_state(&id, "active").unwrap();
+        s.set_state(&own, "paused").unwrap();
+        for id in [&own, &id] {
+            assert!(s.discard(id).is_err());
+            assert!(
+                !s.detail(id).unwrap()["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            )
+        }
+        s.set_state(&own, "done").unwrap();
+        assert!(s.discard(&own).is_err());
+    }
+    #[test]
+    fn suggestions_are_bounded() {
+        let (s, _) = setup(false, false, &[]);
+        let ids: Vec<_> = (0..MAX_SUGGESTED)
+            .map(|i| suggest(&s, &i.to_string()).unwrap())
+            .collect();
+        assert!(
+            suggest(&s, "x")
+                .unwrap_err()
+                .to_string()
+                .starts_with("20 suggested goals")
+        );
+        s.set_state(&ids[0], "active").unwrap();
+        s.discard(&ids[1]).unwrap();
+        suggest(&s, "x").unwrap();
+        suggest(&s, "y").unwrap();
+        assert!(suggest(&s, "z").is_err());
+    }
+    #[test]
+    fn goals_keep_their_place() {
+        let (s, first) = setup(false, false, &[new("a", &[])]);
+        let make = |title: &str| {
+            let g = Goal {
+                title: title.into(),
+                max_agents: 1,
+                runners: vec![runner("Codex", "")],
+                ..Default::default()
+            };
+            s.create(&g, None, false, &[new("a", &[])]).unwrap()
+        };
+        let (paused, needs, last) = (make("paused"), make("needs"), make("last"));
+        s.write(|tx| {
+            for (i, id) in [&first, &paused, &needs, &last].into_iter().enumerate() {
+                tx.execute(
+                    "UPDATE goals SET created=? WHERE id=?",
+                    params![i as i64, id],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.set_state(&paused, "paused").unwrap();
+        begin(&s, &needs);
+        end(&s, &needs, 1, json!({"status":"blocked","ask":"Which?"}));
+        // Something happens to the oldest one, which stays where it is.
+        begin(&s, &first);
+        let v = s.overview(8, None).unwrap();
+        let ids: Vec<_> = v["goals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, [&needs, &last, &first, &paused]);
+    }
+
     fn meet(s: &Store, all: &[(&str, i64)]) {
         for (name, slots) in all {
             s.add_machine(name, *slots).unwrap();

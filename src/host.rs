@@ -36,7 +36,7 @@ fn on_path(name: &str) -> bool {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(runs)
 }
 /// How the page names a Claude profile: "work" for ~/.claude-work.
-fn profile_name(path: &str) -> String {
+pub fn profile_name(path: &str) -> String {
     let name = path.rsplit('/').find(|p| !p.is_empty());
     let Some(name) = name else {
         return "default".into();

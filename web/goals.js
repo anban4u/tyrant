@@ -265,6 +265,10 @@ const changes = {
   active: setState('active'),
   paused: setState('paused'),
   done: setState('done'),
+  discard: async (t) => {
+    await goalAction('discard', { id: t.goal });
+    if (mode === 'goal') go('#/command');
+  },
   finish: (t) => goalAction('finish', { ids: t.ids }),
   // More than there are, however many the human added.
   'more-tasks': (t) =>
@@ -281,6 +285,7 @@ const changes = {
 const questions = {
   cancel: (t) => (t.count > 1 ? 'Cancel these ' + t.count + ' tasks?' : 'Cancel the task “' + t.title + '”?'),
   'reject-plan': (t) => 'Reject all proposed tasks of “' + t.goalTitle + '”?',
+  discard: (t) => 'Discard the suggested goal “' + t.goalTitle + '”?',
   'remove-machine': (t) => 'Remove “' + t.name + '”? Goals that use only this machine will wait.' +
     // Running tasks prevent this, so what is left was cancelled.
     (t.running ? ' A cancelled agent may still be working there, and will not be stopped.' : ''),
@@ -295,6 +300,7 @@ const visits = {
   },
   correct: (t) => openTaskDialog(t.goal, t),
   settings: () => openGoalDialog(board.goal),
+  duplicate: () => openGoalDialog(null, { ...board.goal, tasks: ownTasks() }),
   diff: (t) => openDiff(t.goal, t.n, t.n ? '#' + t.n + ' ' + t.title : t.goalTitle),
   session: (t) => openSession(t.session, 'all'),
   slots: (t) => openMachineDialog(t),
@@ -404,6 +410,23 @@ const cards = {
       last: actButton('reject-plan', 'Reject'),
     };
   },
+  goal: (i) => ({
+    pill: pill('s1', 'Suggestion'),
+    main: 'An agent suggests a goal',
+    list: i.text ? '<p class="soft">' + esc(i.text) + '</p>' : '',
+    more: [
+      [i.count > i.plan && plural(i.count - i.plan, 'task'), i.plan && (i.count > i.plan ? 'a' : 'A') + 'n agent plans the work']
+        .filter(Boolean)
+        .join(' and '),
+      i.write ? 'wants to edit files' : 'read-only',
+      i.by && 'from ' + i.by,
+    ]
+      .filter(Boolean)
+      .join(' · '),
+    change: actButton('active', 'Start', 'primary'),
+    visit: actButton('open', 'Open'),
+    last: actButton('discard', 'Discard'),
+  }),
   budget: (i) => ({
     pill: pill('s0', 'Task limit'),
     main: 'This goal reached its limit of ' + plural(i.budget, 'task'),
@@ -641,15 +664,22 @@ function machineMarkup(m) {
     '</div>'
   );
 }
+/** The limits of an account as they are now: what is used up, and when that ends. */
+function limitsOf(a) {
+  // A window that ended is full again.
+  const windows = a.windows.map((w) => (w.reset * 1000 > Date.now() ? w : { ...w, left: 100, reset: 0 })),
+    spent = windows.filter((w) => w.reset && w.left != null && w.left <= overview.reserve);
+  return {
+    windows,
+    back: Math.max(a.hold, ...spent.map((w) => w.reset * 1000)),
+    out: a.hold || spent.some((w) => w.left < 1),
+  };
+}
 const accountKey = (a) => [a.machine, a.agent, a.profile].join(':');
 function accountMarkup(a) {
   const reserve = overview.reserve,
-    // A window that ended is full again.
-    windows = a.windows.map((w) => (w.reset * 1000 > Date.now() ? w : { ...w, left: 100, reset: 0 })),
-    spent = windows.filter((w) => w.reset && w.left != null && w.left <= reserve),
+    { windows, back, out } = limitsOf(a),
     left = (w) => (w.left == null ? 'Unknown' : Math.round(w.left) + '% left');
-  const back = Math.max(a.hold, ...spent.map((w) => w.reset * 1000));
-  const out = a.hold || spent.some((w) => w.left < 1);
   const least = windows.filter((w) => w.left != null).sort((x, y) => x.left - y.left)[0];
   const state = out
     ? '<span class="pill s4" title="' +
@@ -702,10 +732,59 @@ function accountMarkup(a) {
     '</div></article>'
   );
 }
+/** A time in the next days: "22:40", or "Fri 09:15". */
+function clock(t) {
+  const at = new Date(t),
+    two = (n) => String(n).padStart(2, '0'),
+    time = two(at.getHours()) + ':' + two(at.getMinutes());
+  if (at.toDateString() === new Date().toDateString()) return time;
+  const days = (t - Date.now()) / 86400000;
+  return (
+    at.toLocaleDateString('en', days < 6 ? { weekday: 'short' } : { day: 'numeric', month: 'short' }) + ' ' + time
+  );
+}
+/** Why agents cannot work somewhere, unless the human wanted it so. The reserve is wanted. */
+const troubles = ({ machines, accounts }) => [
+  ...machines
+    .filter((m) => ['offline', 'error'].includes(m.state))
+    .map((m) => (m.state === 'offline' ? m.name + ' offline' : m.name + ': ' + m.text)),
+  ...accounts
+    .filter((a) => limitsOf(a).out)
+    .map((a) => runnerName(a) + ' at its limit until ' + clock(limitsOf(a).back)),
+];
+const TROUBLES = 3;
+let hostsOpen = localStorage.tyrantMachines === 'open';
+$('hostsToggle').onclick = () => {
+  hostsOpen = !hostsOpen;
+  localStorage.tyrantMachines = hostsOpen ? 'open' : 'closed';
+  renderAccounts();
+};
 function renderAccounts() {
-  const { machines, accounts } = overview;
+  const { machines, accounts } = overview,
+    any = accounts.length + machines.length > 0,
+    wrong = troubles(overview);
   $('addMachine').hidden = !canChange();
-  $('accounts').hidden = !accounts.length && !machines.length && !canChange();
+  $('accounts').hidden = !any && !canChange();
+  $('hostsText').textContent = [
+    machines.length ? plural(machines.length + 1, 'machine') : 'This computer',
+    accounts.length && plural(accounts.length, 'account'),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  paint(
+    $('hostsTrouble'),
+    wrong
+      .slice(0, TROUBLES)
+      .map((text) => '<span class="pill s4" title="' + esc(text) + '">' + esc(text) + '</span>')
+      .join('') +
+      (wrong.length > TROUBLES ? '<small>and ' + (wrong.length - TROUBLES) + ' more</small>' : ''),
+  );
+  $('hostsToggle').hidden = !any;
+  $('hostsToggle').textContent = hostsOpen ? 'Hide' : 'Show';
+  $('hostsToggle').setAttribute('aria-label', (hostsOpen ? 'Hide' : 'Show') + ' machines and accounts');
+  $('hostsToggle').setAttribute('aria-expanded', hostsOpen);
+  $('accountRows').hidden = !hostsOpen || !any;
+  if (!hostsOpen) return $('accountRows').replaceChildren();
   const of = (name) =>
     accounts.filter((a) => a.machine === name).map((a) => [accountKey(a), accountMarkup(a)]);
   const here = accounts.reduce((n, a) => n + (a.machine ? 0 : a.running), 0);
@@ -802,8 +881,14 @@ function goalMarkup(g) {
     '</span></a>'
   );
 }
+// More goals than this get a filter, and rows past the other number wait to be asked for.
+const MANY = 12,
+  SHOWN = 50;
+let allGoals = false;
 function renderGoals() {
-  const open = overview.goals.filter((g) => g.state !== 'done'),
+  // A suggestion is only a card until the human agrees.
+  const agreed = overview.goals.filter((g) => g.state !== 'suggested'),
+    open = agreed.filter((g) => g.state !== 'done'),
     done = overview.goals.filter((g) => g.state === 'done'),
     paused = open.filter((g) => g.state === 'paused').length,
     active = open.length - paused;
@@ -812,9 +897,16 @@ function renderGoals() {
     .filter(Boolean)
     .join(' · ');
   $('slots').textContent = overview.running + ' of ' + overview.capacity + ' agent slots in use';
-  sync($('goalRows'), open.map(row));
-  $('noGoals').hidden = overview.goals.length > 0;
-  $('firstGoal').hidden = !canChange();
+  const wanted = $('goalFilter').value.trim().toLowerCase(),
+    found = open.filter((g) => g.title.toLowerCase().includes(wanted)),
+    shown = allGoals ? found : found.slice(0, SHOWN);
+  $('goalFind').hidden = open.length <= MANY && !wanted;
+  $('goalShown').textContent = wanted ? found.length + ' of ' + open.length : '';
+  sync($('goalRows'), shown.map(row));
+  $('moreGoals').hidden = shown.length === found.length;
+  $('moreGoals').textContent = 'Show all ' + found.length;
+  $('noGoals').hidden = agreed.length > 0;
+  $('firstSteps').hidden = !canChange();
   $('doneToggle').hidden = !done.length;
   paint(
     $('doneToggle'),
@@ -827,6 +919,13 @@ function renderGoals() {
   $('doneRows').hidden = !show || !done.length;
   sync($('doneRows'), show ? done.map(row) : []);
 }
+$('goalFilter').oninput = renderGoals;
+$('moreGoals').onclick = () => {
+  allGoals = true;
+  renderGoals();
+  // The button is gone, so the keyboard goes on with the first new row.
+  $('goalRows').children[SHOWN]?.focus({ preventScroll: true });
+};
 $('doneToggle').onclick = () => {
   const open = $('doneToggle').getAttribute('aria-expanded') !== 'true';
   $('doneToggle').setAttribute('aria-expanded', open);
@@ -1140,9 +1239,13 @@ function renderHead() {
   const g = board.goal,
     c = g.counts;
   if ($('goalHead').dataset.busy) return;
-  const [tone, label] = { active: ['s2', 'Active'], paused: ['s3', 'Paused'], done: ['s3', 'Done'] }[
-    g.state
-  ];
+  const [tone, label] = {
+    active: ['s2', 'Active'],
+    paused: ['s3', 'Paused'],
+    done: ['s3', 'Done'],
+    suggested: ['s1', 'Suggested'],
+  }[g.state];
+  const suggested = g.state === 'suggested';
   const { changes: changed } = board,
     open = changed?.files && !changed.merged && g.base && canChange(),
     ready = open && g.finished;
@@ -1156,6 +1259,7 @@ function renderHead() {
       modeOf(g)
     ],
     modeOf(g) === 'ask' ? '' : 'at most ' + plural(g.budget, 'task'),
+    g.by ? 'suggested by ' + g.by : '',
   ];
   paint(
     $('goalHead'),
@@ -1172,9 +1276,14 @@ function renderHead() {
             : g.state === 'paused'
               ? actButton('active', 'Resume')
               : '') +
-          (g.state === 'done' ? actButton('active', 'Reopen') : actButton('done', 'Mark done')) +
+          (suggested
+            ? actButton('active', 'Start', 'primary') + actButton('discard', 'Discard')
+            : g.state === 'done'
+              ? actButton('active', 'Reopen')
+              : actButton('done', 'Mark done')) +
           actButton('settings', 'Settings') +
-          actButton('add-task', 'Add task', ready ? '' : 'primary')
+          actButton('duplicate', 'Duplicate') +
+          actButton('add-task', 'Add task', ready || suggested ? '' : 'primary')
         : '') +
       '</div></div>' +
       bar(g) +
@@ -1500,17 +1609,19 @@ async function submit(button, error, work) {
   }
 }
 let edited = null,
+  // What a new goal was filled in from, if not from what the human typed before.
+  copied = null,
   before = '',
   reviewTouched = false,
   draft = {};
 const drafted = ['goalName', 'goalBrief', 'goalTasks'];
 const readRunners = () =>
-  [...$('runnerRows').children].flatMap((row) => {
-    const [tick, model] = row.querySelectorAll('input');
+  [...$('runnerRows').querySelectorAll('input')].flatMap((tick, i) => {
     if (!tick.checked || tick.disabled) return [];
     const { agent, profile, machine } = tick.dataset;
-    return [{ agent, profile, model: model.value.trim(), machine }];
+    return [{ agent, profile, model: modelOf(i).value.trim(), machine }];
   });
+const modelOf = (i) => $('modelRows').children[i].querySelector('input');
 // Whether the folder can be sent to other machines. Unknown counts as yes, since the server checks.
 let repository = true,
   folderAsked = 0;
@@ -1534,11 +1645,39 @@ function showAway() {
       ? 'needs an own copy for each task'
       : '';
   for (const note of $('runnerRows').querySelectorAll('.away')) {
-    const parts = note.closest('.runnerRow').querySelectorAll('input');
-    for (const input of parts) input.disabled = !!why || !parts[0].dataset.agent;
+    const tick = note.closest('.runnerRow').querySelector('input');
+    tick.disabled = !!why || !tick.dataset.agent;
     note.textContent = [note.dataset.state, why].filter(Boolean).join(' · ');
   }
+  showMore();
 }
+/** A model for each chosen agent, and what the folded options say. */
+function showMore() {
+  const ticks = [...$('runnerRows').querySelectorAll('input')];
+  ticks.forEach((t, i) => ($('modelRows').children[i].hidden = !t.checked || t.disabled));
+  $('checkField').hidden = !$('goalWrite').checked;
+  const models = readRunners()
+      .map((r) => r.model)
+      .filter(Boolean),
+    commands = lines('goalCommands').length,
+    check = $('goalCheck').value.trim();
+  $('moreLine').textContent = [
+    plural(Number($('goalAgents').value) || 0, 'agent') + ' at once',
+    $('goalWrite').checked && (check ? 'check: ' + check : 'no check'),
+    commands ? plural(commands, 'allowed command') : 'no allowed commands',
+    models.length ? joined(models) : 'default models',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+const lines = (id) =>
+  $(id)
+    .value.split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+$('moreOptions').oninput = showMore;
+// The browser cannot point at a field that is folded.
+$('goalForm').addEventListener('invalid', () => ($('moreOptions').open = true), true);
 /* While you are away: what each choice sets. */
 const modes = {
   ask: { decide: 'ask', follow: 'ask', approve: 'ask' },
@@ -1562,9 +1701,36 @@ function showMode() {
     'A plan: an agent proposes the tasks' + (modes[m]?.approve === 'auto' ? ' and they start at once' : ' and I approve them');
 }
 $('goalMode').onchange = showMode;
-/** The settings of `goal`, or a new goal without one. */
-function openGoalDialog(goal = null) {
+/* What the last new goal was created with: {runners, agents, limit, mode}. */
+function lastUsed() {
+  try {
+    return JSON.parse(localStorage.tyrantGoal) || {};
+  } catch {
+    return {};
+  }
+}
+async function loadFolders() {
+  try {
+    const { folders } = await api('folders');
+    $('folders').replaceChildren(...folders.map((f) => new Option('', f)));
+  } catch {
+    // The field works without suggestions.
+  }
+}
+const EXAMPLE = {
+  title: 'Find what to improve first',
+  brief:
+    'Look through the projects in this folder. Propose the five improvements with the best ratio of value to effort, with evidence.',
+};
+/** The tasks of the open goal that the human wrote. None if it began with a plan. */
+const ownTasks = () =>
+  board.tasks.some((t) => t.kind === 'plan') ? [] : board.tasks.filter((t) => t.kind === 'work' && !t.origin);
+/** The settings of `goal`, or a new goal without one, which `from` may fill in. */
+function openGoalDialog(goal = null, from = null) {
   edited = goal;
+  copied = from;
+  const last = goal ? {} : lastUsed(),
+    base = goal || from || {};
   const machines = overview?.machines || [];
   const options = [
     { agent: 'Codex', profile: '', machine: '' },
@@ -1582,11 +1748,22 @@ function openGoalDialog(goal = null) {
           [{ agent: '', profile: '', machine: m.name }],
     ),
   ];
+  const inUse = (all, r) =>
+    all?.find((x) => x.agent === r.agent && x.profile === r.profile && x.machine === r.machine);
+  // Agents that are gone since then do not count. Without any, all on this computer are chosen.
+  const known = [base.runners, last.runners].find((all) => goal || options.some((r) => inUse(all, r)));
+  $('modelRows').innerHTML = options
+    .map(
+      (r) =>
+        '<label class="inline"><span>' +
+        esc(runnerName(r)) +
+        '</span><input placeholder="Default" maxlength="120" autocomplete="off" spellcheck="false" value="' +
+        esc(inUse(known, r)?.model) +
+        '" /></label>',
+    )
+    .join('');
   $('runnerRows').innerHTML = options
     .map((r) => {
-      const used = goal?.runners.find(
-        (x) => x.agent === r.agent && x.profile === r.profile && x.machine === r.machine,
-      );
       const name = r.agent ? runnerName(r) : 'Agents on ' + r.machine;
       const { state } = machineOf(r.machine) || {};
       return (
@@ -1598,7 +1775,7 @@ function openGoalDialog(goal = null) {
         esc(r.machine) +
         '"' +
         // Work leaves this computer only when it is asked to.
-        ((goal ? used : !r.machine) ? ' checked' : '') +
+        ((known ? inUse(known, r) : !r.machine) ? ' checked' : '') +
         ' /><span>' +
         esc(name) +
         (r.machine
@@ -1606,32 +1783,29 @@ function openGoalDialog(goal = null) {
             (state === 'connected' ? '' : machineStates[state][1].toLowerCase()) +
             '"></small>'
           : '') +
-        '</span></label><input aria-label="Model for ' +
-        esc(name) +
-        '" placeholder="Model (optional)" maxlength="120" value="' +
-        esc(used?.model) +
-        '" /></div>'
+        '</span></label></div>'
       );
     })
     .join('');
   $('awayHelp').hidden = !machines.length;
   $('goalDialogTitle').textContent = goal ? 'Goal settings' : 'New goal';
   $('saveGoal').textContent = goal ? 'Save' : 'Create goal';
-  $('goalName').value = goal ? goal.title : draft.goalName || '';
-  $('goalBrief').value = goal ? goal.brief : draft.goalBrief || '';
-  $('goalTasks').value = draft.goalTasks || '';
-  $('goalFolder').value = goal ? '' : defaultFolder();
+  $('goalName').value = goal || from ? base.title : draft.goalName || '';
+  $('goalBrief').value = goal || from ? base.brief : draft.goalBrief || '';
+  $('goalTasks').value = from ? (from.tasks || []).map((t) => t.title).join('\n') : draft.goalTasks || '';
+  $('goalFolder').value = goal ? '' : from ? from.cwd || settings.root : defaultFolder();
   $('goalFolder').required = !goal;
   $('goalRoot').textContent = 'Workspace root · ' + settings.root;
-  $('goalAgents').value = goal ? goal.maxAgents : 4;
-  $('goalMode').value = goal ? modeOf(goal) : 'ask';
+  $('goalAgents').value = base.maxAgents || last.agents || 4;
+  $('goalMode').value = base.decide ? modeOf(base) : modes[last.mode] ? last.mode : 'ask';
   $('customMode').hidden = $('goalMode').value !== 'custom';
-  $('goalBudget').value = goal ? goal.budget : 200;
+  $('goalBudget').value = base.budget || last.limit || 200;
   showMode();
-  $('goalWrite').checked = !!goal?.write;
-  $('goalIsolate').checked = goal?.write ? goal.isolate : true;
-  $('goalCheck').value = goal?.check || '';
-  $('goalCommands').value = goal?.commands.join('\n') || '';
+  $('goalWrite').checked = !!base.write;
+  $('goalIsolate').checked = base.write ? base.isolate : true;
+  $('goalCheck').value = base.check || '';
+  $('goalCommands').value = base.commands?.join('\n') || '';
+  $('moreOptions').open = false;
   $('isolateField').hidden = $('isolateHelp').hidden = !!goal?.started;
   $('isolateFixed').hidden = !goal?.started;
   $('isolateFixed').textContent = goal?.isolate
@@ -1641,20 +1815,23 @@ function openGoalDialog(goal = null) {
   showCopy();
   before = JSON.stringify(readRunners());
   if (!goal?.repository) checkFolder(goal ? goal.cwd : $('goalFolder').value.trim());
-  $('goalReview').checked = goal ? goal.review : readRunners().length > 1;
-  reviewTouched = !!goal;
+  $('goalReview').checked = base.review ?? readRunners().length > 1;
+  reviewTouched = base.review !== undefined;
   $('folderField').hidden = $('startField').hidden = !!goal;
-  $('startPlan').checked = true;
-  $('ownTasks').hidden = true;
+  $(from?.tasks?.length ? 'startTasks' : 'startPlan').checked = true;
+  $('ownTasks').hidden = $('startPlan').checked;
+  if (!goal) loadFolders();
   $('goalError').textContent = '';
   $('goalDialog').showModal();
 }
 $('newGoal').onclick = $('firstGoal').onclick = () => openGoalDialog();
+$('tryExample').onclick = () => openGoalDialog(null, EXAMPLE);
 $('goalDialog').onclose = () => {
-  if (!edited) draft = Object.fromEntries(drafted.map((id) => [id, $(id).value]));
+  if (!edited && !copied) draft = Object.fromEntries(drafted.map((id) => [id, $(id).value]));
 };
 $('runnerRows').onchange = () => {
   if (!reviewTouched) $('goalReview').checked = readRunners().length > 1;
+  showMore();
 };
 function showCopy() {
   $('copyField').hidden = !$('goalWrite').checked;
@@ -1682,11 +1859,9 @@ $('goalForm').onsubmit = (e) => {
       write: $('goalWrite').checked,
       review: $('goalReview').checked,
       check: $('goalCheck').value.trim(),
-      commands: $('goalCommands')
-        .value.split('\n')
-        .map((c) => c.trim())
-        .filter(Boolean),
-      ...modes[$('goalMode').value],
+      commands: lines('goalCommands'),
+      // Rules without a name are kept, also in a copy.
+      ...(modes[$('goalMode').value] || (({ decide, follow, approve }) => ({ decide, follow, approve }))(edited || copied)),
       budget: Number($('goalBudget').value),
     };
     if (!edited?.started) data.isolate = data.write && $('goalIsolate').checked;
@@ -1699,10 +1874,7 @@ $('goalForm').onsubmit = (e) => {
       return;
     }
     const plan = $('startPlan').checked;
-    const tasks = $('goalTasks')
-      .value.split('\n')
-      .map((title) => ({ title: title.trim() }))
-      .filter((t) => t.title);
+    const tasks = lines('goalTasks').map((title) => ({ title }));
     if (!plan && !tasks.length) throw Error('Enter at least one task.');
     const { id } = await goalAction('create', {
       ...data,
@@ -1710,6 +1882,13 @@ $('goalForm').onsubmit = (e) => {
       cwd: $('goalFolder').value.trim(),
       plan,
       tasks: plan ? [] : tasks,
+    });
+    localStorage.tyrantGoal = JSON.stringify({
+      runners,
+      agents: data.maxAgents,
+      limit: data.budget,
+      // A mode without a name belongs to one goal.
+      mode: $('goalMode').value,
     });
     for (const field of drafted) $(field).value = '';
     $('goalDialog').close();

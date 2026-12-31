@@ -1,0 +1,1501 @@
+//! `tyrant goal`: goals from a terminal, for the human and for agents. The running server is the only
+//! one that writes, so everything here is a request to it, as the page makes them.
+use crate::{agents, goals, host};
+use serde_json::{Value, json};
+use std::{
+    fmt::Write as _,
+    fs,
+    io::{self, IsTerminal, Read, Write},
+    net::{SocketAddr, TcpStream},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::exit,
+    thread,
+    time::{Duration, Instant},
+};
+
+const HELP: &str = "Tyrant goals · work for many agents, from a terminal
+
+  tyrant goal new TITLE [options]  Create a goal. From an agent it is a suggestion that waits for you
+  tyrant goal list [--all]         Open goals. --all adds those that are done
+  tyrant goal show ID              State, tasks, what needs you and the latest notes
+  tyrant goal task ID N            One task in full
+  tyrant goal add ID TITLE [--brief TEXT|-] [--after N,...]
+                                   One more task, once the tasks N are done. From an agent it is a proposal
+  tyrant goal inbox                Everything that waits for you
+  tyrant goal wait ID [--timeout SECONDS]
+                                   Exits with 0 finished, 2 needs you, 3 timeout, 1 error
+  tyrant goal diff ID [N]          What the goal or one of its tasks changed
+  tyrant goal help-agent           Text for CLAUDE.md or AGENTS.md, so that agents know all this
+
+Only you, not agents:
+  tyrant goal answer ID N TEXT     Answer task N and all others with the same question
+  tyrant goal approve ID           Approve the proposed tasks
+  tyrant goal retry ID [N]         Try task N again, or every task that failed
+  tyrant goal cancel ID N          Cancel a task
+  tyrant goal pause ID             Start no new agents
+  tyrant goal resume ID            Go on, or start a goal that an agent suggested
+  tyrant goal done ID              Put the goal away
+  tyrant goal merge ID [--yes]     Merge the work into your branch
+
+Options of new:
+  --brief TEXT|-      What done looks like. - reads it from stdin
+  --cwd DIR           Where the work is. Defaults to the current directory
+  --task TEXT         A task: its first line is the title. Repeatable. Without any, a plan is made
+  --plan              Make a plan as well
+  --edit              Let agents edit files, in a copy per task where DIR is in a Git repository
+  --check CMD         Must pass before work counts
+  --allow CMD         What Claude Code may run without asking. Repeatable
+  --agents N          Agents at once. Default 4
+  --review            A second agent reviews each task. Default with two or more agents
+  --no-review
+  --with AGENT        Repeatable. Default: every agent on this computer
+                      claude[:PROFILE][@MACHINE][=MODEL] or codex[@MACHINE][=MODEL]
+  --mode MODE         While you are away: ask, start (plans and follow-ups) or decide. Default ask
+  --limit N           At most this many tasks without you. Default 200
+  --wait              Wait as `tyrant goal wait` does
+
+Every command takes --json (the raw reply), --data-dir DIR and --agent (behave as for an agent).
+An ID may be shortened as long as it is unique.";
+const AGENTS: &str = "## Handing work to Tyrant
+
+Tyrant runs many coding agents on one goal. Suggest a goal instead of doing the work alone when it
+- splits into parts that can be done side by side,
+- touches many files or needs many similar steps, or
+- would take longer than this session.
+Do small or tightly connected work yourself.
+
+Suggest a goal, with one --task for each independent part:
+
+    tyrant goal new \"Port the tests to the new runner\" --edit --check \"cargo test\" \\
+      --brief \"What done looks like, what not to touch, and which files matter.\" \\
+      --task \"Port the parser tests\" --task \"Port the network tests\"
+
+Leave out --task to have an agent plan the work. --brief - reads a long brief from stdin.
+--edit lets agents change files. The command prints the ID of the goal.
+
+A suggested goal waits for the human, who starts it in Tyrant's inbox. Tell them so, and do not do
+the same work meanwhile. Then:
+
+    tyrant goal wait ID --timeout 600   # 0: finished, 2: the human is needed, 3: not finished yet
+    tyrant goal show ID                 # state, tasks and notes
+    tyrant goal task ID 3               # the full result of task 3
+
+When `wait` exits with 2, the goal was not started yet, or a question, a plan or a failed task
+needs the human. Tell them what it says and stop waiting. Do not decide for them: answering,
+approving and merging are refused for agents.";
+const NOT_RUNNING: &str = "Tyrant is not running. Start it with: tyrant serve";
+const HUMAN: &str = "Only the human can do this. It is waiting in Tyrant's inbox.";
+const WORKER: &str = "Put more work under \"tasks\" in your report instead.";
+
+type Result<T> = std::result::Result<T, String>;
+
+/* The server's side */
+
+const FILE: &str = "server.json";
+/// Tell `tyrant goal` where this server is. Nobody else may read the token. The file stays when the
+/// server ends, which does no harm: the token is worth nothing without this process.
+pub fn announce(dir: &Path, host: &str, token: &str) -> io::Result<()> {
+    let (path, tmp) = (dir.join(FILE), dir.join("server.json.tmp"));
+    // A file from before could have other permissions.
+    if let Err(e) = fs::remove_file(&tmp)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    let text = json!({"url":format!("http://{host}"),"token":token,"pid":std::process::id()});
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?
+        .write_all(text.to_string().as_bytes())?;
+    fs::rename(&tmp, &path)
+}
+
+/* The connection */
+
+struct Server {
+    host: SocketAddr,
+    token: String,
+}
+struct Fail {
+    text: String,
+    /// There was no answer, so the server may be about to come back.
+    away: bool,
+}
+impl From<Fail> for String {
+    fn from(f: Fail) -> Self {
+        f.text
+    }
+}
+fn away(text: &str) -> Fail {
+    Fail {
+        text: text.into(),
+        away: true,
+    }
+}
+impl Server {
+    fn find(dir: &Path) -> std::result::Result<Self, Fail> {
+        let read = || {
+            let v: Value = serde_json::from_slice(&fs::read(dir.join(FILE)).ok()?).ok()?;
+            let host: SocketAddr = v["url"].as_str()?.strip_prefix("http://")?.parse().ok()?;
+            let token = v["token"].as_str()?.to_owned();
+            host.ip().is_loopback().then_some(Self { host, token })
+        };
+        read().ok_or_else(|| away(NOT_RUNNING))
+    }
+    fn ask(&self, name: &str, body: Value) -> std::result::Result<Value, Fail> {
+        let said = |text: &str| Fail {
+            text: text.into(),
+            away: false,
+        };
+        let mut stream = TcpStream::connect_timeout(&self.host, Duration::from_secs(2))
+            .map_err(|_| away(NOT_RUNNING))?;
+        // A merge runs the hooks of the repository.
+        let patience = if body["action"] == "merge" { 1800 } else { 60 };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(patience)));
+        let (host, token, body) = (self.host, &self.token, body.to_string());
+        // Version 1.0 gets every answer in one piece.
+        let head = format!(
+            "POST /api/{name} HTTP/1.0\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Tyrant: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut reply = vec![];
+        let sent = stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.write_all(body.as_bytes()))
+            .and_then(|()| stream.read_to_end(&mut reply));
+        let reply = String::from_utf8_lossy(&reply);
+        let Some((top, text)) = reply.split_once("\r\n\r\n") else {
+            return Err(match sent {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    said("Tyrant did not answer in time. Look there before you try again.")
+                }
+                _ => away("Tyrant ended before it answered. Look there before you try again."),
+            });
+        };
+        let value = serde_json::from_str::<Value>(text);
+        match (top.split(' ').nth(1), value) {
+            (Some("200"), Ok(v)) => Ok(v),
+            (Some("400"), Ok(v)) => Err(said(v["error"].as_str().unwrap_or("Request failed"))),
+            (Some("413"), _) => Err(said("That is too much text for one request.")),
+            // Something else listens there, or the file is from an earlier server.
+            _ => Err(away(NOT_RUNNING)),
+        }
+    }
+    fn act(&self, action: &str, id: &str, mut data: Value) -> Result<Value> {
+        data["action"] = json!(action);
+        data["request"] = json!(agents::random_id().map_err(|e| e.to_string())?);
+        if !id.is_empty() {
+            data["id"] = json!(id)
+        }
+        Ok(self.ask("goal-action", data)?)
+    }
+    /// The goal with this ID, or the only one whose ID starts like this.
+    fn goal(&self, start: &str) -> Result<String> {
+        let v = self.ask("overview", json!({}))?;
+        full_id(start, list(&v["goals"]).map(|g| s(g, "id")))
+    }
+}
+fn full_id(start: &str, ids: impl Iterator<Item = String>) -> Result<String> {
+    let mut found: Vec<_> = ids.filter(|id| id.starts_with(start)).collect();
+    if let Some(i) = found.iter().position(|id| id == start) {
+        return Ok(found.swap_remove(i));
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        _ if start.is_empty() => Err("Enter the ID of a goal.".into()),
+        0 => Err(format!(
+            "There is no goal {start}. See: tyrant goal list --all"
+        )),
+        _ => Err(format!("{start} could be {}.", found.join(" or "))),
+    }
+}
+
+/* Arguments */
+
+/// Name, arguments, how many of them are needed and allowed, options with a value, those without.
+struct Kind {
+    name: &'static str,
+    usage: &'static str,
+    words: (usize, usize),
+    values: &'static [&'static str],
+    flags: &'static [&'static str],
+}
+const fn kind(name: &'static str, usage: &'static str, least: usize, most: usize) -> Kind {
+    Kind {
+        name,
+        usage,
+        words: (least, most),
+        values: &[],
+        flags: &[],
+    }
+}
+const KINDS: [Kind; 18] = [
+    Kind {
+        values: &[
+            "brief", "cwd", "task", "check", "allow", "agents", "with", "mode", "limit",
+        ],
+        flags: &["plan", "edit", "review", "no-review", "wait"],
+        ..kind("new", "TITLE [options]", 1, 1)
+    },
+    Kind {
+        flags: &["all"],
+        ..kind("list", "[--all]", 0, 0)
+    },
+    kind("show", "ID", 1, 1),
+    kind("task", "ID N", 2, 2),
+    Kind {
+        values: &["brief", "after"],
+        ..kind("add", "ID TITLE [--brief TEXT|-] [--after N,...]", 2, 2)
+    },
+    kind("inbox", "", 0, 0),
+    Kind {
+        values: &["timeout"],
+        ..kind("wait", "ID [--timeout SECONDS]", 1, 1)
+    },
+    kind("diff", "ID [N]", 1, 2),
+    kind("help-agent", "", 0, 0),
+    kind("answer", "ID N TEXT", 3, 3),
+    kind("approve", "ID", 1, 1),
+    kind("retry", "ID [N]", 1, 2),
+    kind("cancel", "ID N", 2, 2),
+    kind("pause", "ID", 1, 1),
+    kind("resume", "ID", 1, 1),
+    kind("done", "ID", 1, 1),
+    Kind {
+        flags: &["yes"],
+        ..kind("merge", "ID [--yes]", 1, 1)
+    },
+    kind("help", "", 0, 0),
+];
+/// What an agent must leave to the human.
+const HUMAN_ONLY: [&str; 8] = [
+    "answer", "approve", "retry", "cancel", "pause", "resume", "done", "merge",
+];
+#[derive(Debug, Default, PartialEq)]
+struct Args {
+    command: String,
+    words: Vec<String>,
+    /// Flags have an empty value.
+    options: Vec<(String, String)>,
+}
+impl Args {
+    fn has(&self, name: &str) -> bool {
+        self.options.iter().any(|(n, _)| n == name)
+    }
+    fn all(&self, name: &str) -> Vec<&str> {
+        let own = self.options.iter().filter(|(n, _)| n == name);
+        own.map(|(_, v)| v.as_str()).collect()
+    }
+    /// The last one counts.
+    fn get(&self, name: &str) -> Option<&str> {
+        self.all(name).pop()
+    }
+    fn count(&self, name: &str) -> Result<Option<u64>> {
+        let read = |v: &str| v.parse().map_err(|_| format!("--{name} needs a number."));
+        self.get(name).map(read).transpose()
+    }
+    /// The task number at this place.
+    fn n(&self, at: usize) -> Result<i64> {
+        number(&self.words[at])
+    }
+}
+fn number(text: &str) -> Result<i64> {
+    let n = text.trim().trim_start_matches('#').parse().ok();
+    n.filter(|n| *n > 0)
+        .ok_or_else(|| format!("“{text}” is not the number of a task."))
+}
+fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
+    let mut out = Args::default();
+    let mut args = args.into_iter();
+    let mut names = true;
+    let mut words = vec![];
+    // The command decides which options there are, so they are looked at once it is known.
+    let mut later = vec![];
+    while let Some(arg) = args.next() {
+        let Some(name) = arg.strip_prefix("--").filter(|_| names) else {
+            if names && arg == "-h" {
+                later.push(("help".to_owned(), None))
+            } else if names && arg.starts_with('-') && arg != "-" {
+                return Err(format!(
+                    "Unknown option {arg}. Put -- before text that starts with -."
+                ));
+            } else {
+                words.push(arg)
+            }
+            continue;
+        };
+        if name.is_empty() {
+            names = false;
+            continue;
+        }
+        let (name, value) = match name.split_once('=') {
+            Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
+            None => (name.to_owned(), None),
+        };
+        let takes = |k: &Kind| k.values.contains(&name.as_str());
+        let value = match value {
+            None if name == "data-dir" || KINDS.iter().any(takes) => {
+                Some(args.next().ok_or(format!("--{name} needs a value."))?)
+            }
+            value => value,
+        };
+        later.push((name, value))
+    }
+    if words.is_empty() || later.iter().any(|(name, _)| name == "help") {
+        out.command = "help".into();
+        return Ok(out);
+    }
+    out.command = words.remove(0);
+    let kind = KINDS.iter().find(|k| k.name == out.command);
+    let kind =
+        kind.ok_or_else(|| format!("There is no “{}”. See: tyrant goal --help", out.command))?;
+    for (name, value) in later {
+        let known = |list: &[&str]| list.contains(&name.as_str());
+        let valued = known(kind.values) || name == "data-dir";
+        if !valued && !known(kind.flags) && !known(&["json", "agent"]) {
+            return Err(format!("“{}” has no option --{name}.", kind.name));
+        }
+        if !valued && value.is_some() {
+            return Err(format!("--{name} takes no value."));
+        }
+        out.options.push((name, value.unwrap_or_default()))
+    }
+    if !(kind.words.0..=kind.words.1).contains(&words.len()) {
+        let usage = format!("Usage: tyrant goal {} {}", kind.name, kind.usage);
+        return Err(usage.trim_end().into());
+    }
+    out.words = words;
+    Ok(out)
+}
+/// The agent that calls, as the human will see it. None for the human.
+///
+/// This keeps an honest agent from deciding for the human by mistake. It is no security boundary:
+/// any process of this user could read `server.json` and ask the server itself.
+fn caller(env: impl Fn(&str) -> Option<String>, told: bool) -> Option<String> {
+    let set = |name: &str| env(name).is_some();
+    let session = |agent: &str, id: Option<String>| match id {
+        Some(id) if !id.is_empty() => format!("{agent} session {id}"),
+        _ => agent.into(),
+    };
+    // Codex may have been started by Claude Code, and hardly ever the other way round.
+    let name = if set("CODEX_THREAD_ID") || set("CODEX_SANDBOX") {
+        session("Codex", env("CODEX_THREAD_ID"))
+    } else if set("CLAUDECODE") {
+        session("Claude Code", env("CLAUDE_CODE_SESSION_ID"))
+    } else if told || set("TYRANT_RUN") {
+        "An agent".into()
+    } else {
+        return None;
+    };
+    Some(name.chars().take(80).collect())
+}
+
+/// An agent as it was named: `claude:work@mill=opus`.
+#[derive(Debug, PartialEq)]
+struct Named {
+    claude: bool,
+    profile: Option<String>,
+    machine: String,
+    model: String,
+}
+fn named(text: &str) -> Result<Named> {
+    let wrong = || {
+        format!(
+            "“{text}” is not an agent. Use claude[:PROFILE][@MACHINE][=MODEL] or codex[@MACHINE][=MODEL]."
+        )
+    };
+    // A model may contain every sign, and a machine an @.
+    let (rest, model) = match text.split_once('=') {
+        Some((rest, model)) => (rest, Some(model)),
+        None => (text, None),
+    };
+    let (rest, machine) = match rest.split_once('@') {
+        Some((rest, machine)) => (rest, Some(machine)),
+        None => (rest, None),
+    };
+    let (agent, profile) = match rest.split_once(':') {
+        Some((agent, profile)) => (agent, Some(profile)),
+        None => (rest, None),
+    };
+    if [model, machine, profile].contains(&Some("")) {
+        return Err(wrong());
+    }
+    let claude = match agent {
+        "claude" => true,
+        "codex" if profile.is_some() => return Err("Codex has no profiles.".into()),
+        "codex" => false,
+        _ => return Err(wrong()),
+    };
+    Ok(Named {
+        claude,
+        profile: profile.map(Into::into),
+        machine: machine.unwrap_or("").into(),
+        model: model.unwrap_or("").into(),
+    })
+}
+/// The same for the server. `settings` and `machines` say which profiles there are.
+fn runner(r: &Named, settings: &Value, machines: &Value) -> Result<Value> {
+    let mut profile = String::new();
+    if let Some(wanted) = &r.profile {
+        let known: Vec<String> = if r.machine.is_empty() {
+            list(&settings["profiles"])
+                .filter_map(|p| p.as_str().map(Into::into))
+                .collect()
+        } else {
+            let m = list(machines).find(|m| m["name"] == r.machine.as_str());
+            let m = m.ok_or_else(|| format!("Tyrant does not know the machine {}.", r.machine))?;
+            list(&m["profiles"])
+                .filter_map(|p| p["path"].as_str().map(Into::into))
+                .collect()
+        };
+        let found: Vec<_> = known
+            .iter()
+            .filter(|p| *p == wanted || host::profile_name(p) == *wanted)
+            .collect();
+        profile = match found[..] {
+            [one] => one.clone(),
+            [] => {
+                let names: Vec<_> = known.iter().map(|p| host::profile_name(p)).collect();
+                let names = names.join(", ");
+                return Err(format!(
+                    "There is no Claude profile {wanted}, only: {names}."
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "Several Claude profiles are named {wanted}. Use a path."
+                ));
+            }
+        }
+    }
+    let agent = if r.claude { "Claude Code" } else { "Codex" };
+    Ok(json!({"agent":agent,"profile":profile,"machine":r.machine,"model":r.model}))
+}
+/// A task whose first line is its title.
+fn new_task(text: &str) -> Value {
+    let (first, rest) = text.trim().split_once('\n').unwrap_or((text.trim(), ""));
+    if first.chars().count() > 160 {
+        return json!({"title":short(first, 160),"brief":text.trim()});
+    }
+    json!({"title":first.trim(),"brief":rest.trim()})
+}
+/// The request for a new goal, with the same defaults as the dialog of the page.
+fn new_goal(
+    a: &Args,
+    brief: &str,
+    cwd: &Path,
+    settings: &Value,
+    machines: &Value,
+) -> Result<Value> {
+    let mut runners = vec![];
+    for text in a.all("with") {
+        runners.push(runner(&named(text)?, settings, machines)?)
+    }
+    if runners.is_empty() {
+        runners.push(json!({"agent":"Codex"}));
+        for p in list(&settings["profiles"]) {
+            runners.push(json!({"agent":"Claude Code","profile":p}))
+        }
+    }
+    if a.has("review") && a.has("no-review") {
+        return Err("Use either --review or --no-review.".into());
+    }
+    let (decide, follow, approve) = match a.get("mode").unwrap_or("ask") {
+        "ask" => ("ask", "ask", "ask"),
+        "start" => ("ask", "run", "auto"),
+        "decide" => ("decide", "run", "auto"),
+        other => {
+            return Err(format!(
+                "“{other}” is not a mode. Use ask, start or decide."
+            ));
+        }
+    };
+    let tasks: Vec<_> = a.all("task").into_iter().map(new_task).collect();
+    let review = a.has("review") || runners.len() > 1 && !a.has("no-review");
+    Ok(
+        json!({"title":a.words[0],"brief":brief,"cwd":cwd,"write":a.has("edit"),"review":review,
+        "maxAgents":a.count("agents")?.unwrap_or(4),"runners":runners,"check":a.get("check").unwrap_or(""),
+        "commands":a.all("allow"),"decide":decide,"follow":follow,"approve":approve,
+        "budget":a.count("limit")?.unwrap_or(200),"plan":a.has("plan") || tasks.is_empty(),
+        "tasks":tasks}),
+    )
+}
+
+/* Text */
+
+fn list(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
+}
+/// A text from the server. Much of it was written by agents, who must not control the terminal.
+fn s(v: &Value, key: &str) -> String {
+    let plain = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
+    v[key]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .filter(plain)
+        .collect()
+}
+fn int(v: &Value, key: &str) -> i64 {
+    v[key].as_i64().unwrap_or(0)
+}
+/// One line of at most `max` characters.
+fn short(text: &str, max: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= max {
+        return line;
+    }
+    line.chars().take(max - 1).collect::<String>() + "…"
+}
+fn plural(n: i64, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+/// How long until this time in ms: "3h".
+fn ahead(at: i64) -> String {
+    let m = ((at - goals::now()) / 60_000 + 1).max(1);
+    if m < 60 {
+        format!("{m}m")
+    } else if m < 1440 {
+        format!("{}h", (m + 30) / 60)
+    } else {
+        format!("{}d", (m + 720) / 1440)
+    }
+}
+#[derive(Clone, Copy)]
+struct Look {
+    colour: bool,
+    /// An agent gets no advice to do what only the human can.
+    agent: bool,
+}
+impl Look {
+    fn paint(self, code: &str, text: &str) -> String {
+        if self.colour && !text.is_empty() {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.into()
+        }
+    }
+    fn strong(self, text: &str) -> String {
+        self.paint("1", text)
+    }
+    fn soft(self, text: &str) -> String {
+        self.paint("2", text)
+    }
+    /// A command that the human can use next.
+    fn advice(self, out: &mut String, text: &str) {
+        if !self.agent {
+            let _ = writeln!(out, "  {}", self.soft(&format!("tyrant goal {text}")));
+        }
+    }
+}
+/// Rows with aligned columns. The last one is as long as it is.
+fn table(rows: &[Vec<String>]) -> String {
+    let wide = |i: usize| {
+        let all = rows.iter().filter_map(|r| r.get(i));
+        all.map(|c| c.chars().count()).max().unwrap_or(0)
+    };
+    let mut out = String::new();
+    for row in rows {
+        let mut line = String::new();
+        for (i, cell) in row.iter().enumerate() {
+            let gap = if i + 1 < row.len() {
+                wide(i) + 2 - cell.chars().count()
+            } else {
+                0
+            };
+            line += cell;
+            line += &" ".repeat(gap)
+        }
+        out += line.trim_end();
+        out.push('\n')
+    }
+    out
+}
+fn live(g: &Value) -> i64 {
+    int(g, "total") - int(&g["counts"], "cancelled")
+}
+/// What a goal is doing, in a few words.
+fn doing(g: &Value) -> String {
+    let c = &g["counts"];
+    let busy = int(c, "running") + int(c, "checking");
+    let mut all = vec![];
+    match g["state"].as_str() {
+        Some("suggested") => return "suggested, not started".into(),
+        Some("active") => (),
+        state => all.push(state.unwrap_or("").to_owned()),
+    }
+    if g["state"] != "done" {
+        for (key, text) in [("asking", "question"), ("proposed", "proposed task")] {
+            if int(c, key) > 0 {
+                all.push(plural(int(c, key), text))
+            }
+        }
+        if int(c, "failed") > 0 {
+            all.push(format!("{} failed", int(c, "failed")))
+        }
+        if g["merged"] == true {
+            all.push("merged".into())
+        } else if g["finished"] == true {
+            all.push("finished".into())
+        }
+        if busy > 0 {
+            all.push(format!("{busy} running"))
+        }
+        if int(g, "waitingUntil") > 0 {
+            all.push(format!(
+                "waits for limits, {}",
+                ahead(int(g, "waitingUntil"))
+            ))
+        }
+        if !s(g, "waitingFor").is_empty() {
+            all.push(format!("waits for {}", s(g, "waitingFor")))
+        }
+    }
+    if all.is_empty() {
+        all.push("active".into())
+    }
+    all.join(", ")
+}
+fn show_list(v: &Value, all: bool, look: Look) -> String {
+    let mut rows = vec![];
+    for g in list(&v["goals"]).filter(|g| all || g["state"] != "done") {
+        let done = format!("{}/{}", int(&g["counts"], "done"), live(g));
+        rows.push(vec![s(g, "id"), done, short(&s(g, "title"), 60), doing(g)])
+    }
+    if rows.is_empty() {
+        return "No goals.\n".into();
+    }
+    let head = ["ID", "DONE", "TITLE", "NOW"].map(String::from).to_vec();
+    rows.insert(0, head);
+    let text = table(&rows);
+    let (head, rest) = text.split_once('\n').unwrap_or((&text, ""));
+    format!("{}\n{rest}", look.soft(head))
+}
+/// The name of an agent with its profile and machine.
+fn who(r: &Value) -> String {
+    let mut name = s(r, "agent");
+    let profile = s(r, "profile");
+    if !profile.is_empty() {
+        name += &format!(" · {}", host::profile_name(&profile))
+    }
+    if !s(r, "machine").is_empty() {
+        name += &format!(" on {}", s(r, "machine"))
+    }
+    name
+}
+const GROUPS: [(&str, &[(&str, &str)]); 6] = [
+    ("Asks you", &[("asking", "question")]),
+    ("Failed", &[("failed", "feedback")]),
+    ("Proposed", &[("proposed", "brief")]),
+    ("Running", &[("running", ""), ("checking", "")]),
+    ("Up next", &[("todo", "")]),
+    ("Done", &[("done", "result")]),
+];
+const ROWS: usize = 20;
+fn show_goal(v: &Value, url: &str, look: Look) -> String {
+    let g = &v["goal"];
+    let id = s(g, "id");
+    let mut out = String::new();
+    let mut facts = vec![id.clone(), doing(g)];
+    facts.push(format!("{} of {} done", int(&g["counts"], "done"), live(g)));
+    let edits = if g["write"] == true {
+        "edits files"
+    } else {
+        "read-only"
+    };
+    let mut place = vec![s(g, "cwd"), edits.into()];
+    if !s(g, "branch").is_empty() {
+        place.push(format!("branch {}", s(g, "branch")))
+    }
+    let _ = writeln!(out, "{}", look.strong(&s(g, "title")));
+    let _ = writeln!(out, "{}", facts.join(" · "));
+    let _ = writeln!(out, "{}", look.soft(&place.join(" · ")));
+    let _ = writeln!(out, "{}", look.soft(url));
+    let whole = if g["state"] == "suggested" {
+        Some(("An agent suggests this goal. It has not started.", "resume"))
+    } else if g["state"] == "done" {
+        None
+    } else if int(g, "held") > 0 {
+        Some((
+            "The task limit is reached. Raise it in the settings of the goal.",
+            "",
+        ))
+    } else if g["finished"] == true && g["merged"] != true {
+        let work = v["changes"]["files"].as_i64().unwrap_or(0) > 0 && !s(g, "base").is_empty();
+        let next = if work { "merge" } else { "done" };
+        Some(("All tasks are done.", next))
+    } else {
+        None
+    };
+    if let Some((text, next)) = whole {
+        let title = if look.agent {
+            "Needs the human"
+        } else {
+            "Needs you"
+        };
+        let _ = writeln!(out, "\n{}\n  {text}", look.strong(title));
+        if !next.is_empty() {
+            look.advice(&mut out, &format!("{next} {id}"))
+        }
+    }
+    for (name, states) in GROUPS {
+        let mut rows = vec![];
+        for (state, key) in states {
+            for t in list(&v["tasks"]).filter(|t| t["state"] == *state) {
+                let mut title = short(&s(t, "title"), 80);
+                if *state == "checking" {
+                    title += if t["landing"] == true {
+                        " (landing)"
+                    } else {
+                        " (in review)"
+                    }
+                }
+                let more = short(&s(t, key), 100);
+                let more = if more.is_empty() {
+                    more
+                } else {
+                    format!(": {more}")
+                };
+                rows.push(vec![
+                    format!("  #{}", int(t, "n")),
+                    title + &look.soft(&more),
+                ])
+            }
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        let left = rows.len().saturating_sub(ROWS);
+        let title = match name {
+            "Asks you" if look.agent => "Asks the human",
+            name => name,
+        };
+        let title = format!("{title} ({})", rows.len());
+        rows.truncate(ROWS);
+        let _ = writeln!(
+            out,
+            "\n{}\n{}",
+            look.strong(&title),
+            table(&rows).trim_end()
+        );
+        if left > 0 {
+            let _ = writeln!(out, "  and {left} more");
+        }
+        match name {
+            "Asks you" => look.advice(&mut out, &format!("answer {id} N TEXT")),
+            "Failed" => look.advice(&mut out, &format!("retry {id} [N]")),
+            "Proposed" => look.advice(&mut out, &format!("approve {id}")),
+            _ => (),
+        }
+    }
+    let notes: Vec<_> = list(&v["notes"]).collect();
+    if !notes.is_empty() {
+        let _ = writeln!(out, "\n{}", look.strong("Latest notes"));
+        let row = |n: &&Value| {
+            let from = match int(n, "task") {
+                0 => "  -".into(),
+                n => format!("  #{n}"),
+            };
+            vec![from, short(&s(n, "text"), 160)]
+        };
+        out += &table(&notes.iter().rev().take(5).map(row).collect::<Vec<_>>())
+    }
+    out
+}
+fn show_task(t: &Value, look: Look) -> String {
+    let mut out = format!(
+        "{}\n",
+        look.strong(&format!("#{} {}", int(t, "n"), s(t, "title")))
+    );
+    let mut facts = vec![s(t, "kind"), s(t, "state")];
+    if t["runner"].is_object() {
+        facts.push(who(&t["runner"]))
+    }
+    if int(t, "attempts") > 0 {
+        facts.push(plural(int(t, "attempts"), "failed attempt"))
+    }
+    let after: Vec<_> = list(&t["after"]).map(|n| format!("#{n}")).collect();
+    if !after.is_empty() {
+        facts.push(format!("after {}", after.join(", ")))
+    }
+    let _ = writeln!(out, "{}", facts.join(" · "));
+    for (name, key) in [
+        ("Brief", "brief"),
+        ("Result", "result"),
+        ("Feedback", "feedback"),
+        ("Question", "question"),
+        ("Answer", "answer"),
+    ] {
+        let text = s(t, key);
+        if !text.trim().is_empty() {
+            let _ = writeln!(out, "\n{}\n{}", look.strong(name), text.trim_end());
+        }
+    }
+    out
+}
+fn show_inbox(v: &Value, look: Look) -> String {
+    let mut out = String::new();
+    for i in list(&v["inbox"]) {
+        if !out.is_empty() {
+            out.push('\n')
+        }
+        let (id, n, count) = (s(i, "goal"), int(i, "task"), int(i, "count"));
+        let title = s(i, "goalTitle");
+        let mut head = |name: &str, about: &str| {
+            let _ = writeln!(out, "{}  {about}", look.strong(name));
+        };
+        let place = |rest: &str| format!("{id}{rest}  {title}");
+        let (text, next) = match i["kind"].as_str().unwrap_or("") {
+            "ask" => {
+                head("Question", &place(&format!(" #{n}")));
+                let mut text = s(i, "text");
+                for o in list(&i["options"]).filter_map(Value::as_str) {
+                    text += &format!("\n- {}", s(&json!({"o":o}), "o"))
+                }
+                if count > 1 {
+                    text += &format!("\nAsked by {}", plural(count, "task"))
+                }
+                (text, format!("answer {id} {n} TEXT"))
+            }
+            "failed" => {
+                head("Failed", &place(&format!(" #{n}")));
+                let mut text = short(&s(i, "text"), 400);
+                if count > 1 {
+                    text += &format!("\n{} failed the same way", plural(count, "task"))
+                }
+                let which = if count > 1 {
+                    String::new()
+                } else {
+                    format!(" {n}")
+                };
+                (text, format!("retry {id}{which}"))
+            }
+            "plan" => {
+                head("Plan", &place(""));
+                let text = format!("{} proposed: {}", plural(count, "task"), s(i, "text"));
+                (text, format!("approve {id}"))
+            }
+            "goal" => {
+                head("Suggested goal", &place(""));
+                let mut facts = vec![plural(count, "task")];
+                if i["write"] == true {
+                    facts.push("wants to edit files".into())
+                }
+                if !s(i, "by").is_empty() {
+                    facts.push(format!("from {}", s(i, "by")))
+                }
+                let brief = short(&s(i, "text"), 400);
+                let gap = if brief.is_empty() { "" } else { "\n" };
+                (brief + gap + &facts.join(" · "), format!("resume {id}"))
+            }
+            "budget" => {
+                head("Task limit", &place(""));
+                (s(i, "text"), String::new())
+            }
+            "finished" => {
+                head("Finished", &place(""));
+                let work = int(&i["changes"], "files");
+                let next = if work > 0 { "merge" } else { "done" };
+                let mut text = s(i, "text");
+                if work > 0 {
+                    text += &format!(", {} changed", plural(work, "file"))
+                }
+                (text, format!("{next} {id}"))
+            }
+            "finished-many" => {
+                head("Finished", &plural(count, "goal"));
+                let row = |g: &Value| format!("{}  {}", s(g, "id"), s(g, "title"));
+                let rows: Vec<_> = list(&i["goals"]).map(row).collect();
+                (rows.join("\n"), "done ID".into())
+            }
+            "approval" => {
+                head("Approval", &s(i, "title"));
+                let text = format!("{}\nin {}", s(i, "text"), s(i, "cwd"));
+                (text + "\nAnswer it in Tyrant", String::new())
+            }
+            other => {
+                head(other, &place(""));
+                (s(i, "text"), String::new())
+            }
+        };
+        for line in text.lines() {
+            let _ = writeln!(out, "  {line}");
+        }
+        if !next.is_empty() {
+            look.advice(&mut out, &next)
+        }
+    }
+    if out.is_empty() {
+        return "Nothing needs you.\n".into();
+    }
+    let hidden = int(v, "inboxTotal") - list(&v["inbox"]).count() as i64;
+    if hidden > 0 {
+        let _ = writeln!(out, "\nand {hidden} more");
+    }
+    out
+}
+
+/* Commands */
+
+/// The end of this program, after what it said.
+fn put(text: &str) {
+    // The reader may have seen enough, as in `| head`.
+    let _ = io::stdout().write_all(text.as_bytes());
+    let _ = io::stdout().flush();
+}
+/// Whether there is nothing to wait for, as an exit code with its reason.
+fn verdict(g: &Value) -> Option<(i32, &'static str)> {
+    let c = &g["counts"];
+    let busy = int(c, "running") + int(c, "checking") > 0;
+    if g["finished"] == true || g["state"] == "done" {
+        Some((0, "Finished."))
+    } else if g["state"] == "suggested" {
+        Some((2, "The human has not started this goal yet."))
+    } else if ["asking", "failed", "proposed"]
+        .iter()
+        .any(|k| int(c, k) > 0)
+    {
+        Some((2, "The human is needed."))
+    } else if !busy && g["state"] == "paused" {
+        Some((2, "The human paused this goal."))
+    } else if !busy && int(c, "todo") == 0 {
+        Some((2, "There is nothing left to do."))
+    } else {
+        None
+    }
+}
+/// How long a server may be gone in the middle of a wait. Agents go on without it.
+const PATIENCE: Duration = Duration::from_secs(60);
+fn wait(dir: &Path, id: &str, limit: Option<Duration>) -> Result<(i32, String)> {
+    let begin = Instant::now();
+    let (mut pause, mut lost) = (Duration::from_secs(1), None);
+    let mut known = false;
+    loop {
+        let seen = Server::find(dir).and_then(|s| s.ask("overview", json!({})));
+        match seen {
+            Ok(v) => {
+                (known, lost) = (true, None);
+                let g = list(&v["goals"]).find(|g| g["id"] == id);
+                let g = g.ok_or("This goal no longer exists. The human discarded it.")?;
+                if let Some((code, text)) = verdict(g) {
+                    return Ok((code, text.into()));
+                }
+            }
+            Err(e) if e.away && known => {
+                if lost.get_or_insert_with(Instant::now).elapsed() > PATIENCE {
+                    return Err(e.text);
+                }
+            }
+            Err(e) => return Err(e.text),
+        }
+        let left = limit.map(|l| l.saturating_sub(begin.elapsed()));
+        if left == Some(Duration::ZERO) {
+            let text = format!("Not finished after {} seconds.", begin.elapsed().as_secs());
+            return Ok((3, text));
+        }
+        thread::sleep(pause.min(left.unwrap_or(pause)));
+        // Most goals take minutes. Asking more often would only cost the server time.
+        pause = pause.mul_f64(1.3).min(Duration::from_secs(5))
+    }
+}
+fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
+    let colour = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let look = Look {
+        colour,
+        agent: agent.is_some(),
+    };
+    match a.command.as_str() {
+        "help" => {
+            put(&format!("{HELP}\n"));
+            return Ok(0);
+        }
+        "help-agent" => {
+            put(&format!("{AGENTS}\n"));
+            return Ok(0);
+        }
+        name if agent.is_some() && HUMAN_ONLY.contains(&name) => return Err(HUMAN.into()),
+        "new" | "add" if std::env::var_os("TYRANT_RUN").is_some() => return Err(WORKER.into()),
+        _ => (),
+    }
+    let raw = a.has("json");
+    // What the human reads is only made when it is wanted.
+    let say =
+        |v: &Value, text: &dyn Fn() -> String| put(&if raw { format!("{v}\n") } else { text() });
+    let server = Server::find(dir)?;
+    let url = |id: &str| format!("http://{}/#/goal/{id}", server.host);
+    let brief = || -> Result<String> {
+        let mut text = a.get("brief").unwrap_or("").to_owned();
+        if text == "-" {
+            text.clear();
+            let read = io::stdin().read_to_string(&mut text);
+            read.map_err(|e| format!("The brief could not be read: {e}"))?;
+        }
+        Ok(text)
+    };
+    let waited = |id: &str, limit| -> Result<i32> {
+        let (code, text) = wait(dir, id, limit)?;
+        // The server may have come back somewhere else.
+        let server = Server::find(dir)?;
+        let v = server.ask("goal", json!({"id":id}))?;
+        say(&v, &|| {
+            format!("{text}\n\n{}", show_goal(&v, &url(id), look))
+        });
+        Ok(code)
+    };
+    match a.command.as_str() {
+        "new" => {
+            let cwd = a.get("cwd").unwrap_or(".");
+            let cwd = Path::new(cwd)
+                .canonicalize()
+                .map_err(|_| format!("There is no folder {cwd}."))?;
+            let settings = server.ask("settings", json!({}))?;
+            let machines = match a.all("with").iter().any(|w| w.contains('@')) {
+                true => server.ask("overview", json!({}))?["machines"].take(),
+                false => Value::Null,
+            };
+            let mut data = new_goal(a, &brief()?, &cwd, &settings, &machines)?;
+            if let Some(by) = &agent {
+                data["suggested"] = json!(true);
+                data["by"] = json!(by)
+            }
+            let v = server.act("create", "", data)?;
+            let id = s(&v, "id");
+            let wait = a.has("wait");
+            if !raw || !wait {
+                say(&v, &|| {
+                    let more = match agent {
+                        Some(_) => "Suggested. The human starts it in Tyrant's inbox.\n",
+                        None => "",
+                    };
+                    format!("{id}  {}\n{more}", url(&id))
+                })
+            }
+            if wait {
+                if !raw {
+                    put("\n")
+                }
+                return waited(&id, None);
+            }
+            return Ok(0);
+        }
+        "list" | "inbox" => {
+            let v = server.ask("overview", json!({}))?;
+            say(&v, &|| match a.command.as_str() {
+                "list" => show_list(&v, a.has("all"), look),
+                _ => show_inbox(&v, look),
+            });
+            return Ok(0);
+        }
+        _ => (),
+    }
+    let id = server.goal(&a.words[0])?;
+    let id = id.as_str();
+    let act = |action: &str, data: Value| server.act(action, id, data);
+    let detail = || server.ask("goal", json!({"id":id}));
+    let (v, text) = match a.command.as_str() {
+        "show" => {
+            let v = detail()?;
+            say(&v, &|| show_goal(&v, &url(id), look));
+            return Ok(0);
+        }
+        "task" => {
+            let v = server.ask("task", json!({"id":id,"n":a.n(1)?}))?;
+            say(&v, &|| show_task(&v["task"], look));
+            return Ok(0);
+        }
+        "wait" => return waited(id, a.count("timeout")?.map(Duration::from_secs)),
+        "diff" => {
+            let n = a.words.get(1).map(|_| a.n(1)).transpose()?;
+            let v = server.ask("goal-diff", json!({"id":id,"n":n}))?;
+            let cut = if v["clipped"] == true {
+                "\nThis change is too long to show in full.\n"
+            } else {
+                ""
+            };
+            say(&v, &|| match s(&v, "diff") {
+                d if d.trim().is_empty() => "No changes.\n".into(),
+                d => format!("{}\n\n{}\n{cut}", s(&v, "stat").trim_end(), d.trim_end()),
+            });
+            return Ok(0);
+        }
+        "add" => {
+            let after = a.get("after").unwrap_or("").split([',', ' ']);
+            let after = after.filter(|n| !n.is_empty()).map(number);
+            let after = after.collect::<Result<Vec<_>>>()?;
+            let data = json!({"title":a.words[1],"brief":brief()?,"after":after,
+                "suggested":agent.is_some()});
+            let v = act("add-task", data)?;
+            let note = if agent.is_some() {
+                " It waits for the human to approve it."
+            } else {
+                ""
+            };
+            let text = format!("Added #{}.{note}", int(&v, "n"));
+            (v, text)
+        }
+        "answer" => {
+            // The same tasks as the card in the inbox.
+            let v = act(
+                "answer",
+                json!({"n":a.n(1)?,"answer":a.words[2],"all":true}),
+            )?;
+            let text = format!("Answered {}.", plural(int(&v, "done"), "task"));
+            (v, text)
+        }
+        "approve" => (act("approve-plan", json!({}))?, "Approved.".into()),
+        "retry" => {
+            let ns = match a.words.get(1) {
+                Some(_) => vec![a.n(1)?],
+                None => {
+                    let v = detail()?;
+                    let failed = list(&v["tasks"]).filter(|t| t["state"] == "failed");
+                    failed.map(|t| int(t, "n")).collect()
+                }
+            };
+            if ns.is_empty() {
+                return Err("No task failed.".into());
+            }
+            let v = act("retry", json!({"ns":ns}))?;
+            let text = format!("{} will be tried again.", plural(int(&v, "done"), "task"));
+            (v, text)
+        }
+        "cancel" => (act("cancel", json!({"n":a.n(1)?}))?, "Cancelled.".into()),
+        "pause" | "resume" | "done" => {
+            let (state, text) = match a.command.as_str() {
+                "pause" => ("paused", "Paused. Agents that run finish their task."),
+                "resume" => ("active", "Active."),
+                _ => ("done", "Done."),
+            };
+            (act("state", json!({"state":state}))?, text.into())
+        }
+        "merge" => {
+            let v = detail()?;
+            let g = &v["goal"];
+            let base = s(g, "base");
+            if !a.has("yes") {
+                if !io::stdin().is_terminal() {
+                    return Err("Add --yes to merge without being asked.".into());
+                }
+                let title = s(g, "title");
+                eprint!(
+                    "Merge “{title}” into the branch {base} in {}? [y/N] ",
+                    s(g, "cwd")
+                );
+                let mut answer = String::new();
+                let _ = io::stdin().read_line(&mut answer);
+                if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+                    return Err("Nothing was merged.".into());
+                }
+            }
+            (act("merge", json!({}))?, format!("Merged into {base}."))
+        }
+        other => return Err(format!("There is no “{other}”.")),
+    };
+    say(&v, &|| format!("{text}\n"));
+    Ok(0)
+}
+/// `tyrant goal ...`. `args` is what follows, and `dir` the data directory unless they name another.
+pub fn main(dir: &Path, args: Vec<String>) -> ! {
+    let code = parse(args).and_then(|a| {
+        let dir = a.get("data-dir").map_or(dir.into(), PathBuf::from);
+        let env = |name: &str| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+        run(&a, &dir, caller(env, a.has("agent")))
+    });
+    exit(code.unwrap_or_else(|e| {
+        eprintln!("{e}");
+        1
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn args(line: &[&str]) -> Result<Args> {
+        parse(line.iter().map(|s| s.to_string()))
+    }
+    fn error(line: &[&str]) -> String {
+        args(line).unwrap_err()
+    }
+    #[test]
+    fn options_stand_anywhere() {
+        let a = args(&[
+            "--json",
+            "new",
+            "Ship it",
+            "--task",
+            "--odd",
+            "--task=b=c",
+            "--edit",
+        ])
+        .unwrap();
+        assert_eq!(
+            (a.command.as_str(), a.words.as_slice()),
+            ("new", &["Ship it".to_owned()][..])
+        );
+        assert_eq!(a.all("task"), ["--odd", "b=c"]);
+        assert!(a.has("json") && a.has("edit") && !a.has("plan"));
+        let a = args(&["answer", "ab", "#3", "--", "--no"]).unwrap();
+        assert_eq!((a.n(1).unwrap(), a.words[2].as_str()), (3, "--no"));
+        let a = args(&["list", "--data-dir", "/x"]).unwrap();
+        assert_eq!(a.get("data-dir"), Some("/x"));
+        for line in [
+            &[][..],
+            &["--help"],
+            &["new", "-h"],
+            &["merge", "--help"],
+            &["help"],
+        ] {
+            assert_eq!(args(line).unwrap().command, "help")
+        }
+    }
+    #[test]
+    fn wrong_arguments_say_why() {
+        assert_eq!(error(&["new"]), "Usage: tyrant goal new TITLE [options]");
+        assert_eq!(
+            error(&["new", "a", "b"]),
+            "Usage: tyrant goal new TITLE [options]"
+        );
+        assert_eq!(
+            error(&["answer", "a", "1", "two", "words"]),
+            "Usage: tyrant goal answer ID N TEXT"
+        );
+        assert_eq!(error(&["inbox", "x"]), "Usage: tyrant goal inbox");
+        assert_eq!(error(&["new", "a", "--task"]), "--task needs a value.");
+        assert_eq!(error(&["list", "--edit"]), "“list” has no option --edit.");
+        assert_eq!(error(&["list", "--all=1"]), "--all takes no value.");
+        assert!(error(&["lst"]).starts_with("There is no “lst”."));
+        assert!(error(&["list", "-x"]).starts_with("Unknown option -x."));
+        for n in ["0", "-1", "x", ""] {
+            assert!(number(n).is_err(), "{n}")
+        }
+        assert!(
+            args(&["wait", "a", "--timeout", "soon"])
+                .unwrap()
+                .count("timeout")
+                .is_err()
+        );
+    }
+    #[test]
+    fn agents_are_told_from_the_human() {
+        let from = |set: &[(&str, &str)], told| {
+            let find = |name: &str| {
+                set.iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| v.to_string())
+            };
+            caller(find, told)
+        };
+        assert_eq!(from(&[], false), None);
+        assert_eq!(
+            from(&[("CLAUDE_CONFIG_DIR", "/x"), ("CODEX_HOME", "/y")], false),
+            None
+        );
+        assert_eq!(from(&[], true).unwrap(), "An agent");
+        assert_eq!(from(&[("TYRANT_RUN", "a-1-1")], false).unwrap(), "An agent");
+        assert_eq!(from(&[("CLAUDECODE", "1")], false).unwrap(), "Claude Code");
+        assert_eq!(from(&[("CLAUDECODE", "")], false).unwrap(), "Claude Code");
+        let claude = [("CLAUDECODE", "1"), ("CLAUDE_CODE_SESSION_ID", "s1")];
+        assert_eq!(from(&claude, true).unwrap(), "Claude Code session s1");
+        assert_eq!(
+            from(&[("CODEX_SANDBOX", "seatbelt")], false).unwrap(),
+            "Codex"
+        );
+        let codex = [("CODEX_THREAD_ID", "é".repeat(90))];
+        let name = caller(
+            |n| codex.iter().find(|(k, _)| *k == n).map(|(_, v)| v.clone()),
+            false,
+        );
+        assert_eq!(name.unwrap().chars().count(), 80);
+    }
+    #[test]
+    fn agents_by_name() {
+        let make = |claude, profile: Option<&str>, machine: &str, model: &str| Named {
+            claude,
+            profile: profile.map(Into::into),
+            machine: machine.into(),
+            model: model.into(),
+        };
+        for (text, want) in [
+            ("claude", make(true, None, "", "")),
+            ("codex", make(false, None, "", "")),
+            ("claude:work", make(true, Some("work"), "", "")),
+            (
+                "claude:work@mill=opus",
+                make(true, Some("work"), "mill", "opus"),
+            ),
+            (
+                "codex@me@mill=a@b:c=d",
+                make(false, None, "me@mill", "a@b:c=d"),
+            ),
+            ("claude=eu.opus:1", make(true, None, "", "eu.opus:1")),
+        ] {
+            assert_eq!(named(text).unwrap(), want, "{text}")
+        }
+        for text in [
+            "",
+            "gemini",
+            "Codex",
+            "claude:",
+            "codex@",
+            "codex=",
+            "claude:@mill",
+            "codex:work",
+        ] {
+            assert!(named(text).is_err(), "{text}")
+        }
+        let settings = json!({"profiles":["","/h/.claude-work","/x/work"]});
+        let machines = json!([{"name":"mill","profiles":[{"path":"","name":"default"},{"path":"/m/.claude-own","name":"own"}]}]);
+        let find = |text: &str| runner(&named(text).unwrap(), &settings, &machines);
+        assert_eq!(find("claude:default").unwrap()["profile"], "");
+        assert!(find("claude:work").unwrap_err().contains("Several"));
+        assert_eq!(find("claude:/x/work").unwrap()["profile"], "/x/work");
+        assert_eq!(
+            find("claude:own@mill=opus").unwrap(),
+            json!({"agent":"Claude Code","profile":"/m/.claude-own","machine":"mill","model":"opus"})
+        );
+        assert!(
+            find("claude:own")
+                .unwrap_err()
+                .ends_with("only: default, work, work.")
+        );
+        assert!(find("claude:own@barn").unwrap_err().contains("barn"));
+    }
+    #[test]
+    fn a_new_goal_has_the_defaults_of_the_dialog() {
+        let settings = json!({"profiles":["","/h/.claude-work"]});
+        let make = |line: &[&str]| {
+            let line: Vec<_> = ["new", "Ship"].iter().chain(line).copied().collect();
+            new_goal(
+                &args(&line).unwrap(),
+                "B",
+                Path::new("/w"),
+                &settings,
+                &Value::Null,
+            )
+        };
+        assert_eq!(
+            make(&[]).unwrap(),
+            json!({"title":"Ship","brief":"B","cwd":"/w","write":false,"review":true,"maxAgents":4,
+                "runners":[{"agent":"Codex"},{"agent":"Claude Code","profile":""},{"agent":"Claude Code","profile":"/h/.claude-work"}],
+                "check":"","commands":[],"decide":"ask","follow":"ask","approve":"ask","budget":200,
+                "plan":true,"tasks":[]})
+        );
+        let v = make(&[
+            "--with",
+            "codex",
+            "--task",
+            "One\nAll of it",
+            "--mode",
+            "start",
+            "--allow",
+            "a",
+            "--allow",
+            "b",
+        ])
+        .unwrap();
+        assert_eq!((&v["review"], &v["plan"]), (&json!(false), &json!(false)));
+        assert_eq!(v["tasks"], json!([{"title":"One","brief":"All of it"}]));
+        assert_eq!(v["commands"], json!(["a", "b"]));
+        assert_eq!(
+            [&v["decide"], &v["follow"], &v["approve"]],
+            ["ask", "run", "auto"]
+        );
+        let v = make(&[
+            "--with",
+            "codex",
+            "--review",
+            "--plan",
+            "--task",
+            &"x".repeat(200),
+            "--mode=decide",
+        ])
+        .unwrap();
+        assert_eq!(
+            (&v["review"], &v["plan"], &v["decide"]),
+            (&json!(true), &json!(true), &json!("decide"))
+        );
+        assert_eq!(
+            v["tasks"][0]["title"].as_str().unwrap().chars().count(),
+            160
+        );
+        assert_eq!(v["tasks"][0]["brief"], "x".repeat(200));
+        assert_eq!(make(&["--no-review"]).unwrap()["review"], false);
+        for bad in [
+            &["--mode", "x"][..],
+            &["--review", "--no-review"],
+            &["--agents", "x"],
+            &["--limit", "-1"],
+            &["--with", "x"],
+        ] {
+            assert!(make(bad).is_err(), "{bad:?}")
+        }
+    }
+    #[test]
+    fn an_id_may_be_short() {
+        let find =
+            |start: &str| full_id(start, ["abc1", "abd2", "ab"].iter().map(|s| s.to_string()));
+        assert_eq!(find("abc").unwrap(), "abc1");
+        assert_eq!(find("ab").unwrap(), "ab");
+        assert_eq!(find("a").unwrap_err(), "a could be abc1 or abd2 or ab.");
+        assert!(find("x").is_err() && find("").is_err());
+    }
+    #[test]
+    fn waiting_ends_for_a_reason() {
+        let end = |state: &str, finished: bool, counts: Value| {
+            verdict(&json!({"state":state,"finished":finished,"counts":counts}))
+                .map(|(code, _)| code)
+        };
+        assert_eq!(end("active", true, json!({"done":1})), Some(0));
+        assert_eq!(end("done", false, json!({"failed":1})), Some(0));
+        assert_eq!(end("suggested", false, json!({"todo":1})), Some(2));
+        for key in ["asking", "failed", "proposed"] {
+            assert_eq!(
+                end("active", false, json!({key:1,"running":1})),
+                Some(2),
+                "{key}"
+            )
+        }
+        assert_eq!(end("active", false, json!({"todo":1})), None);
+        assert_eq!(end("active", false, json!({"checking":1})), None);
+        assert_eq!(end("paused", false, json!({"todo":1,"running":1})), None);
+        assert_eq!(end("paused", false, json!({"todo":1})), Some(2));
+        assert_eq!(end("active", false, json!({"cancelled":1})), Some(2));
+    }
+    #[test]
+    fn agents_cannot_control_the_terminal() {
+        assert_eq!(
+            s(&json!({"a":"x\u{1b}[2Jy\r\n\tz\u{9b}"}), "a"),
+            "x[2Jy\n\tz"
+        );
+        assert_eq!(short("a  b\nc", 9), "a b c");
+        assert_eq!(short("éééé", 3), "éé…");
+        assert_eq!(
+            table(&[
+                vec!["é".into(), "b".into()],
+                vec!["ccc".into(), String::new()]
+            ]),
+            "é    b\nccc\n"
+        );
+    }
+    #[test]
+    fn the_text_for_agents_is_short() {
+        assert!(AGENTS.lines().count() <= 40);
+        for word in [
+            "goal new",
+            "goal wait",
+            "goal show",
+            "goal task",
+            "exits with 2",
+        ] {
+            assert!(AGENTS.contains(word), "{word}")
+        }
+    }
+}

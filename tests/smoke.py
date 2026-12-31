@@ -143,7 +143,7 @@ elif tool=='claude':
    sys.exit(1)
   sid=args[args.index('--session-id')+1]
   assert args[:9]==['-p','--output-format','stream-json','--verbose','--permission-mode','acceptEdits' if WRITE in prompt else 'plan','--permission-prompts','none','--session-id'],args
-  with (Path.home()/'argv').open('a') as f:f.write(json.dumps(dict(cwd=os.getcwd(),args=args[10:]))+'\n')
+  with (Path.home()/'argv').open('a') as f:f.write(json.dumps(dict(cwd=os.getcwd(),args=args[10:],run=os.environ.get('TYRANT_RUN')))+'\n')
   log=Path(os.environ.get('CLAUDE_CONFIG_DIR',Path.home()/'.claude'))/'projects/goals'/(sid+'.jsonl')
   log.parent.mkdir(parents=True,exist_ok=True)
   def record(role,text):
@@ -1262,6 +1262,131 @@ def crowd(root,data):
         assert max(took)<300,took
         print(f'Inbox: 500 questions on 5 cards, overview in {max(took):.1f} ms')
 
+def command(root,*args,code=0,cwd=None,stdin='',**env):
+    """`tyrant goal` as the human types it. What an agent has in its environment is in `env`."""
+    p=subprocess.run([str(BIN),'goal',*args],cwd=cwd or root/'workspace',env=dict(HOME=str(root),PATH=str(root),**env),input=stdin,capture_output=True,text=True,timeout=60)
+    assert p.returncode==code and '\x1b' not in p.stdout,(args,p.returncode,p.stdout,p.stderr)
+    return (p.stderr if code==1 else p.stdout).strip()
+def cli(root,data):
+    """Goals from a terminal, by the human and by agents."""
+    tyrant=lambda *args,**options:command(root,*args,**options)
+    down='Tyrant is not running. Start it with: tyrant serve'
+    human="Only the human can do this. It is waiting in Tyrant's inbox."
+    file=data/'server.json'
+    top=repository(root,'site')
+    folders=[root/'workspace'/n for n in ('old','new')]
+    for f in folders:f.mkdir()
+    # The newest one is outside of the workspace, and one is gone.
+    for i,(f,day) in enumerate([(folders[0],'2026-11-01'),(folders[1],'2026-11-03'),(folders[0],'2026-11-02'),(root/'workspace/gone','2026-11-04'),(root,'2026-11-05')]):
+        id_=f'44444444-4444-4444-8444-44444444444{i}'
+        rows=[dict(type='session_meta',payload=dict(id=id_,cwd=str(f))),dict(type='response_item',payload=dict(type='message',role='user',content='Look around'))]
+        (root/'.codex/sessions'/f'rollout-{id_}.jsonl').write_text(''.join(json.dumps(dict(r,timestamp=day+'T10:00:00Z'))+'\n' for r in rows))
+    assert tyrant('list',code=1)==down
+    assert 'tyrant goal new TITLE' in tyrant() and len(tyrant('help-agent').splitlines())<=40
+    # A file that was left behind by a server that was killed.
+    data.mkdir()
+    file.write_text(json.dumps(dict(url='http://127.0.0.1:9',token='x',pid=1)))
+    file.chmod(0o644)
+    assert tyrant('list',code=1)==down
+    with served(root,'--max-agents','64'):
+        told=json.loads(file.read_text())
+        assert file.stat().st_mode&0o777==0o600 and told['url']==base and told['token']==token and alive(told['pid']) and not (data/'server.json.tmp').exists()
+        until(lambda:api('folders')['folders']==[str(f.resolve()) for f in reversed(folders)])
+        assert tyrant('list')=='No goals.' and tyrant('inbox')=='Nothing needs you.'
+        # Everything about one goal, in a copy of the repository per task.
+        big='x'*14000
+        out=tyrant('new','Ship it','--edit','--check','test -d app','--brief','-','--task','First\n[fake:write:a.txt:hello]','--task',f'Second\n[fake:write:b.txt:{big}]','--task',f'Third\n[fake:write:c.txt:{big}]','--task',f'Fourth\n[fake:write:d.txt:{big}]','--no-review','--wait',cwd=top,stdin='Do it well')
+        g=out.split()[0]
+        assert out.splitlines()[0]==f'{g}  {base}/#/goal/{g}' and 'Finished.' in out and 'Done (4)' in out and '4 of 4 done' in out
+        v=api('goal',id=g)['goal']
+        assert (v['brief'],v['cwd'],v['isolate'],v['review'],v['state'],v['maxAgents'],v['budget'],len(v['runners']))==('Do it well',str(top.resolve()),True,False,'active',4,200,3)
+        assert 'a.txt' not in tyrant('show',g[:5]) and '#1  First: Finished: First' in tyrant('show',g[:5])
+        out=tyrant('task',g,'1')
+        assert out.startswith('#1 First\nwork · done · ') and 'Brief\n[fake:write:a.txt:hello]' in out and 'Result\nFinished: First' in out
+        assert '+hello' in tyrant('diff',g,'1') and 'b.txt' not in tyrant('diff',g,'1')
+        # A long answer arrives whole.
+        assert big in tyrant('diff',g) and len(json.loads(tyrant('diff',g,'--json'))['diff'])>42000
+        assert tyrant('task',g,'9',code=1)=='Unknown task' and tyrant('show','zz',code=1).startswith('There is no goal zz.')
+        assert json.loads(tyrant('show',g,'--json'))['goal']['id']==g and json.loads(tyrant('list','--json'))['goals'][0]['id']==g
+        assert tyrant('merge',g,code=1)=='Add --yes to merge without being asked.' and not (top/'a.txt').exists()
+        assert 'tyrant goal merge '+g in tyrant('inbox')
+        assert tyrant('merge',g,'--yes')=='Merged into main.' and (top/'a.txt').read_text()=='hello\n'
+        assert tyrant('done',g)=='Done.' and tyrant('list')=='No goals.' and g in tyrant('list','--all')
+        # One answer for all that ask the same, as in the inbox.
+        g=json.loads(tyrant('new','Ask','--task','[fake:ask]','--task','[fake:ask]','--task','Fail\n[fake:fail]','--with','codex','--with','claude:second','--json'))['id']
+        assert api('goal',id=g)['goal']['runners'][1]['profile'].endswith('.claude-second') and api('goal',id=g)['goal']['review']
+        for word in ('pause','resume'):tyrant(word,g)
+        until(lambda:states(g)[:3]==['asking','asking','failed'])
+        out=tyrant('wait',g,code=2)
+        assert out.startswith('The human is needed.') and f'tyrant goal answer {g} N TEXT' in out and 'Which region?' in out
+        assert f'Question  {g} #1  Ask' in tyrant('inbox') and 'Asked by 2 tasks' in tyrant('inbox')
+        assert tyrant('add',g,'After it','--after','1,#2','--brief','Later')=='Added #4.' and tasks(g)[3]['after']==[1,2]
+        # An agent decides nothing, whichever it is.
+        for env in (dict(CLAUDECODE='1'),dict(CODEX_THREAD_ID=A),dict(CODEX_SANDBOX='seatbelt'),dict(TYRANT_RUN=g+'-1-1')):
+            for args in (['answer',g,'1','eu'],['approve',g],['retry',g],['cancel',g,'1'],['pause',g],['resume',g],['done',g],['merge',g,'--yes']):
+                assert tyrant(*args,code=1,**env)==human
+        # What an agent adds waits for the human. One that works on a task has its report for that.
+        assert tyrant('add',g,'By an agent',CLAUDECODE='1')=='Added #5. It waits for the human to approve it.' and states(g)[4]=='proposed'
+        assert tyrant('add',g,'From inside',code=1,TYRANT_RUN=g+'-1-1').startswith('Put more work under') and len(tasks(g))==5
+        assert tyrant('cancel',g,'5')=='Cancelled.'
+        assert tyrant('pause',g,'--agent',code=1)==human and api('goal',id=g)['goal']['state']=='active' and states(g)[:3]==['asking','asking','failed']
+        assert 'answer' not in tyrant('show',g,CLAUDECODE='1')
+        assert tyrant('answer',g,'2','eu')=='Answered 2 tasks.'
+        assert tyrant('cancel',g,'3')=='Cancelled.' and tyrant('retry',g,code=1)=='No task failed.'
+        assert tyrant('retry',g,'3')=='1 task will be tried again.' and tyrant('cancel',g,'3')=='Cancelled.'
+        tyrant('wait',g,'--timeout','30')
+        # A plan, and time that runs out.
+        g=tyrant('new','Plan','--brief','[fake:plan]','--cwd','..','--cwd','site').split()[0]
+        tyrant('wait',g,code=2)
+        assert tyrant('approve',g)=='Approved.'
+        tyrant('wait',g)
+        g=tyrant('new','Slow','--task','[fake:sleep:60]').split()[0]
+        assert tyrant('wait',g,'--timeout','1',code=3).startswith('Not finished after 1 seconds.')
+        assert '1 running' in tyrant('list')
+        for args in (['new','x','--cwd','/none'],['new','x','--with','gemini'],['new','x','--with','codex@barn'],['new','x','--agents','65'],['new','x','--cwd',str(root)]):tyrant(*args,code=1)
+        tyrant('cancel',g,'1')
+        # A worker reports what more there is to do. It can tell what it is by this.
+        assert tyrant('new','More',code=1,TYRANT_RUN=g+'-1-1')=='Put more work under "tasks" in your report instead.'
+        for run in map(json.loads,(root/'argv').read_text().splitlines()):assert re.fullmatch(r'[0-9a-f]{8}-\d+-\d+',run['run'])
+        # What an agent suggests waits for the human.
+        before=len(list((data/'runs').iterdir()))
+        out=tyrant('new','Port the tests','--brief','All of them','--edit','--mode','decide','--agents','9','--task','a','--task','b',CLAUDECODE='1',CLAUDE_CODE_SESSION_ID=A)
+        g=out.split()[0]
+        assert "Suggested. The human starts it in Tyrant's inbox." in out
+        i=card(g,'goal')
+        assert (i['title'],i['goalTitle'],i['text'],i['count'],i['write'],i['plan'],i['by'])==('An agent suggests a goal','Port the tests','All of them',2,True,False,'Claude Code session '+A)
+        v=api('goal',id=g)['goal']
+        assert (v['state'],v['decide'],v['follow'],v['approve'],v['maxAgents'])==('suggested','ask','ask','ask',4)
+        assert tyrant('wait',g,code=2,CLAUDECODE='1').startswith('The human has not started this goal yet.')
+        assert 'Suggested goal' in tyrant('inbox') and 'suggested' in tyrant('list')
+        time.sleep(1.2)
+        assert states(g)==['todo','todo'] and len(list((data/'runs').iterdir()))==before
+        assert tyrant('done',g,code=1)=='Start or discard this goal first.'
+        other=tyrant('new','Not this','--agent').split()[0]
+        assert card(other,'goal')['by']=='An agent'
+        goal(action='discard',id=other)
+        assert api('goal',400,id=other)['error']=='Unknown goal' and tyrant('show',other,code=1).startswith('There is no goal')
+        goal(action='state',id=g,state='active')
+        assert goal(400,action='discard',id=g)['error']=='Only a suggested goal can be discarded.'
+        settle(g,*['done']*4)
+        many=[tyrant('new',f'Idea {i}','--agent').split()[0] for i in range(20)]
+        assert tyrant('new','One more','--agent',code=1)=='20 suggested goals already wait for the human.'
+        for id_ in many:goal(action='discard',id=id_)
+        # A wait goes on after a restart of the server, which has another address then.
+        g=tyrant('new','Outlive','--task','[fake:sleep:4]','--with','codex').split()[0]
+        settle(g,'running')
+        waits=subprocess.Popen([str(BIN),'goal','wait',g],env=dict(HOME=str(root),PATH=str(root)),stdout=subprocess.PIPE,text=True)
+        time.sleep(.5)
+    # The file of a server that ended leads nowhere.
+    assert file.exists() and tyrant('list',code=1)==down
+    p=start(root,'--max-agents','64')
+    try:
+        assert 'Finished.' in waits.communicate(timeout=30)[0] and waits.returncode==0
+        assert json.loads(file.read_text())['pid']==p.pid
+        p.send_signal(signal.SIGINT)
+        assert p.wait(timeout=5)==-signal.SIGINT and tyrant('list',code=1)==down
+    finally:stop(p)
+
 def scale(root,data):
     """A thousand tasks, 64 at once."""
     with served(root,'--max-agents','64'):
@@ -1364,6 +1489,9 @@ def demo(port):
                 job('Store uploads outside the web root','Files now live in a private folder and are served through a signed link.'),
                 job('Reject files with a false extension','The content type is read from the file itself and must match the extension.'),
                 job('Limit uploads per user and hour','Adding a counter per user.',sleep=3000)],review=True)
+            # What an agent asked for, from a terminal.
+            add('Replace the date library','The date library is no longer maintained and is used in 41 files. Move them to the built-in functions, module by module, and compare the output before and after.',[
+                dict(title=t,brief='Keep the format of every date that users see.') for t in ('Replace it in the reports','Replace it in the calendar','Replace it in the exports','Remove the library')],suggested=True,by='Claude Code session 5b1f0c2e')
             # A large goal in full swing.
             parts='accounts alerts archive audit backup calendar cache comments contacts dashboards drafts editor exports filters forms gallery history imports inbox labels layouts maps metrics payments profiles queue reports search settings themes'.split()
             kinds='unit integration permission migration rendering keyboard error-handling pagination time-zone concurrency'.split()
@@ -1403,6 +1531,10 @@ def browser(width,part,*command):
         with served(root,'--max-agents','64',live=True):
             indexed()
             if part=='machines':guided(root)
+            if part=='all':
+                # A folder for the suggestions of the dialog.
+                (root/'workspace/lately').mkdir()
+                (root/'.codex/sessions'/f'rollout-{B[:-1]}3.jsonl').write_text(json.dumps(dict(type='session_meta',timestamp='2020-01-01T10:00:00Z',payload=dict(id=B[:-1]+'3',cwd=str(root/'workspace/lately'))))+'\n'+json.dumps(dict(type='response_item',timestamp='2020-01-01T10:00:00Z',payload=dict(type='message',role='user',content='Look at the invoices')))+'\n')
             seeds=json.dumps(dict(root=str(root)) if part=='machines' else matters(width) if part=='attention' else board(width,root/'.tyrant'))
             p=subprocess.Popen([*command,base,width,part],env=dict(os.environ,TYRANT_GOALS=seeds))
             try:
@@ -1441,7 +1573,7 @@ def leave(*_):
     sys.exit(1)
 
 # The longest first, so that none of them is left to run alone at the end.
-PARTS=dict(scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,basics=basics,failures=failures,reviews=reviews,restart=restart,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
+PARTS=dict(cli=cli,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,basics=basics,failures=failures,reviews=reviews,restart=restart,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
 def main():
     args=sys.argv[1:]
     if args[:1]==['demo']:return demo(int((args[1:] or [4318])[0]))

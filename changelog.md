@@ -4,6 +4,11 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2026-12-31
 
+- 21:21 `tyrant goal`: goals from a terminal (`src/cli.rs`). Agents can suggest goals
+  and tasks, which wait for the human; `help-agent` prints instructions for them.
+- 21:21 Command: machines and accounts fold into one line that shows only problems;
+  goals keep their place; filter, example goal, Duplicate, shorter New goal
+  dialog that remembers the last choices.
 - 20:46 Equal questions and failures share one inbox card; answers are reused; goals
   can start plans and follow-ups or decide by themselves, with a task budget and
   a list of assumptions; browser notifications; Claude limits are also learned

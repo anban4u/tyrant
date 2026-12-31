@@ -82,6 +82,24 @@ pub fn clip(s: &str, limit: usize) -> String {
     }
     format!("{}…", &s[..s.floor_char_boundary(limit)])
 }
+/// The time of a message in ms: agents write either that or an ISO date in UTC. 0 if it is neither.
+pub fn moment(at: &str) -> i64 {
+    if let Ok(ms) = at.parse() {
+        return ms;
+    }
+    let part = |range: std::ops::Range<usize>| at.get(range).and_then(|s| s.parse::<i64>().ok());
+    let read = || {
+        let (y, m, d) = (part(0..4)?, part(5..7)?, part(8..10)?);
+        // Days since 1970, in years that begin in March.
+        let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
+        let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 719_469;
+        let time = part(11..13).unwrap_or(0) * 3600
+            + part(14..16).unwrap_or(0) * 60
+            + part(17..19).unwrap_or(0);
+        Some((days * 86400 + time) * 1000)
+    };
+    read().unwrap_or(0)
+}
 impl Session {
     pub fn new(agent: &str, id: &str) -> Self {
         Self {
@@ -230,6 +248,14 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn both_kinds_of_time() {
+        assert_eq!(moment("1970-01-01T00:00:01Z"), 1000);
+        assert_eq!(moment("2024-02-29T12:30:05.123Z"), 1_709_209_805_000);
+        assert_eq!(moment("2026-12-31"), 1_798_675_200_000);
+        assert_eq!(moment("1709209805000"), 1_709_209_805_000);
+        assert_eq!((moment(""), moment("yesterday")), (0, 0));
+    }
     #[test]
     fn organization_is_durable() {
         let dir = std::env::temp_dir().join(format!(

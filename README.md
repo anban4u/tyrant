@@ -133,6 +133,26 @@ account (Codex, or one Claude Code profile) as a budget:
 - Command shows what is left on each account and when it resets. "Try now"
   puts an account back to work early.
 
+## From a terminal, and from other agents
+
+While `tyrant serve` runs, `tyrant goal` does the same from a shell:
+
+```sh
+tyrant goal new "Port the tests to the new runner" --edit --check "cargo test"
+tyrant goal inbox          # everything that waits for you
+tyrant goal wait ID        # exits with 0 finished, 2 needs you, 3 timeout
+tyrant goal --help
+```
+
+Your agents can use it too. `tyrant goal help-agent` prints a short text for your
+`CLAUDE.md` or `AGENTS.md`, so that an agent in any terminal can hand large work
+to Tyrant and pick up the result.
+
+What an agent hands over is a **suggestion**: it waits in your inbox and nothing
+runs until you press Start. The command refuses to let agents answer, approve,
+retry, cancel or merge. This prevents mistakes; it is not a security boundary,
+because any program you run could call Tyrant's local API.
+
 ## Browsing sessions
 
 ![The Sessions page (test data)](docs/screenshot.png)
@@ -172,6 +192,7 @@ goals and the output of their agents) live in `~/.tyrant`.
 tyrant [serve] [--port 4317] [--data-dir DIR] [--workspace DIR] [--read-only]
               [--rex] [--peer SSH_ALIAS] [--no-live] [--max-agents N]
               [--reserve PERCENT]
+tyrant goal           Create, watch and answer goals. See tyrant goal --help
 tyrant check          Count local conversations without printing their contents
 tyrant snapshot       Write local session history to stdout for a trusted SSH peer
 tyrant claude-usage   Read a Claude status-line event on stdin and store just its limits
@@ -277,6 +298,9 @@ conversations, read-only. This is separate from running agents there.
   version it was issued against. A stale or repeated request is rejected.
 - **Approvals are explicit.** Agent requests Tyrant does not understand are
   declined. Approvals are shown with their directory and exact command.
+- **A token file for the command line.** `~/.tyrant/server.json` lets `tyrant
+  goal` reach the server. Only your user can read it, and its token is useless
+  once that server has ended.
 - **No credential files.** Account details come from the CLIs' own commands
   (`codex app-server`, `claude auth status`).
 
@@ -322,6 +346,7 @@ python3 tests/smoke.py node tests/browser.cjs
 | `src/worker.rs` | Runs goal agents and decides what starts next |
 | `src/machine.rs`, `src/host.rs` | Agents on other machines: this side and the far side |
 | `src/tree.rs` | Git worktrees, landing and merging |
+| `src/cli.rs` | `tyrant goal` |
 | `src/web.rs` | HTTP API and embedded page |
 | `web/` | The dashboard: plain HTML, CSS and JavaScript, no build step |
 | `scripts/` | Claude status-line wrapper |

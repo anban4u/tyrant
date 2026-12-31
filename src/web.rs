@@ -2,7 +2,7 @@ use crate::{
     agents::{self, Jobs},
     connect,
     goals::{self, Decided, Edit, Goal, NewTask, Runner, Which},
-    library::{Library, Organization, Session},
+    library::{self, Library, Organization, Session},
     tree::Stat,
 };
 use serde_json::{Value, json};
@@ -353,6 +353,11 @@ impl App {
                 let found = self.folder(&b).ok().and_then(|f| crate::tree::probe(&f));
                 Ok(json!({"repository":found.is_some()}))
             }
+            "/api/folders" => Ok(json!({"folders":self.folders()?})),
+            // What `tyrant goal` needs to know before it can ask for anything.
+            "/api/settings" => {
+                Ok(json!({"root":self.root,"profiles":self.profiles,"readOnly":self.read_only}))
+            }
             "/api/goal" => {
                 let mut v = self.goals.detail(id).map_err(|e| e.to_string())?;
                 for t in v["tasks"].as_array_mut().into_iter().flatten() {
@@ -508,6 +513,37 @@ impl App {
         }
         Ok(cwd)
     }
+    /// Where the human worked lately inside the workspace, newest first.
+    fn folders(&self) -> Result<Vec<PathBuf>, String> {
+        let workers = self.goals.sessions().map_err(|e| e.to_string())?;
+        let mut seen: HashMap<String, i64> = HashMap::new();
+        for s in self.lib.read().unwrap().sessions.values() {
+            if s.machine == "Local" && !s.cwd.is_empty() && !workers.contains_key(&s.native) {
+                let at = seen.entry(s.cwd.clone()).or_default();
+                *at = (*at).max(library::moment(&s.updated))
+            }
+        }
+        let mut all: Vec<_> = seen.into_iter().collect();
+        all.sort_by(|(a, x), (b, y)| y.cmp(x).then(a.cmp(b)));
+        let own = self.data_dir.canonicalize().map_err(|e| e.to_string())?;
+        let mut out: Vec<PathBuf> = vec![];
+        for (cwd, _) in all {
+            let Ok(path) = PathBuf::from(cwd).canonicalize() else {
+                continue;
+            };
+            if path.is_dir()
+                && path.starts_with(&self.root)
+                && !path.starts_with(&own)
+                && !out.contains(&path)
+            {
+                out.push(path);
+            }
+            if out.len() == 30 {
+                break;
+            }
+        }
+        Ok(out)
+    }
     fn runners(&self, v: &Value) -> Result<Vec<Runner>, String> {
         let list = v.as_array().filter(|a| !a.is_empty());
         list.ok_or("Choose at least one agent")?
@@ -596,6 +632,8 @@ impl App {
                     follow: e.follow.unwrap_or(false),
                     approve: e.approve.unwrap_or(false),
                     budget: e.budget.unwrap_or(200),
+                    suggested: flag(&b["suggested"])?.unwrap_or(false),
+                    by: text(&b["by"], 0, 80, "Use a name of up to 80 characters")?,
                     ..Default::default()
                 };
                 let tasks = match &b["tasks"] {
@@ -620,7 +658,7 @@ impl App {
                 }
                 let rule = text(&b["rule"], 0, 500, "Use a rule of up to 500 characters")?;
                 return store
-                    .add_task(id, &t, &rule)
+                    .add_task(id, &t, &rule, b["suggested"] == true)
                     .map(|n| json!({"n":n}))
                     .map_err(|e| e.to_string());
             }
@@ -653,6 +691,7 @@ impl App {
                 }
                 return Ok(if one { json!({"id":id}) } else { counted(&out) });
             }
+            "discard" => store.discard(id),
             "finish" => {
                 let ids: Vec<String> =
                     serde_json::from_value(b["ids"].clone()).map_err(|_| "Unknown goal")?;

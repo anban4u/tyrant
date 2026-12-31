@@ -85,6 +85,30 @@ const width = Number(process.argv[3]);
       assert.deepEqual(small, []);
     };
 
+    // Show the page what the server never said. `change` gets the overview.
+    const pretend = async (change) => {
+      await page.route('**/api/overview', async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({ response, json: change(await response.json()) });
+      });
+      await page.evaluate(() => window.eval('loadOverview')());
+    };
+    const honest = () => page.unroute('**/api/overview');
+    const suggest = (title, more = {}) =>
+      page.evaluate(
+        (data) => window.eval('goalAction')('create', data).then((v) => v.id),
+        {
+          title,
+          brief: 'Every test runs in parallel.\nNothing else changes.',
+          cwd: '.',
+          runners: [{ agent: 'Codex', profile: '', model: '' }],
+          suggested: true,
+          by: 'Claude Code session 7f3a',
+          ...more,
+        },
+      );
+    const more = () => click('#moreOptions summary');
+
     const finished = (count) =>
       page.waitForFunction(
         (count) => document.querySelectorAll('[data-key=done] .task').length === count,
@@ -97,6 +121,25 @@ const width = Number(process.argv[3]);
       await page.goto(process.argv[2] + '/#/command');
       await page.waitForSelector('#addMachine');
       assert.equal(await page.locator('.machine').count(), 0);
+      // Nothing is here yet, except a way to begin.
+      await pretend((v) => ({ ...v, accounts: [] }));
+      await page.waitForSelector('#hostsText:text-is("This computer")');
+      assert.ok(!(await page.locator('#hostsToggle').isVisible()));
+      assert.equal(await page.locator('#noGoals li').count(), 3);
+      await fitsIn('#command');
+      await targets('#command');
+      await shot('empty');
+      await honest();
+      await click('#tryExample');
+      assert.equal(await page.inputValue('#goalName'), 'Find what to improve first');
+      assert.match(await page.inputValue('#goalBrief'), /^Look through the projects .* with evidence\.$/);
+      assert.match(await page.inputValue('#goalFolder'), /\/workspace$/);
+      assert.ok((await page.isChecked('#startPlan')) && !(await page.isChecked('#goalWrite')));
+      assert.match(await page.innerText('#moreLine'), /^4 agents at once · no allowed commands · default models$/);
+      await click('#goalDialog [data-close]');
+      await click('#firstGoal');
+      assert.equal(await page.inputValue('#goalName'), '');
+      await click('#goalDialog [data-close]');
       await click('#addMachine');
       await targets('#machineDialog');
       await page.fill('#machineName', 'no alias');
@@ -108,6 +151,9 @@ const width = Number(process.argv[3]);
       await page.fill('#machineSlots', '6');
       await click('#saveMachine');
       await page.waitForSelector('#machineDialog', { state: 'hidden' });
+      await page.waitForSelector('#hostsText:text("2 machines")');
+      assert.equal(await page.locator('.machine').count(), 0);
+      await click('#hostsToggle');
       const loft = page.locator('.machine').filter({ hasText: 'loft' });
       await loft.locator('.pill:text-is("Connected")').waitFor();
       assert.match(await loft.innerText(), /0 of 6 slots/);
@@ -161,6 +207,7 @@ const width = Number(process.argv[3]);
       await page.fill('#machineName', 'barn');
       await click('#saveMachine');
       await loft.locator('.pill:text-is("Offline")').waitFor();
+      await page.waitForSelector('#hostsTrouble .pill:text-is("loft offline")');
       assert.match(await loft.innerText(), /(Connection refused|connection was lost) · just now/);
       await page.locator('.machine').filter({ hasText: 'barn' }).locator('.pill:text-is("Connected")').waitFor();
       await fitsIn('#command');
@@ -170,6 +217,13 @@ const width = Number(process.argv[3]);
       fs.unlinkSync(down);
       await click('#goalRows [href="#/goal/' + remote + '"]');
       await finished(2);
+      // A new goal begins with what the last one used.
+      await click('#newGoal');
+      assert.deepEqual(
+        await page.$$eval('#runnerRows input', (all) => all.filter((i) => i.checked).map((i) => i.dataset.machine)),
+        ['loft'],
+      );
+      await click('#goalDialog [data-close]');
       await click('.crumb a');
       // Slots, a pause and the end.
       await loft.locator('[data-do=slots]').click();
@@ -442,12 +496,99 @@ const width = Number(process.argv[3]);
     await page.setViewportSize({ width, height: width === 390 ? 2400 : 1500 });
     await shot('command');
     await page.setViewportSize(size);
+
+    // Machines and accounts are one line, with what is wrong.
+    assert.ok(!(await page.locator('#accountRows').isVisible()));
+    assert.match(await page.innerText('#hostsText'), /^This computer · 3 accounts$/);
+    assert.match(
+      await page.innerText('#hostsTrouble'),
+      /^Claude Code · second at its limit until (\w{3} )?\d\d:\d\d$/,
+    );
+    await page.locator('#accounts').scrollIntoViewIfNeeded();
+    await shot('quiet');
+    const at22 = await page.evaluate(() => {
+      const day = new Date();
+      day.setHours(22, 40, 0, 0);
+      return window.eval('clock')(day.getTime());
+    });
+    assert.equal(at22, '22:40');
+    await pretend((v) => ({
+      ...v,
+      accounts: v.accounts.map((a) => ({ ...a, hold: Date.now() + 9e6, usable: false })),
+      machines: [{ name: 'attic', state: 'offline', text: 'Gone', agents: [], profiles: [], slots: 4, running: 0 }],
+    }));
+    await page.waitForSelector('#hostsText:text-is("2 machines · 3 accounts")');
+    await page.waitForSelector('#hostsTrouble .pill:text-is("attic offline")');
+    await page.waitForSelector('#hostsTrouble :text-is("and 1 more")');
+    if (width >= 768) assert.ok((await page.locator('.hosts').boundingBox()).height < 40);
+    await fitsIn('#command');
+    await honest();
+
+    // Many goals: a filter, and the rest on demand.
+    const open = view.goals.filter((g) => g.state !== 'done').length;
+    await page.fill('#goalFilter', ' sCale 1');
+    await page.waitForSelector('#goalShown:text-is("11 of ' + open + '")');
+    assert.equal(await page.locator('.goalRow').count(), 11);
+    await page.fill('#goalFilter', 'nothing like it');
+    await page.waitForSelector('#goalShown:text-is("0 of ' + open + '")');
+    await page.fill('#goalFilter', '');
+    await page.locator('.goalRow').nth(open - 1).waitFor();
+    await pretend((v) => {
+      const [g] = v.goals;
+      return { ...v, goals: Array.from({ length: 70 }, (_, i) => ({ ...g, id: 'g' + i, title: 'Goal ' + i })) };
+    });
+    await click('#moreGoals:text-is("Show all 70")');
+    await page.locator('.goalRow').nth(69).waitFor();
+    assert.ok(!(await page.locator('#moreGoals').isVisible()));
+    await honest();
+    await pretend((v) => ({ ...v, goals: v.goals.slice(0, 12) }));
+    await page.waitForSelector('#goalFind', { state: 'hidden' });
+    await honest();
+    await page.evaluate(() => window.eval('loadOverview')());
+
+    // What an agent suggests waits in the inbox, and nowhere else.
+    const idea = await suggest('Speed up the tests ' + width, { write: true, plan: true });
+    await card('goal', idea).waitFor();
+    const said = await card('goal', idea).innerText();
+    for (const text of ['Speed up the tests', 'An agent suggests a goal', 'Every test runs', 'An agent plans the work · wants to edit files · from Claude Code session 7f3a'])
+      assert.ok(said.includes(text), said);
+    assert.equal(await page.locator('#goalRows [href="#/goal/' + idea + '"]').count(), 0);
+    await card('goal', idea).scrollIntoViewIfNeeded();
+    await shot('suggested');
+    await card('goal', idea).locator('[data-do=open]').click();
+    await page.waitForSelector('#goalHead .pill:text-is("Suggested")');
+    assert.equal(await page.locator('#goalHead :is([data-do=paused], [data-do=done])').count(), 0);
+    await fitsIn('#goalView');
+    await click('#goalHead [data-do=active]:text-is("Start")');
+    await page.waitForSelector('#goalHead .pill:text-is("Active")');
+    await finished(1);
+    await click('#goalHead [data-do=done]');
+    await page.waitForSelector('#goalHead [data-do=active]:text("Reopen")');
+    confirmed.length = 0;
+    for (const where of ['card', 'page']) {
+      const id = await suggest('Not this one');
+      await page.evaluate(() => window.eval('go')('#/command'));
+      const own = card('goal', id);
+      await own.waitFor();
+      if (where === 'card') await own.locator('[data-do=discard]').click();
+      else {
+        await own.locator('[data-do=open]').click();
+        await click('#goalHead [data-do=discard]');
+        await at('#/command');
+      }
+      await gone(own);
+    }
+    assert.deepEqual(confirmed, Array(2).fill('Discard the suggested goal “Not this one”?'));
+
     // A few finished goals have a card each.
     await page.evaluate((ids) => window.eval('goalAction')('finish', { ids }), scale);
     await gone(many);
     await card('finished', ids.finished).waitFor();
 
     // An account at its limit, and the goal that waits for it until the human says "try now".
+    await click('#hostsToggle:text-is("Show")');
+    await page.reload();
+    await page.waitForSelector('#hostsToggle[aria-expanded=true]:text-is("Hide")');
     const account = page.locator('.account').filter({ hasText: 'second' });
     assert.match(await account.locator('.pill').innerText(), /back in 2h/);
     assert.equal(await page.locator('.account').count(), 3);
@@ -463,6 +604,10 @@ const width = Number(process.argv[3]);
     await gone(account.locator('.pill'));
     await card('finished', waits).waitFor();
     assert.equal(await account.locator('button').count(), 0);
+    await click('#hostsToggle');
+    await page.waitForSelector('#accountRows', { state: 'hidden' });
+    await page.waitForSelector('#hostsTrouble', { state: width >= 768 ? 'attached' : 'hidden' });
+    assert.equal(await page.locator('#hostsTrouble .pill').count(), 0);
 
     // A list that is cut off says so.
     await page.route('**/api/overview', async (route) => {
@@ -548,6 +693,14 @@ const width = Number(process.argv[3]);
     await page.check('#goalWrite');
     assert.ok(await page.isChecked('#goalIsolate'));
     await page.fill('#goalName', 'Handle rate limits ' + width);
+    assert.ok(!(await page.locator('#goalCheck').isVisible()));
+    assert.equal(
+      await page.innerText('#moreLine'),
+      '4 agents at once · no check · no allowed commands · default models',
+    );
+    assert.ok(await page.locator('#moreLine').isVisible());
+    await more();
+    assert.ok(!(await page.locator('#moreLine').isVisible()));
     await page.fill('#goalCheck', 'test -f app/client.py');
     await page.fill('#goalCommands', 'cargo test\n\n npm run lint ');
     await page.uncheck('#goalReview');
@@ -556,6 +709,23 @@ const width = Number(process.argv[3]);
     await page.locator('#goalCommands').scrollIntoViewIfNeeded();
     await shot('isolate');
     await targets('#goalDialog');
+    // A field that is folded still says what is wrong with it.
+    await page.fill('#goalAgents', '');
+    await more();
+    await page.waitForSelector('#moreOptions:not([open])', { state: 'attached' });
+    await click('#saveGoal');
+    await page.waitForSelector('#moreOptions[open]');
+    await page.fill('#goalAgents', '5');
+    await page.fill('#modelRows input >> nth=0', 'fast');
+    await more();
+    assert.equal(
+      await page.innerText('#moreLine'),
+      '5 agents at once · check: test -f app/client.py · 2 allowed commands · fast',
+    );
+    await more();
+    await page.fill('#modelRows input >> nth=0', '');
+    await page.selectOption('#goalMode', 'run');
+    await page.fill('#goalBudget', '90');
     await click('#saveGoal');
     await page.waitForSelector('#goalError:text("not a Git repository")');
     assert.match(errors.join(), /^[^,]*status of 400[^,]*$/);
@@ -580,9 +750,18 @@ const width = Number(process.argv[3]);
     // A new goal with its own tasks, then its settings and one more task.
     await click('#newGoal');
     assert.ok(await page.isChecked('#goalReview'));
+    // What the last goal used is still set, except what belongs to that goal alone.
+    assert.deepEqual(
+      [await page.inputValue('#goalMode'), await page.inputValue('#goalBudget'), await page.inputValue('#goalCheck')],
+      ['run', '90', ''],
+    );
+    assert.equal(await page.innerText('#moreLine'), '5 agents at once · no allowed commands · default models');
+    await until(() => page.$$eval('#folders option', (all) => all.some((o) => o.value.endsWith('/workspace/lately'))));
+    await page.selectOption('#goalMode', 'ask');
     await page.fill('#goalName', 'Two steps ' + width);
     await page.fill('#goalBrief', 'Both tasks are done.');
     await page.uncheck('#goalReview');
+    await page.locator('#moreOptions').scrollIntoViewIfNeeded();
     await shot('newgoal');
     await targets('#goalDialog');
     const inside = await page.$eval('#goalDialog', (el) => el.scrollWidth <= el.clientWidth);
@@ -596,6 +775,7 @@ const width = Number(process.argv[3]);
     const made = new URL(page.url()).hash.split('/').at(-1);
     await finished(2);
     await click('#goalHead [data-do=settings]');
+    await more();
     await page.fill('#goalAgents', '2');
     await click('#saveGoal');
     await page.waitForSelector('#goalHead :text("of 2 allowed")');
@@ -629,6 +809,22 @@ const width = Number(process.argv[3]);
     await fitsIn('#goalView');
     await targets('#goalView');
     await shot('unmerged');
+    // A copy starts from everything the human set, and leaves no draft behind.
+    await click('#goalHead [data-do=duplicate]');
+    assert.equal(await page.innerText('#goalDialogTitle'), 'New goal');
+    assert.deepEqual(
+      [
+        ...(await Promise.all(['#goalName', '#goalTasks', '#goalCheck', '#goalCommands', '#goalMode', '#goalBudget', '#goalAgents'].map((id) => page.inputValue(id)))),
+        ...(await Promise.all(['#goalWrite', '#goalIsolate', '#goalReview', '#startTasks'].map((id) => page.isChecked(id)))),
+      ],
+      ['Handle rate limits ' + width, 'Describe the limits\nWait and try again\nTest the retries', 'test -f app/client.py', 'cargo test\nnpm run lint', 'run', '90', '5', true, true, false, true],
+    );
+    assert.match(await page.inputValue('#goalFolder'), /\/workspace\/client$/);
+    await shot('duplicate');
+    await click('#goalDialog [data-close]');
+    await click('#newGoal');
+    assert.equal(await page.inputValue('#goalName'), '');
+    await click('#goalDialog [data-close]');
     await click('#goalHead [data-do=settings]');
     assert.match(await page.innerText('#isolateFixed'), /own copy .* branch tyrant\//);
     assert.ok(!(await page.locator('#goalIsolate').isVisible()));

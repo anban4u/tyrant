@@ -168,6 +168,12 @@ operator manages; sessions are detail underneath it.
   one card and one action. An answer returns the tasks to the queue; the next
   worker sees the question and the answer. The same question later in the goal
   gets the same answer, at most twice per task.
+- **Agents may suggest, the human starts.** `tyrant goal` talks to the running
+  server, the only writer, through its HTTP API and `server.json` (mode 0600). A
+  caller with an agent's environment variables counts as an agent: its goals are
+  created as `suggested`, its added tasks as `proposed`, and decisions are
+  refused. A worker cannot use `new` or `add`; it has its report for that. This
+  is a guard rail, not a security boundary.
 - **Autonomy is a setting of the goal.** Three independent choices: approve
   plans, start follow-up tasks, settle open questions. In `decide` mode a worker
   is told to take the option that is easiest to undo and to report it as a note
@@ -233,14 +239,10 @@ Security Policy, no inline script or style, bodies capped at 64 KB.
 
 In rough order:
 
-1. **Command line.** `tyrant goal` to create, watch and answer goals from a
-   terminal, so that any agent can hand work to Tyrant.
-2. **A quieter Command page.** Machines and accounts in one line that opens on
-   demand, and shows by itself only what is wrong.
-3. **More agents** as workers: Gemini CLI and OpenCode in headless mode.
-4. **Durable interactive sessions.** A journal per managed session so a restart
+1. **More agents** as workers: Gemini CLI and OpenCode in headless mode.
+2. **Durable interactive sessions.** A journal per managed session so a restart
    can reattach to it.
-5. **Rex bindings.** Join a pane to a session only through a trusted runtime
+3. **Rex bindings.** Join a pane to a session only through a trusted runtime
    signal or an explicit user binding, re-verified on reconnect.
 
 ## Acceptance checks for the planned work

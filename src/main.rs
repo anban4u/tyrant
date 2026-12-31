@@ -1,4 +1,5 @@
 mod agents;
+mod cli;
 mod connect;
 mod goals;
 mod host;
@@ -22,6 +23,7 @@ const HELP: &str = "Tyrant · local session dashboard
   tyrant [serve] [--port 4317] [--data-dir DIR] [--workspace DIR] [--read-only]
                 [--rex] [--peer SSH_ALIAS] [--no-live] [--max-agents 8]
                 [--reserve 10]
+  tyrant goal ...    Create, watch and decide goals from a terminal. See: tyrant goal --help
   tyrant claude-usage  Read a Claude status-line event on stdin and store just its limits
   tyrant check       Count local conversations without printing their contents
   tyrant snapshot    Write local session history to stdout for a trusted SSH peer
@@ -50,6 +52,7 @@ fn main() -> Result<(), Error> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "serve" => (),
+            "goal" => cli::main(&dir, args.collect()),
             "snapshot" => mode = "snapshot",
             "claude-usage" => mode = "claude-usage",
             "check" => mode = "check",
@@ -167,6 +170,7 @@ fn main() -> Result<(), Error> {
         let (store, lib, data) = (goals.clone(), shared.clone(), dir.clone());
         thread::spawn(move || worker::watch_claude(&store, &data, &lib));
     }
+    let nonce = agents::random_id()?;
     let app = Arc::new(web::App {
         host: host.clone(),
         root,
@@ -175,15 +179,16 @@ fn main() -> Result<(), Error> {
         rex,
         lib: shared.clone(),
         jobs: Default::default(),
-        nonce: agents::random_id()?,
+        nonce: nonce.clone(),
         usage: Default::default(),
-        data_dir: dir,
+        data_dir: dir.clone(),
         goals,
         capacity,
         live,
         recent: Default::default(),
         changes: Default::default(),
     });
+    cli::announce(&dir, &host, &nonce)?;
     println!("Tyrant is listening at http://{host}/");
     println!("History stays local. Press Ctrl+C to stop.");
     for peer in peers {
