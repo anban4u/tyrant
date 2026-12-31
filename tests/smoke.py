@@ -232,6 +232,40 @@ def settle(id_,*want,seconds=30):
 def inbox(id_):
     return [i for i in api('overview')['inbox'] if i['goal']==id_]
 
+def scale():
+    """Start 20 goals of 50 tasks each. Returns their ids and a check that all tasks are done."""
+    many={create(f'Scale {i}',*['default']*50,maxAgents=16) for i in range(20)}
+    def finished():
+        v=api('overview')
+        assert len(v['inbox'])<=50 and v['running']<=64
+        finished.top=max(finished.top,v['running'])
+        return sum(g['counts']['done'] for g in v['goals'] if g['id'] in many)==1000
+    finished.top=0
+    return many,finished
+
+def board():
+    """Goals for the browser checks. Every width uses up its own set, so only the first is active."""
+    many,finished=scale()
+    sets={}
+    for width in (1360,768,390):
+        ids=dict(ask=create(f'Choose a region {width}','[fake:ask]'),
+            keys=create(f'Choose a second region {width}','[fake:ask]'),
+            plan=create(f'Plan a release {width}',plan=True,brief='[fake:plan]'),
+            failed=create(f'Repair the build {width}','[fake:fail]'),
+            finished=create(f'Tidy the docs {width}','one','two'))
+        for key,want in dict(ask=['asking'],keys=['asking'],plan=['done']+['proposed']*3,failed=['failed'],finished=['done']*2).items():
+            settle(ids[key],*want)
+        # A paused goal keeps a retried task waiting instead of failing it again.
+        goal(action='state',id=ids['failed'],state='paused')
+        if width!=1360:
+            for id_ in ids.values():goal(action='state',id=id_,state='done')
+        sets[width]=ids
+    show=create('Show every state','plain','[fake:ask]','[fake:fail]','[fake:sleep:900]')
+    goal(action='add-task',id=show,title='Wait for the region',brief='Needs the answer first.',after=[2])
+    settle(show,'done','asking','failed','running','todo')
+    until(finished,180)
+    return dict(sets=sets,show=show,scale=sorted(many))
+
 def stop(p):
     p.terminate()
     p.wait(timeout=5)
@@ -313,6 +347,10 @@ def goals():
             g=create('Fail','[fake:fail]')
             settle(g,'failed')
             assert tasks(g)[0]['attempts']==3 and [i['kind'] for i in inbox(g)]==['failed']
+            # Transcripts of the earlier attempts belong to the goal too.
+            used=[json.loads((data/'runs'/f'{g}-1-{i}'/'spec.json').read_text()) for i in (1,2,3)]
+            used={'Local:Claude Code:'+s['session'] for s in used if s['agent']=='Claude Code'}
+            assert used and until(lambda:used<={s['id'] for s in api('sessions')['sessions'] if s.get('goal')==g})
             goal(action='state',id=g,state='paused')
             goal(action='retry',id=g,n=1)
             assert (states(g),tasks(g)[0]['attempts'],inbox(g))==(['todo'],0,[])
@@ -363,6 +401,7 @@ def goals():
                 settle(g,'checking','running')
                 goal(action=action_,id=g,n=n)
                 assert states(g)==['done','cancelled'] and [i['kind'] for i in inbox(g)]==['finished']
+                assert goal(400,action='retry',id=g,n=2)['error']=='This review is no longer needed.'
                 code=data/'runs'/(g+'-2-1')/'exit'
                 assert until(lambda:code.exists() and code.read_text())=='-1'
             # Cancelling stops the worker's agent and ignores its result.
@@ -416,14 +455,7 @@ def goals():
             for row in api('overview')['goals']:goal(action='state',id=row['id'],state='done')
             # 8. A thousand tasks.
             begin=time.monotonic()
-            many={create(f'Scale {i}',*['default']*50,maxAgents=16) for i in range(20)}
-            top=0
-            def finished():
-                nonlocal top
-                v=api('overview')
-                assert len(v['inbox'])<=50 and v['running']<=64
-                top=max(top,v['running'])
-                return sum(g['counts']['done'] for g in v['goals'] if g['id'] in many)==1000
+            many,finished=scale()
             until(finished,180)
             took=time.monotonic()-begin
             at=time.monotonic()
@@ -432,7 +464,7 @@ def goals():
             rows=[g for g in v['goals'] if g['id'] in many]
             assert len(rows)==20 and all(g['total']==50 and g['counts']['done']==50 and sum(g['counts'].values())==50 for g in rows)
             assert ms<300,ms
-            print(f'Goals: 1,000 tasks in {took:.1f} s, up to {top} at once, overview in {ms:.1f} ms')
+            print(f'Goals: 1,000 tasks in {took:.1f} s, up to {finished.top} at once, overview in {ms:.1f} ms')
         finally:stop(p)
 
 def demo(port):
@@ -523,11 +555,12 @@ def main():
     with home() as root:
         payload=dict(session_id=A,rate_limits={'five_hour':{'used_percentage':38.5,'resets_at':1900777777}})
         subprocess.run([str(BIN),'claude-usage','--data-dir',str(root/'.tyrant')],input=json.dumps(payload),text=True,check=True)
-        p=start(root,live=True)
+        browser=len(sys.argv)>1
+        p=start(root,*(['--max-agents','64'] if browser else []),live=True)
         try:
             wait(lambda:len(api('sessions')['sessions'])==6)
-            if len(sys.argv)>1:
-                subprocess.run([*sys.argv[1:],base],check=True)
+            if browser:
+                subprocess.run([*sys.argv[1:],base],check=True,env=dict(os.environ,TYRANT_GOALS=json.dumps(board())))
                 return
             local='Local:Codex:'+A
             default='Local:Claude Code:'+A

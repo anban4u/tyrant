@@ -2,14 +2,18 @@
 
 <img src="docs/tyrant.svg" alt="Tyrant mascot: a pudgy cartoon king, grinning wickedly and pointing" width="150" align="right">
 
-One dashboard for all your AI coding agents. Tyrant is a single Rust binary that
-serves one page on your own machine and shows every Codex, Claude Code, Gemini
-CLI and OpenCode conversation on it, whichever terminal or app started it.
+Command many AI coding agents without watching any of them. Give Tyrant a goal;
+it splits the work into tasks, runs Codex and Claude Code agents on them, passes
+what they learn between them, and brings you only the decisions.
+
+It also shows every Codex, Claude Code, Gemini CLI and OpenCode conversation on
+your machine in one place, whichever terminal or app started it. It is a single
+Rust binary that serves one page to your own browser.
 
 It reads the history each agent already keeps. It does not copy transcripts into
 its own database, needs no account or server, and sends nothing off your machine.
 
-![The Tyrant dashboard, shown with test data](docs/screenshot.png)
+![The Command page: decisions on the left, goals on the right (test data)](docs/command.png)
 
 ## Quick start
 
@@ -32,7 +36,47 @@ build step.
 
 Stop it with Ctrl-C. Closing the browser tab stops nothing.
 
-## Using the dashboard
+## Goals: many agents, one outcome
+
+A **goal** is an outcome you want, with a brief and a board of tasks. You manage
+goals and decisions; Tyrant manages the agents.
+
+1. **Plan.** Give Tyrant your own tasks, or let an agent propose them. Proposed
+   tasks wait for your approval.
+2. **Run.** Tyrant starts one headless agent per ready task, mixing Codex and
+   Claude Code as you choose, up to the limit you set for the goal.
+3. **Coordinate.** Agents never talk to each other. Each one ends with a short
+   report, and Tyrant passes its result and notes to the tasks that need them.
+4. **Review.** Optionally, a second agent checks each finished task, preferring a
+   different one from the agent that did the work. Work that fails review goes
+   back with the feedback.
+5. **Decide.** Questions, plans, tasks that failed three times and finished goals
+   land in one inbox. Everything else stays out of your way.
+
+To start one, press **New goal** on the Command page. Say what done looks like,
+pick the folder and the agents, and choose whether to begin with a plan or with
+your own tasks.
+
+![A goal: its tasks by state, and what the agents are doing (test data)](docs/goal.png)
+
+| To do this | Do this |
+| --- | --- |
+| Clear your decisions quickly | On Command: J / K to move between cards, 1 to 9 to choose, Enter to type an answer |
+| Catch up after a break | Read the "Since you were last here" bar on Command |
+| See why a task failed, or what it found | Open the goal and click the task. "Open transcript" shows the whole conversation |
+| Slow down or stop | "Pause" starts no new agents and lets running ones finish. "Cancel task" stops one agent |
+| Change the limit, the agents or their permissions | "Settings" on the goal |
+| Find the agents' transcripts | Sessions, "Goal workers". They are kept out of your own session list |
+
+Agents are read-only unless you allow edits for that goal. Goals are saved in
+`~/.tyrant/tyrant.db`, and running agents carry on if Tyrant restarts.
+
+Each task is a real agent run and uses your plan's limits. Start with a low
+number of agents at once.
+
+## Browsing sessions
+
+![The Sessions page (test data)](docs/screenshot.png)
 
 | To do this | Do this |
 | --- | --- |
@@ -50,32 +94,6 @@ Stop it with Ctrl-C. Closing the browser tab stops nothing.
 Sessions started outside Tyrant are shown as "Observed": you can read, search
 and organize them. Tyrant only sends prompts to sessions it started itself, or
 to a Codex thread you name by its exact thread ID.
-
-## Goals: many agents, one outcome
-
-> The engine below is in place and tested. Its screens are being built; until
-> they land, goals are reachable only through the local HTTP API.
-
-A **goal** is an outcome you want, with a brief and a board of tasks. You manage
-goals and decisions; Tyrant manages the agents.
-
-1. **Plan.** Give Tyrant your own tasks, or let an agent propose them. Proposed
-   tasks wait for your approval.
-2. **Run.** Tyrant starts one headless agent per ready task, mixing Codex and
-   Claude Code as you choose, up to the limit you set for the goal.
-3. **Coordinate.** Agents never talk to each other. Each one ends with a short
-   report, and Tyrant passes its result and notes to the tasks that need them.
-4. **Review.** Optionally, a second agent checks each finished task, preferring a
-   different one from the agent that did the work. Work that fails review goes
-   back with the feedback.
-5. **Decide.** Questions, plans, tasks that failed three times and finished goals
-   land in one inbox. Everything else stays out of your way.
-
-Agents are read-only unless you allow edits for that goal. Goals are saved in
-`~/.tyrant/tyrant.db`, and running agents carry on if Tyrant restarts.
-
-Each task is a real agent run and uses your plan's limits. Start with a low
-number of agents at once.
 
 ## Where it looks
 

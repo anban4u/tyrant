@@ -92,7 +92,7 @@ textarea {
 }
 button,
 select,
-input:not([type='checkbox']) {
+input:not([type='checkbox'], [type='radio']) {
   min-height: max(34px, var(--hit));
 }
 button {
@@ -128,7 +128,9 @@ button:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible,
-summary:focus-visible {
+summary:focus-visible,
+a:focus-visible,
+.card:focus-visible {
   outline: 2px solid var(--blue);
   outline-offset: 2px;
 }
@@ -199,19 +201,24 @@ summary:focus-visible {
   border-radius: 50%;
   background: currentColor;
 }
-.tag.s0 {
+.tag.s0,
+.pill.s0 {
   background: #fff1d6;
 }
-.tag.s1 {
+.tag.s1,
+.pill.s1 {
   background: #e7eeff;
 }
-.tag.s2 {
+.tag.s2,
+.pill.s2 {
   background: #e3f4e8;
 }
-.tag.s3 {
+.tag.s3,
+.pill.s3 {
   background: #eef0f3;
 }
-.tag.s4 {
+.tag.s4,
+.pill.s4 {
   background: #fde8e4;
 }
 .s0 {
@@ -344,6 +351,27 @@ summary:focus-visible {
   font-size: 12px;
   color: var(--mute);
 }
+#modes {
+  display: flex;
+  gap: 4px;
+}
+#modes a {
+  display: inline-flex;
+  align-items: center;
+  height: max(36px, var(--hit));
+  padding: 0 12px;
+  border-radius: 8px;
+  color: var(--mute);
+  font-weight: 600;
+  text-decoration: none;
+}
+#modes a:hover {
+  background: var(--canvas);
+}
+#modes [aria-current] {
+  background: var(--active);
+  color: var(--text);
+}
 #connection::before {
   content: '';
   display: inline-block;
@@ -364,7 +392,7 @@ summary:focus-visible {
 }
 
 /* Zones */
-main {
+#library {
   flex: 1;
   min-height: 0;
   display: grid;
@@ -656,6 +684,10 @@ main {
   color: var(--navy);
   font-weight: 600;
 }
+.more {
+  display: block;
+  margin: 12px auto;
+}
 .empty {
   padding: 28px;
   text-align: center;
@@ -770,6 +802,24 @@ main {
   font-weight: 600;
 }
 #parent:hover {
+  text-decoration: underline;
+}
+.goalLink {
+  align-self: flex-start;
+  max-width: 100%;
+  min-height: var(--hit);
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--active);
+  color: var(--navy);
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  text-decoration: none;
+}
+.goalLink:hover {
   text-decoration: underline;
 }
 #parent:focus-visible {
@@ -1099,6 +1149,538 @@ summary.cap {
   font-size: 13px;
 }
 
+/* Goals: shared parts */
+#command,
+#goalView {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+  outline: none;
+}
+.panel {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: white;
+}
+.pill {
+  flex: none;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 11px;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.columns {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 24px;
+  padding: 20px;
+}
+.acts,
+.answer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.answer {
+  flex: 1 1 260px;
+  flex-wrap: nowrap;
+}
+.answer input {
+  flex: 1;
+  padding: 0 12px;
+  border-color: var(--line);
+}
+:is(#command, #goalView) :is(button, .answer input) {
+  min-height: max(36px, var(--hit));
+}
+:is(#command, #goalView) button:not(.primary, .taskHead, .quiet) {
+  padding: 0 14px;
+  border-color: var(--line);
+  font-weight: 600;
+}
+/* An answer can be long. */
+.option {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.option b {
+  margin-right: 6px;
+  color: var(--mute);
+  font-weight: 700;
+}
+.soft {
+  color: var(--mute);
+  overflow-wrap: anywhere;
+}
+.bar {
+  display: flex;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: #e9ecf1;
+}
+.bar .done {
+  background: #2e9e5b;
+}
+.bar .busy {
+  background: #3b6cf0;
+}
+.bar .wait {
+  background: #e39a1a;
+}
+.bar .bad {
+  background: #d24a3a;
+}
+.stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  font-size: 13px;
+  color: var(--mute);
+}
+.stats b {
+  font-weight: 600;
+  color: var(--text);
+}
+:is(#command, #goalView) .quiet {
+  min-height: var(--hit);
+  padding: 0 6px;
+  border-color: transparent;
+  background: none;
+  color: var(--blue);
+  font-size: 13px;
+}
+:is(#command, #goalView) .quiet:hover {
+  text-decoration: underline;
+}
+
+/* Command */
+#digest {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--tint);
+}
+#command #dismiss {
+  min-height: var(--hit);
+  margin-left: auto;
+}
+#needs,
+#goals {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+#needs {
+  flex: 5 1 420px;
+}
+#goals {
+  flex: 7 1 520px;
+}
+.columnHead {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  color: var(--mute);
+}
+.columnHead :is(h1, h2) {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.45;
+  letter-spacing: -0.2px;
+  color: var(--text);
+}
+.columnHead small {
+  margin-left: auto;
+}
+#slots {
+  font-size: 13px;
+}
+#inbox,
+#goalRows,
+#doneRows,
+#taskGroups {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+#inbox:empty,
+#goalRows:empty,
+#inboxNote:empty {
+  display: none;
+}
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+}
+.cardHead {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--mute);
+}
+.where {
+  min-width: 0;
+  line-height: 22px;
+  overflow-wrap: anywhere;
+}
+/* Vertical padding of inline text enlarges the target without moving the lines. */
+.where a,
+.crumb a {
+  padding: calc((var(--hit) - 14px) / 2) 0;
+}
+.where a {
+  color: inherit;
+  text-decoration: none;
+}
+.where a:hover {
+  color: var(--blue);
+  text-decoration: underline;
+}
+.where i,
+.crumb i {
+  margin: 0 4px;
+  font-style: normal;
+  color: #9aa2af;
+}
+.card .main {
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+.card .soft {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 6;
+  overflow: hidden;
+  white-space: pre-line;
+}
+.card code {
+  max-height: 200px;
+  overflow: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--canvas);
+}
+.card ol {
+  margin: 0;
+  padding-left: 20px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.calm {
+  padding: 40px 16px;
+  border: 1px dashed var(--edge);
+  border-radius: 10px;
+  text-align: center;
+  color: var(--mute);
+}
+.calm strong {
+  font-size: 15px;
+  color: var(--text);
+}
+.goalRow {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  color: var(--text);
+  text-decoration: none;
+}
+.goalRow:hover {
+  border-color: #b9c8f5;
+}
+.goalTop {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.goalTop strong {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.goalRow .stats {
+  flex-wrap: nowrap;
+}
+.goalRow .stats b,
+.last span:last-child {
+  flex: none;
+}
+.last {
+  min-width: 0;
+  display: flex;
+  white-space: nowrap;
+}
+#noGoals,
+#goalGone {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 18px;
+}
+#noGoals p {
+  color: var(--mute);
+}
+#goalGone {
+  margin: 20px;
+}
+#goalGone a {
+  min-height: var(--hit);
+  display: inline-flex;
+  align-items: center;
+}
+:is(#noGoals, #goalGone) strong {
+  font-size: 15px;
+}
+#doneToggle {
+  align-self: flex-start;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* One goal */
+#goalBody {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px;
+}
+#goalBody .columns {
+  gap: 20px;
+  padding: 0;
+}
+#goalHead {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+}
+#goalView a {
+  color: var(--blue);
+}
+.crumb {
+  font-size: 13px;
+  line-height: 1.45;
+}
+.goalTitle,
+.goalActs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.goalTitle h1 {
+  flex: 1 1 320px;
+  min-width: 0;
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.4px;
+  overflow-wrap: anywhere;
+}
+#goalView .pill {
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 10px;
+  font-weight: 600;
+}
+#goalHead .bar {
+  height: 10px;
+  border-radius: 5px;
+}
+#goalHead .stats {
+  gap: 6px 20px;
+  font-size: 14px;
+}
+#goalHead .stats b {
+  font-weight: 650;
+}
+#goalHead .stats .s0 {
+  font-weight: 600;
+}
+#briefText {
+  line-height: 1.5;
+  color: var(--mute);
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+#briefText.clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+#goalView #briefToggle {
+  margin: 0 0 -6px -6px;
+  font-size: 14px;
+  font-weight: 500;
+  text-decoration: underline;
+}
+#taskGroups {
+  flex: 7 1 520px;
+}
+#goalSide {
+  flex: 3 1 300px;
+  min-width: 0;
+  padding: 14px 16px;
+}
+.taskGroup {
+  overflow: hidden;
+}
+.taskGroup ul,
+#sideList {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.groupHead {
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  padding: 6px 14px;
+  font-size: 13px;
+  color: var(--mute);
+}
+.groupHead .cap {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+}
+.groupActs {
+  margin-left: auto;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.task {
+  border-top: 1px solid var(--line);
+  outline: none;
+}
+#goalView .taskHead {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font-weight: 400;
+  text-align: left;
+  white-space: normal;
+}
+#goalView .taskHead:hover {
+  background: #fafbfc;
+}
+.taskHead:focus-visible {
+  outline-offset: -2px;
+}
+.num {
+  flex: none;
+  width: 44px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--mute);
+  font-variant-numeric: tabular-nums;
+}
+.taskText {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.taskText strong {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--mute);
+}
+/* A decision needs the whole question. */
+.line.ask {
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+.taskChips {
+  flex: none;
+  max-width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.taskBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 14px 14px 70px;
+}
+.taskBody h4 {
+  margin: 0 0 2px;
+}
+#goalSide [role='tablist'] {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+#goalView #goalSide [role='tab'] {
+  border-color: transparent;
+}
+#goalView #goalSide [aria-selected='true'] {
+  background: var(--active);
+}
+#sideList li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.entryText {
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+/* The activity keeps its place next to a long list of tasks. */
+@media (min-width: 900px) {
+  #goalSide {
+    position: sticky;
+    top: 20px;
+    max-height: calc(100dvh - 100px);
+    overflow: auto;
+  }
+}
+
 /* Dialogs */
 dialog {
   width: min(460px, calc(100vw - 24px));
@@ -1110,6 +1692,14 @@ dialog {
   color: inherit;
   box-shadow: 0 12px 60px #171a1f33;
 }
+/* The buttons stay in view when the form is taller than the window. */
+dialog form > .actions {
+  position: sticky;
+  bottom: -22px;
+  margin-bottom: -22px;
+  padding: 12px 0 22px;
+  background: white;
+}
 dialog::backdrop {
   background: #171a1f59;
 }
@@ -1118,7 +1708,7 @@ dialog label {
   margin: 14px 0;
   font-weight: 600;
 }
-dialog label :is(input:not([type='checkbox']), select, textarea) {
+dialog label :is(input:not([type='checkbox'], [type='radio']), select, textarea) {
   display: block;
   width: 100%;
   margin-top: 5px;
@@ -1127,7 +1717,8 @@ dialog label :is(input:not([type='checkbox']), select, textarea) {
 dialog textarea {
   resize: vertical;
 }
-#writeField {
+#writeField,
+.check {
   min-height: var(--hit);
   display: flex;
   align-items: center;
@@ -1165,6 +1756,57 @@ dialog textarea {
   border-color: #b9c8f5;
   background: var(--active);
   color: var(--navy);
+}
+#goalDialog {
+  width: min(560px, calc(100vw - 24px));
+}
+fieldset {
+  min-width: 0;
+  margin: 14px 0;
+  padding: 0;
+  border: 0;
+}
+legend {
+  padding: 0;
+  font-weight: 600;
+}
+dialog .check {
+  margin: 4px 0;
+}
+.check input {
+  flex: none;
+}
+.runnerRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 12px;
+}
+.runnerRow .check {
+  flex: 1 1 190px;
+}
+.runnerRow > input {
+  flex: 1 1 200px;
+}
+#goalDialog .inline {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+dialog .inline > #goalAgents {
+  width: 90px;
+  margin: 0;
+}
+#goalRoot {
+  margin-top: -8px;
+}
+#writeHelp {
+  margin: 0 0 8px 24px;
+}
+:is(#goalDialog, #taskDialog) .actions {
+  margin-top: 20px;
+  justify-content: flex-end;
+  gap: 8px;
 }
 #organizer .actions {
   margin-top: 20px;
@@ -1222,7 +1864,16 @@ dialog textarea {
 }
 /* The filters become a sheet. */
 @media (max-width: 1099px) {
-  main {
+  #topbar {
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+  #search {
+    order: 1;
+    flex: 1 0 100%;
+    max-width: none;
+  }
+  #library {
     grid-template-columns: 320px minmax(0, 1fr);
   }
   #rail {
@@ -1250,13 +1901,17 @@ dialog textarea {
     display: none;
   }
 }
+@media (max-width: 767px) {
+  #keys {
+    display: none;
+  }
+}
 /* One pane at a time. */
 @media (max-width: 740px) {
   body {
     --hit: 40px;
   }
   #topbar {
-    flex-wrap: wrap;
     gap: 10px;
     padding: 10px 14px;
   }
@@ -1264,9 +1919,6 @@ dialog textarea {
     gap: 8px;
   }
   #search {
-    order: 1;
-    flex: 1 0 100%;
-    max-width: none;
     height: 40px;
   }
   #query {
@@ -1277,7 +1929,7 @@ dialog textarea {
   #connection:not(.fail) {
     display: none;
   }
-  main {
+  #library {
     grid-template-columns: minmax(0, 1fr);
   }
   #sessions {
@@ -1308,5 +1960,44 @@ dialog textarea {
   }
   #composer {
     padding: 12px 14px 14px;
+  }
+  .columns,
+  #goalBody {
+    padding: 14px;
+  }
+  #digest {
+    padding: 10px 14px;
+  }
+  .card,
+  .goalRow,
+  #goalHead,
+  #goalSide {
+    padding: 14px;
+  }
+  .goalRow .stats {
+    flex-wrap: wrap;
+  }
+  .last {
+    max-width: 100%;
+  }
+  .goalTitle h1 {
+    flex-basis: 100%;
+    font-size: 21px;
+  }
+  #goalView .taskHead {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+  .num {
+    width: 36px;
+  }
+  .taskText {
+    flex-basis: calc(100% - 44px);
+  }
+  .taskChips {
+    margin-left: 44px;
+  }
+  .taskBody {
+    padding-left: 14px;
   }
 }

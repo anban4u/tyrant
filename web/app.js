@@ -40,12 +40,18 @@ let rows = [],
   loadingMore = false;
 let frozen = false;
 let tops = [],
+  workers = [],
   matched = null;
+// Shared with goals.js: the visible part of the page ('' until known) and the latest overview.
+let mode = '',
+  overview = null;
 const collapsed = new Set(),
   expanded = new Map(),
   drafts = new Map(),
   byId = new Map(),
-  children = new Map();
+  children = new Map(),
+  limits = new Map();
+const PAGE = 200;
 const filters = { view: 'all', group: '', label: '', account: '', machine: '' };
 const unique = (values) => [...new Set(values)].sort((a, b) => a.localeCompare(b));
 const allLabels = () => unique(all.flatMap((s) => s.labels));
@@ -131,12 +137,13 @@ const isExpanded = (s) => expanded.get(s.id) ?? (!!matched && childrenOf(s).some
 function setSessions(items) {
   all = items;
   tops = [];
+  workers = [];
   byId.clear();
   children.clear();
   for (const s of all) byId.set(s.id, s);
   for (const s of all) {
     const top = topOf(s);
-    if (top === s) tops.push(s);
+    if (top === s) (s.goal ? workers : tops).push(s);
     else children.set(top.id, [...childrenOf(top), s]);
   }
   for (const kids of children.values()) kids.sort((a, b) => b.when - a.when);
@@ -147,6 +154,7 @@ const views = {
   live: ['Live', isLive],
   pinned: ['Pinned', (s) => s.pinned],
   managed: ['Managed', (s) => !!s.managed],
+  workers: ['Goal workers', (s) => !!s.goal],
 };
 const tests = {
   view: (s, v) => views[v][1](s),
@@ -159,7 +167,7 @@ const matches = (s) => Object.entries(filters).every(([kind, v]) => !v || tests[
 const activeFilters = () =>
   Object.entries(filters).filter(([kind, v]) => v && !(kind === 'view' && v === 'all')).length;
 function railButton(kind, value, label = value, note = '') {
-  const count = tops.filter((s) => tests[kind](s, value)).length;
+  const count = (value === 'workers' && kind === 'view' ? workers : tops).filter((s) => tests[kind](s, value)).length;
   return (
     '<button class="' +
     (kind === 'label' ? 'labelChip' : 'item') +
@@ -342,7 +350,7 @@ function rowMarkup(s) {
   );
 }
 function list() {
-  rows = tops
+  rows = (filters.view === 'workers' ? workers : tops)
     .filter((s) => matches(s) && (isMatch(s) || childrenOf(s).some(isMatch)))
     .sort(
       (a, b) =>
@@ -373,7 +381,18 @@ function list() {
       '</span><span class="count">· ' +
       results.length +
       '</span></button>';
-    if (!collapsed.has(label)) html += results.map(rowMarkup).join('');
+    if (collapsed.has(label)) return;
+    const limit = limits.get(label) || PAGE;
+    html += results.slice(0, limit).map(rowMarkup).join('');
+    if (results.length > limit)
+      html +=
+        '<button class="more" data-more="' +
+        i +
+        '" data-key="' +
+        esc('more:' + label) +
+        '">Show ' +
+        Math.min(PAGE, results.length - limit) +
+        ' more</button>';
   });
   $('shown').textContent = settings.scanning ? 'Indexing…' : rows.length;
   paint(
@@ -385,6 +404,26 @@ function list() {
           : 'No matching sessions<br><button id="clear">Clear filters</button>') +
         '</div>',
   );
+}
+// Goal workers in progress, then the machines.
+function connected() {
+  const running = overview?.running ?? 0;
+  const peers = Object.entries(settings.peers || {}).map(([n, up]) => n + (up ? ' online' : ' offline'));
+  const status = [
+    settings.readOnly ? 'Read only' : '',
+    overview ? running + (running === 1 ? ' agent running' : ' agents running') : 'Local',
+    ...peers,
+    ...(settings.warnings || []),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  $('connection').textContent = settings.scanning && mode === 'sessions' ? 'Indexing…' : status;
+  $('connection').title = status;
+  $('connection').className = 'ok';
+}
+function disconnected() {
+  $('connection').textContent = 'Disconnected · retrying';
+  $('connection').className = 'fail';
 }
 async function refresh(wanted, manual = false) {
   const serial = ++listRequest;
@@ -399,12 +438,8 @@ async function refresh(wanted, manual = false) {
     matched = query ? new Set(result.sessions.map((s) => s.id)) : null;
     setSessions((everything || result).sessions.map(normalize));
     $('rex').hidden = !result.rex;
-    $('new').hidden = result.readOnly;
-    const peers = Object.entries(result.peers).map(([n, up]) => n + (up ? ' online' : ' offline'));
-    const status = [result.readOnly ? 'Read only' : 'Local', ...peers, ...result.warnings].join(' · ');
-    $('connection').textContent = result.scanning ? 'Indexing…' : status;
-    $('connection').title = status;
-    $('connection').className = 'ok';
+    $('new').hidden = $('newGoal').hidden = result.readOnly;
+    connected();
     rail();
     list();
     const wantedRow = byId.get(wanted || current?.id);
@@ -447,8 +482,7 @@ async function refresh(wanted, manual = false) {
       if (refreshTranscript) await loadThread(false);
     }
   } catch (e) {
-    $('connection').textContent = 'Disconnected · retrying';
-    $('connection').className = 'fail';
+    disconnected();
     if (manual) toast(e.message);
   }
 }
@@ -492,6 +526,13 @@ function header() {
           esc(parent.title) +
           '</button></div>'
         : '') +
+      (s.goal
+        ? '<a class="goalLink" data-key="goal" href="#/goal/' +
+          esc(s.goal) +
+          '">' +
+          esc((overview?.goals.find((g) => g.id === s.goal)?.title || s.goal) + ' #' + s.task) +
+          '</a>'
+        : '') +
       '<h1>' +
       esc(s.title) +
       '</h1><div class="meta">' +
@@ -512,8 +553,7 @@ function header() {
       chips(s, !!s.group),
   );
 }
-function rich(text) {
-  const q = $('query').value.trim();
+function rich(text, q = $('query').value.trim()) {
   const mark = (str) =>
     q && q.length <= 120
       ? str
@@ -805,6 +845,12 @@ $('list').onclick = (e) => {
     list();
     return;
   }
+  if (b.dataset.more !== undefined) {
+    const name = headings[Number(b.dataset.more)];
+    limits.set(name, (limits.get(name) || PAGE) + PAGE);
+    list();
+    return;
+  }
   if (b.dataset.kids !== undefined) {
     const s = byId.get(b.dataset.kids);
     expanded.set(s.id, !isExpanded(s));
@@ -883,6 +929,7 @@ railSheet.onchange = () => {
 document.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'k' && !document.querySelector('dialog[open]')) {
     e.preventDefault();
+    go('#/sessions');
     document.body.classList.remove('detail');
     // Sheets would cover the search box.
     if (document.body.classList.contains('filters')) toggleRail(false);
@@ -907,12 +954,13 @@ function access() {
       : 'Read-only sandbox. Review any requests for additional access in Tyrant.';
 }
 $('agent').onchange = $('write').onchange = access;
+const defaultFolder = () =>
+  current?.host === 'Local' &&
+  (current.cwd === settings.root || current.cwd.startsWith(settings.root + '/'))
+    ? current.cwd
+    : settings.root;
 $('new').onclick = () => {
-  $('cwd').value =
-    current?.host === 'Local' &&
-    (current.cwd === settings.root || current.cwd.startsWith(settings.root + '/'))
-      ? current.cwd
-      : settings.root;
+  $('cwd').value = defaultFolder();
   $('projectRoot').textContent = 'Workspace root · ' + settings.root;
   $('write').checked = false;
   $('profile').replaceChildren(...settings.profiles.map((p) => new Option(profileName(p), p)));
@@ -940,6 +988,7 @@ $('launch').onsubmit = async (e) => {
     $('launcher').close();
     resetFilters();
     document.body.classList.add('detail');
+    go('#/sessions');
     await refresh(response.id, true);
   } catch (e) {
     $('launchError').textContent = e.message;
@@ -995,10 +1044,12 @@ $('rex').onclick = async () => {
 };
 refresh(null, true);
 setInterval(() => {
-  if (!document.hidden && !document.querySelector('dialog[open]') && !frozen) refresh();
+  if (document.hidden || mode !== 'sessions') return;
+  if (!document.querySelector('dialog[open]') && !frozen) refresh();
+  loadOverview();
 }, 3500);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) refresh();
+  if (!document.hidden && mode === 'sessions') refresh();
 });
 
 function windowTime(reset) {

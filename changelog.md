@@ -4,16 +4,24 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2026-12-31
 
-- 17:55 Goals core (no UI yet): goals, tasks, shared notes and an event log in
+- 17:58 Goals screens: Command (decision inbox and goal list, now the start page
+  once there is a goal), the goal page with its task board, activity and shared
+  notes, and dialogs for new goals, settings and tasks (`web/goals.js`). Keyboard
+  control of the inbox. A "Since you were last here" bar.
+- 17:58 Sessions: goal agents' transcripts are kept out of the list, under "Goal
+  workers", including those of earlier attempts. Long sections load 200 rows at
+  a time.
+- 17:58 README rewritten around goals. It is updated with every conceptual change.
+- 17:27 Goals core (no UI yet): goals, tasks, shared notes and an event log in
   SQLite (`src/goals.rs`); detached worker runs and a dispatcher
   (`src/worker.rs`, `tyrant worker --run`, `--max-agents`); report parsing,
   cross-model review, plan approval, questions, retries; `/api/overview`,
   `/api/goal`, `/api/task`, `/api/goal-action`; demo mode
   (`python3 tests/smoke.py demo`). Smoke test covers 1,000 tasks on fake agents.
-- 16:50 Public release prep: README rewritten for new users (quick start, usage,
+- 16:33 Public release prep: README rewritten for new users (quick start, usage,
   troubleshooting), fixture screenshot, MIT `LICENSE`, package metadata.
-- 16:35 Header logo enlarged to 40 px.
-- 16:30 Logo changed to the "Brat" design (grinning king) in `web/logo.svg` and
+- 16:30 Header logo enlarged to 40 px.
+- 16:25 Logo changed to the "Brat" design (grinning king) in `web/logo.svg` and
   `docs/tyrant.svg`.
 - 16:23 README: logo, subagent nesting, usage side panel.
 - 16:22 Renamed the project from Relay to Tyrant: crate and binary, default data

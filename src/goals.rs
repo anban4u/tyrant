@@ -47,8 +47,13 @@ CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER NOT NULL,goa
  task INTEGER NOT NULL,kind TEXT NOT NULL,text TEXT NOT NULL);
 CREATE INDEX events_goal ON events(goal,id);
 PRAGMA user_version=1;"#;
-/// Covers the counts of recent events. Created on every start, so an existing database gets it too.
-const RECENT: &str = "CREATE INDEX IF NOT EXISTS events_kind ON events(kind,at,goal)";
+/// Run on every start, so an existing database gets these too: an index for the counts of recent
+/// events, and every session a task ever used, since a retry replaces the one on the task.
+const EXTRA: &str = "CREATE INDEX IF NOT EXISTS events_kind ON events(kind,at,goal);
+CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,goal TEXT NOT NULL,n INTEGER NOT NULL);
+INSERT OR IGNORE INTO sessions SELECT session,goal,n FROM tasks WHERE session!='';
+CREATE TRIGGER IF NOT EXISTS task_session AFTER UPDATE OF session ON tasks WHEN new.session!=''
+ BEGIN INSERT OR REPLACE INTO sessions VALUES(new.session,new.goal,new.n); END;";
 /// A task `t` that may start. A cancelled dependency no longer holds anything up.
 const READY: &str = "(t.state='todo' AND NOT EXISTS(SELECT 1 FROM json_each(t.\"after\") a
  LEFT JOIN tasks d ON d.goal=t.goal AND d.n=a.value
@@ -571,7 +576,7 @@ impl Store {
             1 => (),
             _ => return Err("tyrant.db was written by a newer version of Tyrant".into()),
         }
-        db.execute_batch(RECENT)?;
+        db.execute_batch(EXTRA)?;
         Ok(Self { db: Mutex::new(db) })
     }
     /// Run `f` in one transaction. An error rolls everything back.
@@ -664,6 +669,12 @@ impl Store {
             let t = task(tx, id, n)?;
             if !from.contains(&t.state.as_str()) {
                 return Err(STALE.into());
+            }
+            if action == "retry"
+                && t.kind == "review"
+                && task(tx, id, t.target)?.state != "checking"
+            {
+                return Err("This review is no longer needed.".into());
             }
             shift(tx, id, n, to)?;
             let mut text = t.title;
@@ -978,9 +989,9 @@ impl Store {
         let row = db.query_row(&sql, params![id, n], |r| task_json(r, true));
         Ok(json!({"task":row.optional()?.ok_or("Unknown task")?}))
     }
-    /// Native session id to its goal and task.
+    /// Native session id to its goal and task, earlier attempts included.
     pub fn sessions(&self) -> Result<HashMap<String, (String, i64)>> {
-        let sql = "SELECT session,goal,n FROM tasks WHERE session!=''";
+        let sql = "SELECT id,goal,n FROM sessions";
         let rows = collect(&self.db.lock().unwrap(), sql, [], |r| {
             Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
         })?;
@@ -1340,12 +1351,22 @@ mod tests {
     #[test]
     fn three_failures_give_up() {
         let (s, id) = setup(false, false, &[new("a", &[])]);
+        let mut used = vec![];
         for i in 1..=3 {
             assert_eq!(state(&s, &id, 1), "todo");
             begin(&s, &id);
-            s.finalize(&id, 1, &over("", false)).unwrap();
+            let session = random_id().unwrap();
+            let gone = Outcome {
+                session: session.clone(),
+                ..over("", false)
+            };
+            s.finalize(&id, 1, &gone).unwrap();
+            used.push(session);
             assert_eq!(get(&s, &id, 1).attempts, i)
         }
+        // Every attempt's transcript still belongs to the task.
+        let known = s.sessions().unwrap();
+        assert!(used.iter().all(|x| known[x] == (id.clone(), 1)));
         assert_eq!(state(&s, &id, 1), "failed");
         assert_eq!(
             (
@@ -1483,6 +1504,17 @@ mod tests {
         // The stopped review reports late. Nothing changes.
         end(&s, &id, 2, json!({"status":"done","verdict":"pass"}));
         assert_eq!(pair(&s, &id), ("cancelled".into(), "cancelled".into()));
+    }
+    #[test]
+    fn a_review_is_retried_only_while_its_work_waits() {
+        let (s, id) = checking();
+        s.decide(&id, 2, "cancel", "").unwrap();
+        let error = s.decide(&id, 2, "retry", "").unwrap_err().to_string();
+        assert_eq!(error, "This review is no longer needed.");
+        assert_eq!(pair(&s, &id), ("done".into(), "cancelled".into()));
+        s.write(|tx| shift(tx, &id, 1, "checking")).unwrap();
+        s.decide(&id, 2, "retry", "").unwrap();
+        assert_eq!(pair(&s, &id), ("checking".into(), "todo".into()));
     }
     #[test]
     fn a_cancelled_dependency_is_satisfied() {

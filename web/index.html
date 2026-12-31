@@ -4,10 +4,11 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="tyrant" content="__NONCE__" />
-    <title>Tyrant · Sessions</title>
+    <title>Tyrant</title>
     <link rel="icon" type="image/svg+xml" href="/logo.svg" />
     <link rel="stylesheet" href="/style.css" />
     <script defer src="/app.js"></script>
+    <script defer src="/goals.js"></script>
   </head>
   <body>
     <header id="topbar">
@@ -15,7 +16,11 @@
         <img src="/logo.svg" alt="" width="40" height="40" />
         <span>Tyrant</span>
       </div>
-      <label id="search">
+      <nav id="modes" aria-label="Views">
+        <a href="#/command">Command</a>
+        <a href="#/sessions">Sessions</a>
+      </nav>
+      <label id="search" hidden>
         <svg
           aria-hidden="true"
           width="15"
@@ -40,10 +45,65 @@
       <div class="actions">
         <span id="connection">Connecting…</span>
         <button id="rex" hidden>Rex panes</button>
-        <button class="primary" id="new" hidden>New agent</button>
+        <button id="new" hidden>New agent</button>
+        <button id="newGoal" hidden>New goal</button>
       </div>
     </header>
-    <main>
+    <section id="command" role="main" aria-label="Command" tabindex="-1" hidden>
+      <div id="digest" role="status" hidden></div>
+      <div class="columns">
+        <section id="needs" aria-labelledby="needsTitle">
+          <div class="columnHead">
+            <h1 id="needsTitle">Needs you</h1>
+            <span id="needsCount"></span>
+            <small id="keys">J / K move · 1–9 choose · Enter send</small>
+          </div>
+          <div id="inbox"></div>
+          <div id="inboxNote"></div>
+        </section>
+        <section id="goals" aria-labelledby="goalsTitle">
+          <div class="columnHead">
+            <h2 id="goalsTitle">Goals</h2>
+            <span id="goalsCount"></span>
+            <small id="slots"></small>
+          </div>
+          <div id="goalRows"></div>
+          <div id="noGoals" class="panel" hidden>
+            <strong>No goals yet</strong>
+            <p>
+              A goal is an outcome you want. Tyrant breaks it into tasks, runs agents on them and brings
+              you only the decisions.
+            </p>
+            <button class="primary" id="firstGoal">New goal</button>
+          </div>
+          <button id="doneToggle" aria-expanded="false" aria-controls="doneRows" hidden></button>
+          <div id="doneRows" hidden></div>
+        </section>
+      </div>
+    </section>
+    <section id="goalView" role="main" aria-label="Goal" tabindex="-1" hidden>
+      <div id="goalGone" class="panel" hidden>
+        <strong>This goal no longer exists.</strong>
+        <a href="#/command">Back to all goals</a>
+      </div>
+      <div id="goalBody" hidden>
+        <div id="goalHead" class="panel"></div>
+        <div class="columns">
+          <div id="taskGroups"></div>
+          <aside id="goalSide" class="panel" aria-label="Activity and notes">
+            <div role="tablist" aria-label="Activity and notes">
+              <button role="tab" id="activityTab" aria-controls="sidePanel">Activity</button>
+              <button role="tab" id="notesTab" aria-controls="sidePanel">Shared notes</button>
+            </div>
+            <div id="sidePanel" role="tabpanel">
+              <ul id="sideList"></ul>
+              <small id="sideNote"></small>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+    <main id="library" hidden>
       <nav id="rail" aria-label="Filters">
         <div class="sheetHead">
           <strong>Filters</strong>
@@ -126,6 +186,71 @@
         <div class="spread">
           <small>Uses your CLI account and quota</small
           ><button class="primary" id="start">Start agent</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="goalDialog" aria-labelledby="goalDialogTitle">
+      <form id="goalForm">
+        <h1 id="goalDialogTitle">New goal</h1>
+        <label>Title<input id="goalName" required maxlength="160" /></label>
+        <label
+          >Brief<textarea
+            id="goalBrief"
+            rows="5"
+            maxlength="16000"
+            placeholder="What does done look like? Add constraints, links to files, and what not to touch."
+          ></textarea>
+        </label>
+        <div id="folderField">
+          <label>Working directory<input id="goalFolder" placeholder="Project folder" /></label>
+          <div id="goalRoot" class="sub"></div>
+        </div>
+        <fieldset>
+          <legend>Agents</legend>
+          <div id="runnerRows"></div>
+        </fieldset>
+        <label class="inline"
+          >Agents at once<input id="goalAgents" type="number" min="1" max="64" required
+        /></label>
+        <label class="check"
+          ><input type="checkbox" id="goalWrite" aria-describedby="writeHelp" /> Let agents create and
+          edit files in this folder</label
+        >
+        <p class="sub" id="writeHelp">
+          Off: agents can read and run read-only commands. On: Claude Code runs with acceptEdits, Codex
+          in its workspace-write sandbox.
+        </p>
+        <label class="check"
+          ><input type="checkbox" id="goalReview" /> Have a second agent review each finished task</label
+        >
+        <fieldset id="startField">
+          <legend>Start with</legend>
+          <label class="check"
+            ><input type="radio" name="startWith" id="startPlan" checked /> A plan: an agent proposes the
+            tasks and I approve them</label
+          >
+          <label class="check"
+            ><input type="radio" name="startWith" id="startTasks" /> My own tasks</label
+          >
+          <label id="ownTasks" hidden>One task per line<textarea id="goalTasks" rows="4"></textarea></label>
+        </fieldset>
+        <p class="error" id="goalError" role="alert"></p>
+        <div class="row actions">
+          <button type="button" data-close>Cancel</button><button class="primary" id="saveGoal"></button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="taskDialog" aria-labelledby="taskDialogTitle">
+      <form id="taskForm">
+        <h1 id="taskDialogTitle">Add task</h1>
+        <label>Title<input id="taskName" required maxlength="160" /></label>
+        <label>Brief<textarea id="taskBrief" rows="4" maxlength="16000"></textarea></label>
+        <label
+          >Start after<input id="taskAfter" placeholder="Task numbers, for example 3, 5" />
+        </label>
+        <p class="error" id="taskError" role="alert"></p>
+        <div class="row actions">
+          <button type="button" data-close>Cancel</button><button class="primary" id="saveTask">Add task</button>
         </div>
       </form>
     </dialog>

@@ -146,6 +146,12 @@ impl App {
                     "text/javascript; charset=utf-8",
                     include_str!("../web/app.js"),
                 ),
+                "/goals.js" => respond(
+                    req,
+                    200,
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/goals.js"),
+                ),
                 "/style.css" => respond(
                     req,
                     200,
