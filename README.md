@@ -1,6 +1,6 @@
 # Tyrant
 
-<img src="docs/tyrant.svg" alt="Tyrant mascot: a roaring cartoon emperor" width="160" align="right">
+<img src="docs/tyrant.svg" alt="Tyrant mascot: a pudgy cartoon king, grinning wickedly and pointing" width="160" align="right">
 
 A personal, local-first dashboard for your AI coding agents. One Rust binary
 serves one page on loopback and shows every Codex, Claude Code, Gemini CLI and

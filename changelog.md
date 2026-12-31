@@ -4,6 +4,8 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2026-12-31
 
+- 16:30 Logo changed to the "Brat" design (grinning king) in `web/logo.svg` and
+  `docs/tyrant.svg`.
 - 16:23 README: logo, subagent nesting, usage side panel.
 - 16:22 Renamed the project from Relay to Tyrant: crate and binary, default data
   directory (`~/.tyrant`), request header (`X-Tyrant`), page token, peer snapshot
