@@ -1,7 +1,9 @@
 mod agents;
 mod connect;
 mod goals;
+mod host;
 mod library;
+mod machine;
 mod sources;
 mod tree;
 mod usage;
@@ -52,6 +54,8 @@ fn main() -> Result<(), Error> {
             "claude-usage" => mode = "claude-usage",
             "check" => mode = "check",
             "worker" => mode = "worker",
+            // For the Tyrant of another computer, over SSH.
+            "host" => mode = "host",
             "--run" => run = PathBuf::from(args.next().ok_or("Expected run directory")?),
             "--max-agents" => {
                 capacity = args.next().ok_or("Missing agent limit")?.parse()?;
@@ -73,13 +77,7 @@ fn main() -> Result<(), Error> {
             "--no-live" => live = false,
             "--peer" => {
                 let name = args.next().ok_or("Expected SSH alias")?;
-                if name.eq_ignore_ascii_case("local")
-                    || name.is_empty()
-                    || name.starts_with('-')
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b))
-                {
+                if !connect::is_alias(&name) {
                     return Err("Use a unique SSH alias".into());
                 }
                 if !peers.contains(&name) {
@@ -99,6 +97,9 @@ fn main() -> Result<(), Error> {
     }
     if mode == "worker" {
         return worker::run(&run);
+    }
+    if mode == "host" {
+        return Ok(host::serve(&dir, &home)?);
     }
     let codex_root = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
@@ -157,7 +158,7 @@ fn main() -> Result<(), Error> {
         .to_string();
     if !read_only {
         let (hit, hits) = std::sync::mpsc::channel();
-        let dispatcher = worker::Dispatcher::new(goals.clone(), &dir, capacity, hit);
+        let dispatcher = worker::Dispatcher::new(goals.clone(), &dir, capacity, hit, live);
         thread::spawn(move || dispatcher.work());
         if live {
             let store = goals.clone();

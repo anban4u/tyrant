@@ -1,14 +1,14 @@
 //! Git worktrees and branches of goals whose tasks each work in their own copy. Everything here
 //! stays in Tyrant's own worktrees and `tyrant/` branches. Only `deliver` changes the human's.
-use crate::library::clip;
+use crate::{connect::SSH, library::clip};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -38,7 +38,37 @@ fn own(dir: &Path) -> Result<Command> {
     Ok(c)
 }
 fn finish(mut c: Command) -> Result<String> {
-    let out = c.output().map_err(|e| format!("Git did not start: {e}"))?;
+    said(c.output().map_err(|e| format!("Git did not start: {e}"))?)
+}
+/// The same for a command that talks to another machine, which may never answer.
+fn finish_within(mut c: Command, limit: Duration) -> Result<String> {
+    c.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = c.spawn().map_err(|e| format!("Git did not start: {e}"))?;
+    let mut pipe = child.stderr.take().unwrap();
+    let reader = thread::spawn(move || {
+        let mut text = vec![];
+        let _ = pipe.read_to_end(&mut text);
+        text
+    });
+    let begin = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if begin.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Git: no answer in {} seconds", limit.as_secs()));
+        }
+        thread::sleep(Duration::from_millis(10))
+    };
+    said(Output {
+        status,
+        stdout: vec![],
+        stderr: reader.join().unwrap_or_default(),
+    })
+}
+fn said(out: Output) -> Result<String> {
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout)
             .trim_end_matches('\n')
@@ -90,6 +120,27 @@ fn conflicts(dir: &Path) -> Vec<String> {
         .filter(|f| !f.is_empty())
         .map(Into::into)
         .collect()
+}
+
+/// Goal ids are the start of a random UUID.
+pub fn is_goal(id: &str) -> bool {
+    id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+/// The bare repository that holds a goal on another machine, made unless it is there. It belongs to
+/// the connection that asked last, and only that one may start runs from it.
+pub fn receive(path: &Path, owner: &str) -> Result<()> {
+    if !path.join("owner").exists() {
+        found(path)?
+    }
+    fs::write(path.join("owner"), owner).map_err(|e| e.to_string())
+}
+fn found(path: &Path) -> Result<()> {
+    let dir = path.parent().ok_or("Git needs an absolute folder")?;
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let name = path.to_str().ok_or("The data folder is not valid UTF-8")?;
+    git(dir, &["init", "-q", "--bare", "--template=", name])?;
+    // What is pushed here must not run the hooks of that machine's human.
+    git(path, &["config", "core.hooksPath", "/dev/null"]).map(drop)
 }
 
 /// Where a folder is in its repository.
@@ -161,7 +212,7 @@ pub struct Diff {
 
 /// `name` is the goal itself or one of its runs, `<goal>-<n>-<start>`.
 impl Trees {
-    fn check(&self, name: &str) -> Result<()> {
+    pub fn check(&self, name: &str) -> Result<()> {
         let id = !self.goal.is_empty() && self.goal.bytes().all(|b| b.is_ascii_alphanumeric());
         let ours = name.strip_prefix(&self.goal).is_some_and(|rest| {
             let mut parts = rest.split('-');
@@ -220,14 +271,14 @@ impl Trees {
     fn exists(&self, name: &str) -> bool {
         self.root(name).join(".git").exists()
     }
-    /// Check out an existing branch, or a new one from the goal branch.
-    fn checkout(&self, name: &str, new: bool) -> Result<()> {
+    /// Check out an existing branch, or a new one that starts where the branch of `from` is.
+    fn checkout(&self, name: &str, from: Option<&str>) -> Result<()> {
         self.check(name)?;
-        let (root, branch, goal) = (self.root(name), self.branch(name), self.full(&self.goal));
+        let (root, branch) = (self.root(name), self.branch(name));
         let root = root.to_str().ok_or("The data folder is not valid UTF-8")?;
         patient(|| {
             self.drop_tree(name)?;
-            if new {
+            if let Some(from) = from {
                 self.drop_branch(name)?;
                 git(
                     &self.repo,
@@ -239,7 +290,7 @@ impl Trees {
                         "-b",
                         &branch,
                         root,
-                        &goal,
+                        &self.full(from),
                     ],
                 )
             } else {
@@ -252,9 +303,14 @@ impl Trees {
     fn fill(&self, name: &str) -> Result<()> {
         fs::create_dir_all(self.work(name)).map_err(|e| e.to_string())
     }
-    /// Make the goal branch and its landing worktree, unless they exist.
-    pub fn prepare(&self) -> Result<()> {
+    /// Make the goal branch, unless it exists. Returns its tip.
+    pub fn found(&self) -> Result<String> {
         let _lock = self.lock()?;
+        self.begin()?;
+        let missing = || format!("{} is missing", self.branch(&self.goal));
+        self.tip(&self.goal).ok_or_else(missing)
+    }
+    fn begin(&self) -> Result<()> {
         if self.tip(&self.goal).is_none() {
             let branch = self.branch(&self.goal);
             patient(|| {
@@ -264,18 +320,29 @@ impl Trees {
                 )
             })?;
         }
+        Ok(())
+    }
+    /// Make the goal branch and its landing worktree, unless they exist.
+    pub fn prepare(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        self.begin()?;
         if self.exists(&self.goal) {
             self.fill(&self.goal)
         } else {
-            self.checkout(&self.goal, false)
+            self.checkout(&self.goal, None)
         }
     }
     /// A new worktree and branch for one run, from the current tip of the goal branch.
     pub fn add(&self, run: &str) -> Result<()> {
+        self.copy(run, &self.goal)
+    }
+    /// The same from the branch of another run, or of the goal.
+    pub fn copy(&self, run: &str, from: &str) -> Result<()> {
         if run == self.goal {
             return Err("A run needs its own name".into());
         }
-        self.checkout(run, true)
+        self.check(from)?;
+        self.checkout(run, Some(from))
     }
     /// The worktree of a run that has a branch, made again if it is gone.
     pub fn open(&self, run: &str) -> Result<()> {
@@ -283,7 +350,7 @@ impl Trees {
         if self.exists(run) {
             self.fill(run)
         } else {
-            self.checkout(run, false)
+            self.checkout(run, None)
         }
     }
     /// Commit everything in the worktree of a run to its branch.
@@ -432,6 +499,44 @@ impl Trees {
             patient(|| git(&self.repo, &["branch", "-q", "-D", &self.branch(name)]))?;
         }
         Ok(())
+    }
+
+    /// Git over SSH, with the same options as every other connection. Slow for a large repository.
+    fn transfer(&self, args: &[&str]) -> Result<()> {
+        let mut c = own(&self.repo)?;
+        c.args(["-c", "maintenance.auto=false", "-c", "push.gpgSign=false"])
+            .args(args)
+            .env("GIT_SSH_COMMAND", format!("ssh {}", SSH.join(" ")))
+            .env("GIT_SSH_VARIANT", "ssh")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        // After its reason Git adds advice about access rights.
+        let short = |e: String| e.split("\n\n").next().unwrap_or("").to_owned();
+        let done = finish_within(c, Duration::from_secs(600));
+        done.map(drop).map_err(short)
+    }
+    /// Put these branches of the goal, each at a commit, into its repository on another machine.
+    pub fn push(&self, url: &str, tips: &[(String, String)]) -> Result<()> {
+        let mut args = vec!["push", "-q", "--force", "--no-verify"];
+        args.extend(["--recurse-submodules=no", "--", url]);
+        let mut refs = vec![];
+        for (name, tip) in tips {
+            self.check(name)?;
+            refs.push(format!("{tip}:{}", self.full(name)))
+        }
+        args.extend(refs.iter().map(String::as_str));
+        self.transfer(&args)
+    }
+    /// Bring the branch of a run home.
+    pub fn fetch(&self, url: &str, run: &str) -> Result<()> {
+        self.check(run)?;
+        if run == self.goal {
+            return Err("The goal branch is only written here".into());
+        }
+        let branch = self.full(run);
+        let refs = format!("+{branch}:{branch}");
+        let mut args = vec!["fetch", "-q", "--no-tags", "--no-write-fetch-head"];
+        args.extend(["--recurse-submodules=no", "--", url, &refs]);
+        self.transfer(&args)
     }
 
     /// Everything the goal branch has on top of its start.
@@ -615,6 +720,20 @@ mod tests {
     const B: &str = "ab12cd34-2-1";
 
     #[test]
+    fn goal_ids_are_eight_digits() {
+        assert!(is_goal("ab12cd34"));
+        for id in [
+            "",
+            "ab12cd3",
+            "ab12cd345",
+            "ab12cd3g",
+            "../../ab",
+            "ab12cd3/",
+        ] {
+            assert!(!is_goal(id), "{id}")
+        }
+    }
+    #[test]
     fn a_place_needs_a_commit() {
         let lab = Lab::new();
         let t = &lab.trees;
@@ -738,6 +857,46 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         t.open(A).unwrap();
         assert!(t.work(A).join("b.txt").exists());
+    }
+    #[test]
+    fn a_bare_repository_serves_runs() {
+        let lab = Lab::new();
+        let t = &lab.trees;
+        let tip = t.found().unwrap();
+        assert_eq!(
+            (tip.clone(), t.found().unwrap()),
+            (t.base.clone(), tip.clone())
+        );
+        assert!(!t.root("ab12cd34").exists());
+        let far = Trees {
+            dir: lab.root.join("far/trees"),
+            repo: lab.root.join("far/repos/ab12cd34.git"),
+            ..t.clone()
+        };
+        receive(&far.repo, "a").unwrap();
+        receive(&far.repo, "b").unwrap();
+        assert_eq!(fs::read(far.repo.join("owner")).unwrap(), b"b");
+        // A folder stands for the other machine, so nothing connects anywhere.
+        let url = far.repo.to_str().unwrap();
+        let goal = |tip: &str| [("ab12cd34".to_owned(), tip.to_owned())];
+        t.push(url, &goal(&tip)).unwrap();
+        far.copy(A, "ab12cd34").unwrap();
+        fs::write(far.work(A).join("far.txt"), "far\n").unwrap();
+        far.save(A, "Work").unwrap();
+        t.fetch(url, A).unwrap();
+        assert_eq!(t.tip(A), far.tip(A));
+        assert!(!lab.root.join("repo/.git/FETCH_HEAD").exists());
+        lab.land(A);
+        // The goal branch is nowhere checked out there, so it can move while others work.
+        t.push(url, &goal(&t.found().unwrap())).unwrap();
+        far.copy(B, A).unwrap();
+        assert!(far.run_diff(B, 9000).unwrap().text.is_empty());
+        assert!(far.work(B).join("far.txt").exists());
+        assert!(t.fetch(url, "ab12cd34").is_err() && t.fetch(url, "main").is_err());
+        assert!(t.push(url, &[("main".into(), tip)]).is_err());
+        far.drop_tree(A).unwrap();
+        far.drop_branch(A).unwrap();
+        assert_eq!(far.list().unwrap().0, [B]);
     }
     #[test]
     fn a_missing_identity_is_filled_in() {

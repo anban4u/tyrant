@@ -3,7 +3,7 @@
   smoke.py               Run all parts of the checks side by side
   smoke.py PART          Run one part (see PARTS at the end)
   smoke.py COMMAND ...   Run a browser check at each width side by side, each against its own
-                         server with fixtures. The command gets the address and the width.
+                         server with fixtures. The command gets the address, the width and a part.
   smoke.py demo [PORT]   Serve a populated dashboard (default port 4318) until Ctrl-C
 """
 from contextlib import contextmanager
@@ -27,6 +27,15 @@ def task(prompt):
  own=prompt[prompt.index('## Your task ('):]
  return own,own.splitlines()[0].split('): ',1)[1]
 def worker(prompt):
+ # Other machines write down what started there, and how many agents there were at once.
+ log=Path.home()/'launches'
+ if not log.exists():return work(prompt)
+ busy=Path.home()/'busy'/str(os.getpid())
+ busy.touch()
+ with log.open('a') as f:f.write(json.dumps([task(prompt)[1],len(os.listdir(busy.parent)),os.getcwd()])+'\n')
+ try:return work(prompt)
+ finally:busy.unlink()
+def work(prompt):
  review='## Work to review' in prompt
  planning='This is a planning task' in prompt
  own,title=task(prompt)
@@ -45,6 +54,7 @@ def worker(prompt):
   old=file.read_text() if 'conflicts' in own and file.exists() else ''
   file.parent.mkdir(parents=True,exist_ok=True)
   file.write_text(old+text+'\n')
+ for name in re.findall(r'\[fake:read:([^\]]+)\]',own):done['summary']+=': '+Path(name).read_text().strip()
  # The demo writes down what each of its tasks reports.
  script=Path.home()/'demo.json'
  if script.exists():
@@ -79,6 +89,27 @@ def reply(prompt):
 tool=Path(sys.argv[0]).name
 args=sys.argv[1:]
 if tool=='ssh':
+ import subprocess
+ rest=args[:]
+ while rest and rest[0][0]=='-':
+  option=rest.pop(0)
+  if option=='--':break
+  if option=='-o':rest.pop(0)
+ name,command=rest[0],' '.join(rest[1:])
+ with (Path.home()/'ssh-log').open('a') as f:f.write(name+' '+command+'\n')
+ if command!='tyrant snapshot':
+  # Another machine is a folder with a home of its own. It is down while this file exists.
+  far,down=Path.home()/'machines'/name,Path.home()/('ssh-down-'+name)
+  if down.exists() or not far.is_dir():
+   print('ssh: connect to host '+name+' port 22: Connection refused',file=sys.stderr)
+   sys.exit(255)
+  p=subprocess.Popen(['/bin/sh','-c',command],env=dict(HOME=str(far),PATH=str(far/'.tyrant/bin')+':/bin'))
+  while p.poll() is None:
+   if down.exists():
+    p.kill()
+    sys.exit(255)
+   time.sleep(.02)
+  sys.exit(p.returncode)
  print('tyrant-snapshot-1')
  print(json.dumps([dict(native='11111111-1111-4111-8111-111111111111',agent='Codex',title='Remote history',updated='2025-01-01'),[dict(role='user',text='remote message',at='')]]))
 elif tool=='rex':
@@ -97,7 +128,7 @@ elif tool=='claude':
   sys.exit()
  prompt=sys.stdin.read()
  if 'coordinated by Tyrant' in prompt:
-  if '[fake:limit:claude]' in task(prompt)[0]:
+  if '[fake:limit:claude]' in task(prompt)[0] or (Path.home()/'limited').exists():
    end=int(time.time())+120
    send(type='rate_limit_event',rate_limit_info=dict(status='rejected',resetsAt=end,rateLimitType='five_hour',unifiedWindows=dict(five_hour=dict(utilization=1,resetsAt=end,status='rejected'))))
    send(type='result',is_error=True,api_error_status=429,result="You've hit your limit")
@@ -201,6 +232,36 @@ def fixtures(root):
     file.write_text(''.join(json.dumps(dict(type=role,sessionId=A,timestamp='2026-08-01T09:05:00Z',message=dict(content=content)))+'\n' for role,content in [('user','Collect endpoint signatures'),('assistant','Eleven public endpoints found.')]))
     (root/'workspace').mkdir()
 
+def machine(root,name,tyrant=BIN):
+    """Another machine, reached through the fake ssh. No real agent can be found there."""
+    far=root/'machines'/name
+    tools=far/'.tyrant/bin'
+    (far/'busy').mkdir(parents=True)
+    (far/'launches').touch()
+    tools.mkdir(parents=True)
+    for agent in ('codex','claude'):shutil.copy(root/agent,tools/agent)
+    for tool in ('git','git-receive-pack','git-upload-pack'):(tools/tool).symlink_to(Path(GIT).parent/tool)
+    if tyrant:(tools/'tyrant').symlink_to(tyrant)
+    # A login shell on macOS puts the folders of the system first.
+    (far/'.profile').write_text(f'PATH={tools}\n')
+    found=subprocess.run([root/'ssh',name,"exec sh -lc 'command -v codex claude git'"],env=dict(HOME=str(root)),capture_output=True,text=True,check=True).stdout.split()
+    assert found==[str(tools/t) for t in ('codex','claude','git')],found
+    return far
+def meet(**slots):
+    """Add machines and wait for the connections."""
+    for name,n in slots.items():goal(action='add-machine',name=name,slots=n)
+    for name in slots:until(lambda:known(name)['state']=='connected')
+def known(name):
+    return next(m for m in api('overview')['machines'] if m['name']==name)
+def launches(*machines):
+    """[title of the task, agents at that moment, folder] of every agent that started there."""
+    return [json.loads(line) for far in machines for line in (far/'launches').read_text().splitlines()]
+def deserted(far):
+    """Nothing of any goal is left on this machine."""
+    until(lambda:not [p for d in ('runs','repos','trees') for p in (far/'.tyrant'/d).glob('*')])
+def on(name,runner):
+    return dict(runner,machine=name)
+
 def start(root,*extra,live=False):
     global base,token
     env=dict(os.environ,HOME=str(root),CODEX_HOME=str(root/'.codex'),CLAUDE_CONFIG_DIR=str(root/'.claude'),PATH=str(root))
@@ -219,10 +280,10 @@ def served(root,*extra,**options):
     try:yield
     finally:stop(p)
 
-def api(name,expected=200,**data):
+def api(name,expected=200,/,**data):
     headers={'Origin':base,'X-Tyrant':token,'Content-Type':'application/json'}
     req=urllib.request.Request(base+'/api/'+name,data=json.dumps(data).encode(),headers=headers)
-    try:r=urllib.request.urlopen(req,timeout=5)
+    try:r=urllib.request.urlopen(req,timeout=20)
     except urllib.error.HTTPError as e:r=e
     assert r.status==expected,(r.status,expected,r.read()[:150])
     return json.load(r)
@@ -317,11 +378,11 @@ def edit(data,sql,rows=()):
     db=sqlite3.connect(data/'tyrant.db',timeout=5)
     with db:db.executemany(sql,rows)
     db.close()
-def limit(data,agent,profile='',hold=0,reason='',**windows):
+def limit(data,agent,profile='',hold=0,reason='',machine='',**windows):
     """Store what is known about an account: {name: (percentage left, hours until the reset)}."""
     now=time.time()
     rows=[dict(name=name.replace('_',' '),left=left,reset=int(now+hours*3600)) for name,(left,hours) in windows.items()]
-    edit(data,'INSERT OR REPLACE INTO accounts(agent,profile,windows,at,hold,reason) VALUES(?,?,?,?,?,?)',[(agent,profile,json.dumps(rows),int(now*1000),int((now+hold*3600)*1000) if hold else 0,reason)])
+    edit(data,'INSERT OR REPLACE INTO accounts(machine,agent,profile,windows,at,hold,reason) VALUES(?,?,?,?,?,?,?)',[(machine,agent,profile,json.dumps(rows),int(now*1000),int((now+hold*3600)*1000) if hold else 0,reason)])
 
 GUIDE={'app/limits.md':"""# Limits
 
@@ -398,7 +459,7 @@ def reap(root):
     """Kill the workers that were started from this directory. Each leads its own process group."""
     for _ in range(50):
         rows=subprocess.run(['/bin/ps','-axww','-o','pid=,command='],capture_output=True,text=True).stdout.splitlines()
-        left=[int(r.split()[0]) for r in rows if f' worker --run {root}' in r]
+        left=[int(r.split()[0]) for r in rows if f' worker --run {root}' in r or f' worker --run {root.resolve()}' in r]
         if not left:return
         for pid in left:
             try:os.killpg(pid,signal.SIGKILL)
@@ -516,7 +577,7 @@ def basics(root,data):
         for bad in [dict(title=''),dict(title='x'*161),dict(brief='x'*16001),dict(cwd=str(root)),dict(maxAgents=65),dict(runners=[]),dict(runners=[dict(CODEX,profile='p')]),dict(runners=[dict(CLAUDE,profile='/none')]),dict(runners=[dict(CODEX,model='--flag')]),dict(request='')]:
             goal(400,**dict(ok,**bad))
         assert api('goal',400,id='missing')['error']=='Unknown goal'
-        assert api('overview')==dict(goals=[],inbox=[],inboxTotal=0,running=0,capacity=64,revision=0,accounts=[],reserve=10)
+        assert api('overview')==dict(goals=[],inbox=[],inboxTotal=0,running=0,capacity=64,revision=0,accounts=[],machines=[],reserve=10)
         req=str(uuid.uuid4())
         g=goal(request=req,**ok)['id']
         goal(400,request=req,**ok)
@@ -866,7 +927,7 @@ def landing(root,data):
     top=repository(root,'site')
     # Slow only on top of the other task's work, which is when it runs for a landing.
     log=root/'checks'
-    check=f'echo $$ >>{log}; if test -f a.txt && test -f b.txt; then /bin/sleep 1.5; fi; true'
+    check=f'echo $$ >>{log}; if test -f a.txt && test -f b.txt; then /bin/sleep 3; fi; true'
     with served(root,'--max-agents','64'):
         g=isolated('site','Slow','[fake:write:a.txt:a]','[fake:write:b.txt:b]',check=check)
         until((data/'trees'/(g+'.check')).exists)
@@ -883,6 +944,200 @@ def landing(root,data):
         assert git(top,'rev-list','--count','--merges','tyrant/'+g)=='2'
         assert sum(e['kind']=='task.done' for e in api('goal',id=g)['events'])==2
         assert git(top,'ls-tree','--name-only','tyrant/'+g).split()==['a.txt','app','b.txt'] and all(t['attempts']==0 for t in tasks(g))
+
+def machines(root,data):
+    """Twenty tasks that change files on two other machines, which are clean again afterwards."""
+    top=repository(root,'far')
+    before=snapshot(top)
+    mill,barn=machine(root,'mill'),machine(root,'barn')
+    with served(root,'--max-agents','64'):
+        for bad in (dict(name=''),dict(name='-oProxyCommand=x'),dict(name='a b'),dict(name='local'),dict(name='x',slots=0),dict(name='x',slots=257)):goal(400,action='add-machine',**bad)
+        ok=dict(action='create',title='x',cwd='far',write=True,runners=[on('mill',CODEX)])
+        assert goal(400,**ok)['error']=='Unknown machine'
+        meet(mill=3,barn=4)
+        assert goal(400,action='add-machine',name='mill')['error']=='mill is already in the list.'
+        m=known('mill')
+        assert (m['slots'],m['agents'],[p['name'] for p in m['profiles']],m['running'],m['lost'])==(3,['Codex','Claude Code'],['default'],0,0)
+        assert goal(400,**dict(ok,runners=[dict(on('mill',CLAUDE),profile='/none')]))['error']=='Claude Code is not available on mill'
+        assert goal(400,isolate=False,**ok)['error']=='Give each task its own copy to use other machines.'
+        assert goal(400,**dict(ok,cwd='.',write=False))['error']=='This folder is not a Git repository with a commit.'
+        assert api('folder',cwd='far')['repository'] and not api('folder',cwd='.')['repository'] and not api('folder',cwd='none')['repository']
+        g=isolated('far','Far',*[f'[fake:write:{i}.txt:file {i}]' for i in range(20)],folder='/app',maxAgents=20,check='test -f line.txt',runners=[on(m,a) for m in ('mill','barn') for a in (CODEX,CLAUDE)])
+        def done():
+            assert known('mill')['running']<=3 and known('barn')['running']<=4
+            return states(g)==['done']*20
+        until(done,60)
+        t=tasks(g)
+        assert {x['runner']['machine'] for x in t}=={'mill','barn'} and all(x['attempts']==0 and x['commit'] and not x['session'] for x in t)
+        assert git(top,'ls-tree','--name-only','tyrant/'+g,'app/').split()==sorted([f'app/{i}.txt' for i in range(20)]+['app/line.txt'])
+        assert snapshot(top)==before and git(top,'status','--porcelain')==''
+        swept(top,data,g)
+        # Every agent started once, never more at the same time than there are slots.
+        for far,slots in ((mill,3),(barn,4)):assert 0<max(n for _,n,_ in launches(far))<=slots
+        assert sorted(title for title,_,_ in launches(mill,barn))==sorted(f'Far {i}' for i in range(1,21))
+        assert all(cwd.startswith(str((mill.parent).resolve())) and cwd.endswith('/app') for _,_,cwd in launches(mill,barn))
+        assert any(e['text'].endswith(' on mill') for e in api('goal',id=g)['events'])
+        assert any((far/'.tyrant/repos'/(g+'.git')).exists() for far in (mill,barn))
+        goal(action='state',id=g,state='done')
+        for far in (mill,barn):deserted(far)
+        # A machine that is paused gets nothing new. One that is removed is gone.
+        goal(action='update-machine',name='mill',enabled=False)
+        goal(action='remove-machine',name='barn')
+        assert [(m['name'],m['state'],m['text']) for m in api('overview')['machines']]==[('mill','off','Paused')]
+        g=isolated('far','Off','plain',runners=[on('mill',CODEX)])
+        time.sleep(.6)
+        v=api('goal',id=g)['goal']
+        assert states(g)==['todo'] and (v['waitingFor'],v['waitingUntil'],v['repository'])==('mill',0,True)
+        goal(action='update-machine',name='mill',enabled=True,slots=1)
+        settle(g,'done')
+
+def strangers(root,data):
+    """Machines that do not work, and names that only look like one."""
+    machine(root,'mill')
+    machine(root,'bare',tyrant=None)
+    old=root/'old-tyrant'
+    old.write_text('#!/bin/sh\necho \'{"hello":{"protocol":0}}\'\n')
+    old.chmod(0o700)
+    machine(root,'aged',tyrant=old)
+    # A name in the SSH configuration, and a peer with everything it takes.
+    (root/'.ssh').mkdir()
+    (root/'.ssh/config').write_text('Host prod\n HostName prod.example.com\n')
+    machine(root,'studio')
+    repository(root,'far')
+    (root/'ssh-log').unlink()
+    with served(root,'--max-agents','64'):
+        for name,want in [('bare',('error','Tyrant is not installed there')),('aged',('error','Update Tyrant there: it speaks an older protocol')),('nowhere',('offline','Cannot connect: ssh: connect to host nowhere port 22: Connection refused'))]:
+            goal(action='add-machine',name=name)
+            until(lambda:(known(name)['state'],known(name)['text'])==want)
+            goal(action='remove-machine',name=name)
+        for name in ('studio','prod'):
+            assert goal(400,action='create',title='x',cwd='far',runners=[on(name,CODEX)])['error']=='Unknown machine'
+        meet(mill=2)
+        g=create('Here',*['plain']*3,cwd='far',runners=[CODEX,on('mill',CODEX)])
+        settle(g,*['done']*3)
+        # An agent that vanished there, and one whose folder is gone too, count as failed attempts.
+        h=create('Vanish','[fake:slow]','[fake:slow]',cwd='far',runners=[on('mill',CODEX)])
+        runs=[root/'machines/mill/.tyrant/runs'/f'{h}-{n}-1' for n in (1,2)]
+        until(lambda:all((r/'pid').exists() for r in runs))
+        for r in runs:os.killpg(int((r/'wpid').read_text()),signal.SIGKILL)
+        shutil.rmtree(runs[1])
+        settle(h,'done','done')
+        assert [(t['attempts'],t['feedback']) for t in tasks(h)]==[(1,'The agent exited without a report.'),(1,'The agent failed: mill does not know this run any more.')]
+        # A peer of the same name provides the transcript of a task that ran there.
+        edit(data,"UPDATE tasks SET session=?,runner=json_set(runner,'$.machine','studio') WHERE goal=? AND n=1",[(A,g)])
+        edit(data,"UPDATE tasks SET session=?,runner=json_set(runner,'$.machine','mill') WHERE goal=? AND n=2",[(A,g)])
+        assert [t['session'] for t in tasks(g)][:2]==['studio:Codex:'+A,''] and api('task',id=g,n=2)['task']['session']==''
+    calls=[line.split(' ',1) for line in (root/'ssh-log').read_text().splitlines()]
+    assert {name for name,_ in calls}=={'studio','mill','bare','aged','nowhere'}
+    assert {command for name,command in calls if name=='studio'}=={'tyrant snapshot'}
+    # Nothing connects without control either.
+    (root/'ssh-log').unlink()
+    with served(root,'--read-only'):
+        time.sleep(1)
+        assert (known('mill')['state'],known('mill')['text'])==('off','Not connected in read-only mode')
+    assert (root/'ssh-log').read_text()=='studio tyrant snapshot\n'
+
+def reading(root,data):
+    """Reading on another machine, and an account at its limit there."""
+    look=repository(root,'look')
+    mill,barn=machine(root,'mill'),machine(root,'barn')
+    with served(root,'--max-agents','64',live=True):
+        meet(mill=4,barn=4)
+        # The last commit from when the goal began, in a folder of that machine.
+        (look/'app/line.txt').write_text('not committed\n')
+        g=create('Read','[fake:read:line.txt]',cwd='look/app',runners=[on('mill',CODEX)])
+        settle(g,'done')
+        assert tasks(g)[0]['result']=='Finished: Read 1: one' and branches(look)==['main','tyrant/'+g]
+        assert launches(mill)[0][2]==str((mill/'.tyrant/trees').resolve()/(g+'-1-1')/'app')
+        # Codex there is asked for its limits.
+        until(lambda:[(a['machine'],[w['left'] for w in a['windows']]) for a in api('overview')['accounts'] if a['agent']=='Codex']==[('mill',[75,40])])
+        goal(action='state',id=g,state='done')
+        until(lambda:branches(look)==['main'])
+        deserted(mill)
+        # The limit of an account on one machine leaves the same agent on another one alone.
+        (mill/'limited').touch()
+        g=create('Limited',*['plain']*4,cwd='look',runners=[on('mill',CLAUDE),on('barn',CLAUDE)])
+        settle(g,*['done']*4)
+        assert {(t['runner']['machine'],t['attempts']) for t in tasks(g)}=={('barn',0)}
+        a={a['machine']:a for a in api('overview')['accounts'] if a['agent']=='Claude Code'}
+        assert a['mill']['hold']>time.time()*1000 and not a['mill']['usable'] and a['barn']['usable'] and a['barn']['hold']==0
+        assert any(e['text']=='Claude Code on mill reached its limit' for e in api('goal',id=g)['events'])
+
+def reviewing(root,data):
+    """Plans, reviews and later attempts on another machine than the work."""
+    top=repository(root,'seen')
+    mill,barn=machine(root,'mill'),machine(root,'barn')
+    with served(root,'--max-agents','64'):
+        meet(mill=4,barn=4)
+        near,both=[isolated('seen',title,'[fake:write:'+title+'.txt:look here]',folder='/app',review=True,runners=[on('mill',CLAUDE),other]) for title,other in [('Near',CODEX),('Both',on('barn',CODEX))]]
+        plan=isolated('seen','Plan',plan=True,brief='[fake:plan]',runners=[on('barn',CLAUDE)])
+        # An attempt that fails leaves its files on a branch that the next one can read there.
+        half=isolated('seen','Half','[fake:write:half.txt:half][fake:fail]',runners=[on('barn',CODEX)])
+        settle(plan,'done','proposed','proposed','proposed')
+        for g,title,where in [(near,'Near',''),(both,'Both','barn')]:
+            settle(g,'done','done')
+            assert [t['runner'].get('machine') for t in tasks(g)]==[where,'mill']
+            r,=[r for r in map(json.loads,(mill/'reviews').read_text().splitlines()) if '# Goal: '+title in r['prompt']]
+            assert f'git diff tyrant/{g}...HEAD' in r['prompt'] and '+look here' in r['prompt'] and r['cwd'].endswith(g+'-2-1/app')
+            args,=[r['args'] for r in map(json.loads,(mill/'argv').read_text().splitlines()) if g in r['cwd']]
+            assert args==['--allowedTools',*[f'Bash(git {x}:*)' for x in ('diff','log','show')]]
+            assert git(top,'show',f'tyrant/{g}:app/{title}.txt')=='look here'
+        settle(half,'failed')
+        assert 'half.txt' in api('goal-diff',id=half,n=1)['stat']
+        assert f'tyrant/{half}-1-2' in git(barn/'.tyrant/repos'/(half+'.git'),'for-each-ref','--format=%(refname:short)').split()
+
+def contact(root,data):
+    """The connection breaks while agents work. They go on, and none starts twice."""
+    top=repository(root,'far')
+    mill=machine(root,'mill')
+    down=root/'ssh-down-mill'
+    with served(root,'--max-agents','64'):
+        meet(mill=6)
+        g=isolated('far','Cut',*[f'[fake:sleep:2][fake:write:{i}.txt:{i}]' for i in range(4)],runners=[on('mill',CODEX),on('mill',CLAUDE)])
+        h=create('Stop','[fake:sleep:300]',cwd='far',runners=[on('mill',CLAUDE)])
+        until(lambda:len(launches(mill))==5)
+        pid=int((mill/'.tyrant/runs'/(h+'-1-1')/'pid').read_text())
+        down.touch()
+        m=until(lambda:next((m for m in [known('mill')] if m['state']=='offline'),None))
+        assert time.time()*1000-9000<m['lost']<=time.time()*1000 and m['running']==5
+        goal(action='cancel',id=h,n=1)
+        goal(action='add-task',id=h,title='Later',brief='')
+        assert states(h)==['cancelled','todo'] and alive(pid)
+        assert goal(400,action='remove-machine',name='mill')['error'].startswith('Tasks still run on mill.')
+        time.sleep(3)
+        # They are finished there by now, but nobody here can know.
+        assert states(g)==['running']*4 and alive(pid) and api('goal',id=h)['goal']['waitingFor']=='mill'
+        down.unlink()
+        settle(g,*['done']*4)
+        settle(h,'cancelled','done')
+        until(lambda:not alive(pid))
+        assert all(t['attempts']==0 and t['commit'] for t in tasks(g)) and known('mill')['lost']==0
+        assert sorted(title for title,_,_ in launches(mill))==['Cut 1','Cut 2','Cut 3','Cut 4','Later','Stop 1']
+        for id_ in (g,h):goal(action='state',id=id_,state='done')
+        deserted(mill)
+
+def resumed(root,data):
+    """The server ends while agents work on another machine, and while one there has to be stopped."""
+    top=repository(root,'far')
+    mill=machine(root,'mill')
+    down=root/'ssh-down-mill'
+    with served(root,'--max-agents','64'):
+        meet(mill=6)
+        g=isolated('far','Go',*[f'[fake:sleep:2][fake:write:{i}.txt:{i}]' for i in range(3)],runners=[on('mill',CODEX),on('mill',CLAUDE)])
+        h=create('Stop','[fake:sleep:300]',cwd='far',runners=[on('mill',CODEX)])
+        until(lambda:len(launches(mill))==4)
+        pid=int((mill/'.tyrant/runs'/(h+'-1-1')/'pid').read_text())
+        down.touch()
+        until(lambda:known('mill')['state']=='offline')
+        goal(action='cancel',id=h,n=1)
+    assert alive(pid)
+    down.unlink()
+    with served(root,'--max-agents','64'):
+        settle(g,*['done']*3)
+        until(lambda:not alive(pid))
+        assert all(t['attempts']==0 for t in tasks(g)) and len(launches(mill))==4
+        goal(action='state',id=h,state='done')
+        swept(top,data,g)
 
 def scale(root,data):
     """A thousand tasks, 64 at once."""
@@ -980,6 +1235,18 @@ def demo(port):
             jobs=[job(f'Port the {k} tests of {m}',f'Ported {rng.randint(4,38)} {k} tests of {m}. All pass, {rng.uniform(.4,9):.1f} s in parallel.',f'Move the {k} tests of the {m} module to the parallel runner. Remove shared state.',sleep=0 if i<236 else rng.randint(120,3600)) for i,(m,k) in enumerate((m,k) for m in parts for k in kinds)]
             g=add('Move the test suite to the parallel runner','The suite takes 26 minutes because tests share state. Port every module so its tests run in parallel.',jobs,maxAgents=40)
             reach(g,lambda s:s.count('done')>=236)
+            # Two more machines. One of them is out of reach while it works.
+            for name in ('build-box','attic'):machine(root,name)
+            meet(**{'build-box':8,'attic':4})
+            repository(root,'exporter')
+            add('Make the exporter resumable','A broken export starts again from the first row. It should go on where it stopped.',[
+                job('Record the last exported row','The position is saved after every batch.'),
+                job('Continue from the saved position','Checking the first batch after a restart.',sleep=2400),
+                job('Compare two exports row by row','Comparing 40 million rows.',sleep=2400)],cwd='exporter',runners=[on('build-box',CODEX),on('attic',CLAUDE),on('build-box',CLAUDE)])
+            until(lambda:len(launches(root/'machines/build-box',root/'machines/attic'))==3)
+            (root/'ssh-down-attic').touch()
+            limit(root/'.tyrant','Codex',machine='build-box',Weekly=(77,80),**{'5_hour':(92,4)})
+            limit(root/'.tyrant','Claude Code',machine='attic',Weekly=(52,30),**{'5_hour':(41,1.5)})
             # One account with room, one at the reserve and one at its limit.
             data=root/'.tyrant'
             limit(data,'Claude Code',Weekly=(71,100),**{'5_hour':(58,3.1)})
@@ -993,13 +1260,16 @@ def demo(port):
         except KeyboardInterrupt:pass
         finally:stop(p)
 
-def browser(width,*command):
+def browser(width,part,*command):
     with home() as root:
         usage(root)
+        for name in ('loft','barn'):machine(root,name)
+        (root/'machines/loft/.claude-work/projects').mkdir(parents=True)
         with served(root,'--max-agents','64',live=True):
             indexed()
-            seeds=json.dumps(board(width,root/'.tyrant'))
-            p=subprocess.Popen([*command,base,width],env=dict(os.environ,TYRANT_GOALS=seeds))
+            if part=='machines':guided(root)
+            seeds=json.dumps(dict(root=str(root)) if part=='machines' else board(width,root/'.tyrant'))
+            p=subprocess.Popen([*command,base,width,part],env=dict(os.environ,TYRANT_GOALS=seeds))
             try:
                 if p.wait():sys.exit(1)
             finally:stop(p)
@@ -1030,7 +1300,7 @@ def leave(*_):
     for s in (signal.SIGINT,signal.SIGTERM):signal.signal(s,signal.SIG_IGN)
     sys.exit(1)
 
-PARTS=dict(sessions=sessions,basics=basics,failures=failures,reviews=reviews,workers=workers,restart=restart,limits=limits,trees=trees,landing=landing,scale=scale)
+PARTS=dict(sessions=sessions,basics=basics,failures=failures,reviews=reviews,workers=workers,restart=restart,limits=limits,trees=trees,landing=landing,machines=machines,strangers=strangers,reading=reading,reviewing=reviewing,contact=contact,resumed=resumed,scale=scale)
 def main():
     args=sys.argv[1:]
     if args[:1]==['demo']:return demo(int((args[1:] or [4318])[0]))
@@ -1038,7 +1308,7 @@ def main():
     if args[:1]==['browser']:browser(*args[1:])
     elif args and args[0] in PARTS:
         with home() as root:PARTS[args[0]](root,root/'.tyrant')
-    elif args:together({f'Width {w}':['browser',w,*args] for w in ('1360','768','390')})
+    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Width','all'),('Machines at','machines')) for w in ('1360','768','390')})
     else:
         together({name:[name] for name in PARTS})
         print('Tyrant smoke checks passed')

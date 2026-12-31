@@ -208,20 +208,42 @@ choose which profile to start under.
 
 ## Other machines
 
+### Run agents there
+
+On Command, press **Add machine** and enter a name that `ssh NAME` accepts
+without a password. Then tick that machine's agents when you create a goal.
+
+The other machine needs `git`, signed-in agent CLIs, and the `tyrant` binary on
+its `PATH` or in `~/.tyrant/bin`. Nothing else: no open port, no copy of your
+repository, no configuration.
+
+- Tyrant connects only to machines you add, never to others in your SSH
+  configuration.
+- The goal's branch travels there and the finished work comes back through Git
+  over the same SSH access. Everything lands on this computer.
+- Because of that, the goal's folder must be in a Git repository, and goals that
+  edit files must give each task its own copy.
+- If the connection drops, agents there keep working. Tyrant picks up their
+  results when it is back and does not start the same run twice.
+- Credentials stay on the machine they belong to, and each machine's accounts
+  have their own limits and reserve.
+- Git LFS files and submodules are not sent.
+
+### See their history
+
 ```sh
 tyrant serve --peer my-laptop
 ```
 
-`my-laptop` is an SSH host you can already reach without a password prompt, with
-`tyrant` on its `PATH`. Every two minutes Tyrant runs `tyrant snapshot` there and
-lists that machine's conversations, read-only. Credentials stay on the machine
-they belong to; a peer only sends transcripts.
+Every two minutes Tyrant runs `tyrant snapshot` on that machine and lists its
+conversations, read-only. This is separate from running agents there.
 
 ## Privacy and safety
 
 - **Local only.** The listener binds to IPv4 loopback. Tyrant has no telemetry
   and makes no outbound connections of its own; the only network use is the
-  `ssh` you ask for with `--peer`, and whatever the agent CLIs do themselves.
+  `ssh` to machines you add or name with `--peer`, and whatever the agent CLIs do
+  themselves.
 - **Requests are checked.** Each one must carry the expected `Host`, a
   same-origin `Origin` and a per-process token. Pages are served with a strict
   Content Security Policy and no inline script.
@@ -245,6 +267,7 @@ they belong to; a peer only sends transcripts.
 | "Access expired. Reload Tyrant." | Tyrant was restarted. Reload the page |
 | "New agent" is missing | Tyrant was started with `--read-only` |
 | Claude limits are empty | Install the status-line wrapper, then send one message in that Claude session |
+| A machine says "Tyrant is not installed there" | Copy the binary to `~/.tyrant/bin/tyrant` on that machine. It must be built for its system |
 | A peer shows nothing | Check that `ssh ALIAS tyrant check` works from this machine without a prompt |
 
 ## Development
@@ -274,6 +297,7 @@ python3 tests/smoke.py node tests/browser.cjs
 | `src/usage.rs` | Accounts, limit windows, Claude status-line capture |
 | `src/goals.rs` | Goals, tasks, notes and events; prompts and reports |
 | `src/worker.rs` | Runs goal agents and decides what starts next |
+| `src/machine.rs`, `src/host.rs` | Agents on other machines: this side and the far side |
 | `src/tree.rs` | Git worktrees, landing and merging |
 | `src/web.rs` | HTTP API and embedded page |
 | `web/` | The dashboard: plain HTML, CSS and JavaScript, no build step |
@@ -287,7 +311,8 @@ their tests use fake agents, including a run of 1,000 tasks. With real agents th
 have been tried on small goals with Claude Code. Linux should
 work but is untested, and Windows has not been tried. Managed sessions live in
 memory, so restarting Tyrant ends its control of them (their transcripts
-remain). Other machines are read-only. See [docs/design.md](docs/design.md) for
+remain). Running agents on other machines is tested only with a simulated SSH
+connection so far. See [docs/design.md](docs/design.md) for
 what is built and what is planned.
 
 ## License

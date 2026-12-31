@@ -36,6 +36,7 @@ const LIMITED: &str =
 const DECISION: &str = "Decision:";
 const STALE: &str = "Task changed. Reload the goal.";
 const NO_REPOSITORY: &str = "This folder is not a Git repository with a commit.";
+const NO_COPIES: &str = "Give each task its own copy to use other machines.";
 const STARTED: &str = "Agents already work on this goal. Start a new goal to change this.";
 const SCHEMA: &str = r#"
 CREATE TABLE goals(id TEXT PRIMARY KEY,title TEXT NOT NULL,brief TEXT NOT NULL,cwd TEXT NOT NULL,
@@ -60,6 +61,9 @@ PRAGMA user_version=1;"#;
 /// Run on every start, so an existing database gets these too: an index for the counts of recent
 /// events, every session a task ever used, since a retry replaces the one on the task, and what is
 /// known about the limits of each account.
+/// `machines` are the ones the human added, with what they last said about themselves. `away` holds
+/// every run on them that is not cleaned up yet, see `Away`, with what to restore if it never
+/// started. `homes` says where a goal has a repository.
 const EXTRA: &str = "CREATE INDEX IF NOT EXISTS events_kind ON events(kind,at,goal);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,goal TEXT NOT NULL,n INTEGER NOT NULL);
 INSERT OR IGNORE INTO sessions SELECT session,goal,n FROM tasks WHERE session!='';
@@ -67,7 +71,18 @@ CREATE TRIGGER IF NOT EXISTS task_session AFTER UPDATE OF session ON tasks WHEN 
  BEGIN INSERT OR REPLACE INTO sessions VALUES(new.session,new.goal,new.n); END;
 CREATE TABLE IF NOT EXISTS accounts(agent TEXT NOT NULL,profile TEXT NOT NULL,
  windows TEXT NOT NULL DEFAULT '[]',at INTEGER NOT NULL DEFAULT 0,hold INTEGER NOT NULL DEFAULT 0,
- reason TEXT NOT NULL DEFAULT '',PRIMARY KEY(agent,profile));";
+ reason TEXT NOT NULL DEFAULT '',machine TEXT NOT NULL DEFAULT '',PRIMARY KEY(machine,agent,profile));
+CREATE TABLE IF NOT EXISTS machines(name TEXT PRIMARY KEY,slots INTEGER NOT NULL,
+ enabled INTEGER NOT NULL DEFAULT 1,added INTEGER NOT NULL,hello TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS away(run TEXT PRIMARY KEY,goal TEXT NOT NULL,n INTEGER NOT NULL,
+ machine TEXT NOT NULL,agent TEXT NOT NULL,state TEXT NOT NULL,spec TEXT NOT NULL,
+ before TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS homes(goal TEXT NOT NULL,machine TEXT NOT NULL,PRIMARY KEY(goal,machine));";
+/// The first accounts were all on this computer, and their key did not say so. The table is made
+/// again by `EXTRA`.
+const OLD_ACCOUNTS: &str = "BEGIN; ALTER TABLE accounts RENAME TO old_accounts;";
+const NEW_ACCOUNTS: &str = "INSERT INTO accounts(agent,profile,windows,at,hold,reason)
+ SELECT agent,profile,windows,at,hold,reason FROM old_accounts; DROP TABLE old_accounts; COMMIT;";
 /// Columns that came after the first version. Added on start where they are missing.
 /// `folder` is the goal's folder in its repository, `tip` the newest landed commit, `merged` the one
 /// the human merged, and `sweep` counts reasons to tidy the worktrees. `land` says how a task that
@@ -151,7 +166,20 @@ pub struct Runner {
     pub agent: String,
     pub profile: String,
     pub model: String,
+    /// Empty for this computer.
+    pub machine: String,
 }
+impl Runner {
+    fn key(&self) -> Key {
+        (
+            self.machine.clone(),
+            self.agent.clone(),
+            self.profile.clone(),
+        )
+    }
+}
+/// An account: machine, agent and profile.
+type Key = (String, String, String);
 #[derive(Clone, Default)]
 pub struct Goal {
     pub title: String,
@@ -236,7 +264,7 @@ pub struct Report {
     pub unreported: bool,
 }
 /// What a run left behind once it is over.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Outcome {
     pub text: String,
     pub ok: bool,
@@ -269,6 +297,7 @@ impl Landing {
 /// What decides which worktrees and branches of a goal are still needed.
 pub struct Sweep {
     pub trees: Trees,
+    pub isolate: bool,
     pub done: bool,
     pub delivered: bool,
     pub tasks: Vec<Task>,
@@ -292,18 +321,102 @@ impl Account {
             .filter(move |(_, reset)| *reset > now)
     }
 }
+/// What another machine says about itself when the connection starts.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Hello {
+    pub protocol: i64,
+    pub version: String,
+    pub agents: Vec<String>,
+    pub profiles: Vec<Profile>,
+    pub git: bool,
+}
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Profile {
+    pub path: String,
+    pub name: String,
+}
+impl Hello {
+    fn has(&self, agent: &str, profile: &str) -> bool {
+        self.agents.iter().any(|a| a == agent)
+            && (agent == "Codex" || self.profiles.iter().any(|p| p.path == profile))
+    }
+}
+/// The connection to a machine, as its thread sees it.
+#[derive(Clone, Default)]
+struct Contact {
+    /// connecting, connected, offline or error.
+    state: &'static str,
+    text: String,
+    since: i64,
+    /// When the contact was lost. 0 while there is contact.
+    lost: i64,
+    /// Nothing starts there before this time, because of `reason`.
+    hold: i64,
+    reason: String,
+}
+/// Another machine that the human added.
+pub struct Machine {
+    name: String,
+    slots: i64,
+    enabled: bool,
+    hello: Hello,
+    /// Runs there, with those that were cancelled and may not have stopped yet.
+    running: i64,
+    contact: Contact,
+}
+impl Machine {
+    fn open(&self, now: i64) -> bool {
+        self.enabled && self.contact.state == "connected" && self.contact.hold <= now
+    }
+    fn json(&self, now: i64) -> Value {
+        let c = &self.contact;
+        let (state, text) = match c.state {
+            _ if !self.enabled => ("off", "Paused"),
+            "connected" if c.hold > now => ("error", c.reason.as_str()),
+            "" => ("connecting", "Connecting…"),
+            state => (state, c.text.as_str()),
+        };
+        json!({"name":self.name,"slots":self.slots,"enabled":self.enabled,"state":state,"text":text,
+            "since":c.since,"lost":c.lost,"running":self.running,"agents":self.hello.agents,
+            "profiles":self.hello.profiles,"version":self.hello.version})
+    }
+}
+/// A run on another machine. Its state is saved before the step it names, so whatever happens in
+/// between, a run is only given up if it can never have started:
+/// `new` was not sent yet, `sent` may have arrived, `going` is confirmed, `stop` was cancelled and
+/// may still run, `over` only has to be cleaned up.
+pub struct Away {
+    pub run: String,
+    pub goal: String,
+    pub n: i64,
+    pub agent: String,
+    pub state: String,
+}
 /// Every known account, to decide which of them may work now.
 #[derive(Default)]
 pub struct Limits {
-    /// By agent and profile.
-    accounts: BTreeMap<(String, String), Account>,
+    accounts: BTreeMap<Key, Account>,
+    machines: Vec<Machine>,
     /// This percentage of every account stays with the human.
     reserve: f64,
     now: i64,
 }
 impl Limits {
     fn get(&self, r: &Runner) -> Option<&Account> {
-        self.accounts.get(&(r.agent.clone(), r.profile.clone()))
+        self.accounts.get(&r.key())
+    }
+    /// Whether work for this runner reaches its machine.
+    fn reaches(&self, r: &Runner) -> bool {
+        r.machine.is_empty()
+            || self.machines.iter().any(|m| {
+                m.name == r.machine && m.open(self.now) && m.hello.has(&r.agent, &r.profile)
+            })
+    }
+    /// The same with a free slot there. This computer has as many as there are altogether.
+    fn takes(&self, r: &Runner) -> bool {
+        let full = |m: &Machine| m.name == r.machine && m.running >= m.slots;
+        self.reaches(r) && !self.machines.iter().any(full)
     }
     /// When a worker may start on this account, in ms. 0 is now.
     fn opens(&self, a: &Account) -> i64 {
@@ -331,6 +444,8 @@ pub struct Start {
     pub n: i64,
     pub run: String,
     pub spec: Value,
+    /// It starts on another machine, whose thread takes it from `away`.
+    pub away: bool,
 }
 pub struct Running {
     pub goal: String,
@@ -338,6 +453,7 @@ pub struct Running {
     pub run: String,
     pub updated: i64,
     pub codex: bool,
+    pub machine: String,
 }
 
 pub fn now() -> i64 {
@@ -544,7 +660,7 @@ pub fn compose(
     }
     out
 }
-/// The runner for the next attempt. None while every account is at its limit.
+/// The runner for the next attempt. None while every account is at its limit or out of reach.
 /// `reviewed` is the runner whose work is being checked. Another agent is the better reviewer.
 pub fn pick<'a>(
     runners: &'a [Runner],
@@ -552,7 +668,8 @@ pub fn pick<'a>(
     reviewed: Option<&Runner>,
     limits: &Limits,
 ) -> Option<&'a Runner> {
-    let mut open: Vec<_> = runners.iter().filter(|r| limits.free(r) == 0).collect();
+    let usable = |r: &&Runner| limits.free(r) == 0 && limits.takes(r);
+    let mut open: Vec<_> = runners.iter().filter(usable).collect();
     let failed = |r: &Runner| task.attempts > 0 && task.runner.as_ref() == Some(r);
     if task.kind == "review" {
         // The first of the best. False sorts before true.
@@ -648,21 +765,22 @@ fn note(tx: &Transaction, goal: &str, n: i64, text: &str) -> Result<()> {
     Ok(())
 }
 /// Keep these windows. One that is not named keeps its last known state.
-fn learn(c: &Connection, agent: &str, profile: &str, windows: &[Window]) -> Result<()> {
+fn learn(c: &Connection, key: &Key, windows: &[Window]) -> Result<()> {
     if windows.is_empty() {
         return Ok(());
     }
-    let sql = "SELECT windows FROM accounts WHERE agent=? AND profile=?";
+    let (machine, agent, profile) = key;
+    let sql = "SELECT windows FROM accounts WHERE machine=? AND agent=? AND profile=?";
     let old: Option<String> = c
-        .query_row(sql, [agent, profile], |r| r.get(0))
+        .query_row(sql, [machine, agent, profile], |r| r.get(0))
         .optional()?;
     let mut all: Vec<Window> = decode(old.unwrap_or_default());
     all.retain(|w| windows.iter().all(|x| x.name != w.name));
     all.extend_from_slice(windows);
     c.execute(
-        "INSERT INTO accounts(agent,profile,windows,at) VALUES(?,?,?,?)
+        "INSERT INTO accounts(machine,agent,profile,windows,at) VALUES(?,?,?,?,?)
          ON CONFLICT DO UPDATE SET windows=excluded.windows,at=excluded.at",
-        params![agent, profile, json!(all).to_string(), now()],
+        params![machine, agent, profile, json!(all).to_string(), now()],
     )?;
     Ok(())
 }
@@ -689,9 +807,10 @@ fn shift(tx: &Transaction, goal: &str, n: i64, state: &str) -> Result<()> {
     )?;
     Ok(())
 }
-/// Ask for the worktrees of a goal to be tidied.
+/// Ask for the worktrees of a goal to be tidied, or the branch it needed for other machines.
 fn sweep(tx: &Transaction, goal: &str) -> Result<()> {
-    let sql = "UPDATE goals SET sweep=sweep+1 WHERE id=? AND isolate";
+    let sql = "UPDATE goals SET sweep=sweep+1
+        WHERE id=? AND (isolate OR EXISTS(SELECT 1 FROM homes WHERE goal=goals.id))";
     tx.execute(sql, [goal])?;
     Ok(())
 }
@@ -712,6 +831,37 @@ fn done(tx: &Transaction, id: &str, t: &Task, land: i64) -> Result<()> {
         _ => format!("{}: {}", t.title, t.result),
     };
     event(tx, id, t.n, "task.done", &text)
+}
+/// Stop the run of a task that is being cancelled. One here is added to `runs`, to be signalled.
+/// One elsewhere is stopped by the thread of its machine, once that can be reached.
+fn halt(tx: &Transaction, t: &Task, runs: &mut Vec<String>) -> Result<()> {
+    if t.runner.as_ref().is_none_or(|r| r.machine.is_empty()) {
+        runs.push(t.run.clone());
+        return Ok(());
+    }
+    tx.execute("DELETE FROM away WHERE run=? AND state='new'", [&t.run])?;
+    tx.execute("UPDATE away SET state='stop' WHERE run=?", [&t.run])?;
+    Ok(())
+}
+/// Return a task whose run elsewhere never started. It is as it was before.
+fn unstart(tx: &Transaction, run: &str, why: &str) -> Result<()> {
+    let sql = "DELETE FROM away WHERE run=? AND state IN ('new','sent') RETURNING goal,n,before";
+    let row = tx.query_row(sql, [run], |r| {
+        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+    });
+    let Some((id, n, before)) = row.optional()? else {
+        return Ok(());
+    };
+    let t = task(tx, &id, n)?;
+    if t.state != "running" || t.run != run {
+        return Ok(());
+    }
+    let [runner, run, session]: [String; 3] = decode(before);
+    let sql = "UPDATE tasks SET runner=?,run=?,session=? WHERE goal=? AND n=?";
+    tx.execute(sql, params![runner, run, session, id, n])?;
+    shift(tx, &id, n, "todo")?;
+    let text = format!("{}: {why}", t.title);
+    event(tx, &id, n, "task.returned", &text)
 }
 /// Count a failed attempt. The last one gives up. A review that gives up lets the work through.
 fn fail(tx: &Transaction, goal: &str, t: &Task, feedback: &str) -> Result<()> {
@@ -743,9 +893,15 @@ fn postpone(tx: &Transaction, goal: &str, t: &Task, at: i64, reason: &str) -> Re
         .unwrap_or(limits.now + 15 * 60_000)
         .clamp(limits.now + 60_000, limits.now + 8 * 24 * 3_600_000);
     tx.execute(
-        "INSERT INTO accounts(agent,profile,hold,reason) VALUES(?,?,?,?)
+        "INSERT INTO accounts(machine,agent,profile,hold,reason) VALUES(?,?,?,?,?)
          ON CONFLICT DO UPDATE SET hold=excluded.hold,reason=excluded.reason",
-        params![runner.agent, runner.profile, at, clip(reason, 300)],
+        params![
+            runner.machine,
+            runner.agent,
+            runner.profile,
+            at,
+            clip(reason, 300)
+        ],
     )?;
     let feedback = match t.feedback.as_str() {
         "" => LIMITED.into(),
@@ -758,6 +914,9 @@ fn postpone(tx: &Transaction, goal: &str, t: &Task, at: i64, reason: &str) -> Re
     let mut name = runner.agent;
     if let Some(profile) = Path::new(&runner.profile).file_name() {
         name = format!("{name} · {}", profile.to_string_lossy())
+    }
+    if !runner.machine.is_empty() {
+        name = format!("{name} on {}", runner.machine)
     }
     let text = format!("{name} reached its limit");
     event(tx, goal, t.n, "task.limited", &text)
@@ -803,7 +962,7 @@ fn goal_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "write": r.get::<_, bool>("write")?,
         "maxAgents": r.get::<_, i64>("max_agents")?,
         "review": r.get::<_, bool>("review")?,
-        "runners": decode::<Value>(r.get("runners")?),
+        "runners": decode::<Vec<Runner>>(r.get("runners")?),
         "counts": counts,
         "total": r.get::<_, i64>("total")?,
         "needs": r.get::<_, i64>("needs")?,
@@ -821,7 +980,8 @@ fn goal_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
     });
     if full {
         v["brief"] = json!(r.get::<_, String>("brief")?);
-        v["created"] = json!(r.get::<_, i64>("created")?)
+        v["created"] = json!(r.get::<_, i64>("created")?);
+        v["repository"] = json!(!r.get::<_, String>("base_commit")?.is_empty())
     }
     Ok(v)
 }
@@ -830,7 +990,14 @@ fn task_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
     let t = task_row(r)?;
     let cut = |s: &str, size| if full { s.into() } else { clip(s, size) };
     let session = match &t.runner {
-        Some(r) if !t.session.is_empty() => format!("Local:{}:{}", r.agent, t.session),
+        Some(r) if !t.session.is_empty() => {
+            let machine = if r.machine.is_empty() {
+                "Local"
+            } else {
+                &r.machine
+            };
+            format!("{machine}:{}:{}", r.agent, t.session)
+        }
         _ => String::new(),
     };
     Ok(
@@ -853,67 +1020,93 @@ fn collect<T>(
         .collect::<rusqlite::Result<_>>()?)
 }
 
+fn key(r: &Row) -> rusqlite::Result<Key> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+}
+/// What the accounts allow. `Store::limits` adds the machines.
 fn limits(c: &Connection, reserve: f64) -> Result<Limits> {
-    let sql = "SELECT agent,profile,windows,at,hold,reason FROM accounts";
+    let sql = "SELECT machine,agent,profile,windows,at,hold,reason FROM accounts";
     let accounts = collect(c, sql, [], |r| {
         let account = Account {
-            windows: decode(r.get(2)?),
-            at: r.get(3)?,
-            hold: r.get(4)?,
-            reason: r.get(5)?,
+            windows: decode(r.get(3)?),
+            at: r.get(4)?,
+            hold: r.get(5)?,
+            reason: r.get(6)?,
         };
-        Ok(((r.get(0)?, r.get(1)?), account))
+        Ok((key(r)?, account))
     })?;
     Ok(Limits {
         accounts: accounts.into_iter().collect(),
+        machines: vec![],
         reserve,
         now: now(),
     })
 }
 /// Add when this goal can go on, if only the limits of its accounts hold it up. Otherwise 0.
+/// `waitingFor` is a machine, if none of the goal's can be reached.
 fn waiting(c: &Connection, goal: &mut Value, limits: &Limits) -> Result<()> {
-    let mut until = 0;
+    let (mut until, mut machine) = (0, String::new());
     let counts = &goal["counts"];
     if goal["state"] == "active" && counts["running"] == 0 && counts["todo"] != 0 {
         let runners: Vec<Runner> = serde_json::from_value(goal["runners"].clone())?;
-        until = runners.iter().map(|r| limits.free(r)).min().unwrap_or(0);
-        if until > 0 {
+        let (near, far): (Vec<_>, Vec<_>) = runners.into_iter().partition(|r| limits.reaches(r));
+        until = near.iter().map(|r| limits.free(r)).min().unwrap_or(0);
+        if near.is_empty() {
+            machine = far.into_iter().next().unwrap_or_default().machine
+        }
+        if until > 0 || !machine.is_empty() {
             let sql = format!("SELECT EXISTS(SELECT 1 FROM tasks t WHERE goal=? AND {READY})");
-            let ready: bool = c.query_row(&sql, [goal["id"].as_str()], |r| r.get(0))?;
-            until *= i64::from(ready)
+            if !c.query_row(&sql, [goal["id"].as_str()], |r| r.get(0))? {
+                until = 0;
+                machine.clear()
+            }
         }
     }
     goal["waitingUntil"] = json!(until);
+    goal["waitingFor"] = json!(machine);
     Ok(())
 }
 /// The accounts that open goals use, and all others with known windows.
 fn accounts(c: &Connection, limits: &Limits) -> Result<Vec<Value>> {
-    let pair = |r: &Row| Ok((r.get(0)?, r.get(1)?));
-    let mut all: BTreeMap<(String, String), Account> = limits
+    let mut all: BTreeMap<Key, Account> = limits
         .accounts
         .iter()
         .filter(|(_, a)| !a.windows.is_empty())
         .map(|(key, a)| (key.clone(), a.clone()))
         .collect();
     let sql =
-        "SELECT DISTINCT r.value->>'agent',r.value->>'profile' FROM goals,json_each(runners) r
-        WHERE state!='done'";
-    for key in collect(c, sql, [], pair)? {
+        "SELECT DISTINCT coalesce(r.value->>'machine',''),r.value->>'agent',r.value->>'profile'
+        FROM goals,json_each(runners) r WHERE state!='done'";
+    for key in collect(c, sql, [], key)? {
         let known = limits.accounts.get(&key).cloned().unwrap_or_default();
         all.insert(key, known);
     }
-    let sql = "SELECT runner->>'agent',runner->>'profile',count(*) FROM tasks
-        WHERE state='running' GROUP BY 1,2";
-    let running: HashMap<(String, String), i64> =
-        collect(c, sql, [], |r| Ok((pair(r)?, r.get(2)?)))?
-            .into_iter()
-            .collect();
-    let row = |(key, a): (&(String, String), &Account)| {
+    // A goal may still name a machine that was removed.
+    all.retain(|key, _| key.0.is_empty() || limits.machines.iter().any(|m| m.name == key.0));
+    let sql = "SELECT coalesce(runner->>'machine',''),runner->>'agent',runner->>'profile',count(*)
+        FROM tasks WHERE state='running' GROUP BY 1,2,3";
+    let running: HashMap<Key, i64> = collect(c, sql, [], |r| Ok((key(r)?, r.get(3)?)))?
+        .into_iter()
+        .collect();
+    let row = |(key, a): (&Key, &Account)| {
         let hold = if a.hold > limits.now { a.hold } else { 0 };
-        json!({"agent":key.0,"profile":key.1,"windows":a.windows,"at":a.at,"hold":hold,
+        json!({"machine":key.0,"agent":key.1,"profile":key.2,"windows":a.windows,"at":a.at,"hold":hold,
             "reason":a.reason,"running":running.get(key).unwrap_or(&0),"usable":limits.opens(a)==0})
     };
     Ok(all.iter().map(row).collect())
+}
+/// Whether these settings allow work on other machines, which only get what is committed.
+fn reachable(runners: &[Runner], repository: bool, write: bool, isolate: bool) -> Result<()> {
+    if runners.iter().all(|r| r.machine.is_empty()) {
+        return Ok(());
+    }
+    if !repository {
+        return Err(NO_REPOSITORY.into());
+    }
+    if write && !isolate {
+        return Err(NO_COPIES.into());
+    }
+    Ok(())
 }
 
 pub struct Store {
@@ -922,6 +1115,8 @@ pub struct Store {
     reserve: u8,
     /// Holds the worktrees.
     trees: PathBuf,
+    /// By machine. Locked only for a moment, also while the database is.
+    contacts: Mutex<HashMap<String, Contact>>,
 }
 impl Store {
     pub fn open(dir: &Path, reserve: u8) -> Result<Self> {
@@ -944,11 +1139,17 @@ impl Store {
                 ))?
             }
         }
+        let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts'))
+            AND NOT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name='machine')";
+        if db.query_row(sql, [], |r| r.get(0))? {
+            db.execute_batch(&[OLD_ACCOUNTS, EXTRA, NEW_ACCOUNTS].concat())?
+        }
         db.execute_batch(EXTRA)?;
         Ok(Self {
             db: Mutex::new(db),
             reserve,
             trees,
+            contacts: Mutex::default(),
         })
     }
     fn trees(&self, id: &str, g: &Goal) -> Trees {
@@ -982,6 +1183,7 @@ impl Store {
             return Err(NO_REPOSITORY.into());
         }
         let isolate = g.write && place.is_some() && isolate.unwrap_or(true);
+        reachable(&g.runners, place.is_some(), g.write, isolate)?;
         let place = place.unwrap_or_default();
         self.write(|tx| {
             let at = now();
@@ -1011,9 +1213,12 @@ impl Store {
     }
     pub fn update(&self, id: &str, e: &Edit) -> Result<()> {
         let old = goal(&self.db.lock().unwrap(), id)?;
-        let place = match e.isolate {
-            Some(true) => Some(tree::probe(Path::new(&old.cwd)).ok_or(NO_REPOSITORY)?),
-            _ => None,
+        let runners = e.runners.as_ref().unwrap_or(&old.runners);
+        let far = runners.iter().any(|r| !r.machine.is_empty());
+        let place = if e.isolate == Some(true) || far && old.base_commit.is_empty() {
+            Some(tree::probe(Path::new(&old.cwd)).ok_or(NO_REPOSITORY)?)
+        } else {
+            None
         };
         self.write(|tx| {
             let old = goal(tx, id)?;
@@ -1025,6 +1230,8 @@ impl Store {
             } else {
                 e.write.unwrap_or(old.write) && e.isolate.unwrap_or(old.isolate)
             };
+            let runners = e.runners.as_ref().unwrap_or(&old.runners);
+            reachable(runners, true, e.write.unwrap_or(old.write), isolate)?;
             tx.execute(
                 "UPDATE goals SET title=coalesce(?2,title),brief=coalesce(?3,brief),write=coalesce(?4,write),
                  max_agents=coalesce(?5,max_agents),review=coalesce(?6,review),runners=coalesce(?7,runners),
@@ -1101,11 +1308,11 @@ impl Store {
                 tx.execute(sql, params![id, n])?;
                 shift(tx, id, n, to)?
             }
-            let mut text = t.title;
             let mut runs = vec![];
             if t.state == "running" {
-                runs.push(t.run)
+                halt(tx, &t, &mut runs)?
             }
+            let mut text = t.title;
             match action {
                 "answer" => {
                     let sql = "UPDATE tasks SET answer=? WHERE goal=? AND n=?";
@@ -1136,7 +1343,7 @@ impl Store {
                 shift(tx, id, review.n, "cancelled")?;
                 event(tx, id, review.n, "task.cancelled", &review.title)?;
                 if review.state == "running" {
-                    runs.push(review.run)
+                    halt(tx, &review, &mut runs)?
                 }
             }
             finish(tx, id)?;
@@ -1183,8 +1390,9 @@ impl Store {
     }
 
     pub fn running(&self) -> Result<Vec<Running>> {
-        let sql = "SELECT goal,n,run,updated,runner->>'agent'='Codex' FROM tasks
-            WHERE state='running'";
+        let sql =
+            "SELECT goal,n,run,updated,runner->>'agent'='Codex',coalesce(runner->>'machine','')
+            FROM tasks WHERE state='running'";
         collect(&self.db.lock().unwrap(), sql, [], |r| {
             Ok(Running {
                 goal: r.get(0)?,
@@ -1192,6 +1400,7 @@ impl Store {
                 run: r.get(2)?,
                 updated: r.get(3)?,
                 codex: r.get(4)?,
+                machine: r.get(5)?,
             })
         })
     }
@@ -1201,30 +1410,219 @@ impl Store {
             AND EXISTS(SELECT 1 FROM tasks WHERE goal=g.id AND state='todo') ORDER BY created,id";
         collect(&self.db.lock().unwrap(), sql, [], |r| r.get(0))
     }
-    /// Whether an active goal uses Codex while its known windows are older than five minutes.
-    pub fn codex_due(&self) -> Result<bool> {
-        let sql = "SELECT EXISTS(SELECT 1 FROM goals,json_each(runners) r
-             WHERE state='active' AND r.value->>'agent'='Codex')
-            AND NOT EXISTS(SELECT 1 FROM accounts WHERE agent='Codex' AND at>?)";
+    /// Whether an active goal uses Codex there while its known windows are older than five minutes.
+    pub fn codex_due(&self, machine: &str) -> Result<bool> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM goals,json_each(runners) r WHERE state='active'
+             AND r.value->>'agent'='Codex' AND coalesce(r.value->>'machine','')=?1)
+            AND NOT EXISTS(SELECT 1 FROM accounts WHERE machine=?1 AND agent='Codex' AND at>?2)";
         let db = self.db.lock().unwrap();
-        Ok(db.query_row(sql, [now() - 5 * 60_000], |r| r.get(0))?)
+        Ok(db.query_row(sql, params![machine, now() - 5 * 60_000], |r| r.get(0))?)
     }
-    pub fn learn(&self, agent: &str, profile: &str, windows: &[Window]) -> Result<()> {
-        learn(&self.db.lock().unwrap(), agent, profile, windows)
+    pub fn learn(
+        &self,
+        machine: &str,
+        agent: &str,
+        profile: &str,
+        windows: &[Window],
+    ) -> Result<()> {
+        let key = (machine.into(), agent.into(), profile.into());
+        learn(&self.db.lock().unwrap(), &key, windows)
     }
     /// Try an account again now. A window that is used up is forgotten, because the human knows
     /// better. The next run reports it again. The reserve stays.
-    pub fn resume(&self, agent: &str, profile: &str) -> Result<()> {
+    pub fn resume(&self, machine: &str, agent: &str, profile: &str) -> Result<()> {
         self.write(|tx| {
             let limits = limits(tx, self.reserve.into())?;
-            let key = (agent.to_owned(), profile.to_owned());
+            let key = (machine.into(), agent.into(), profile.into());
             let a = limits.accounts.get(&key).ok_or("Unknown account")?;
             let mut windows = a.windows.clone();
             windows.retain(|w| w.left.is_none_or(|left| left >= 1.));
             tx.execute(
-                "UPDATE accounts SET hold=0,windows=? WHERE agent=? AND profile=?",
-                params![json!(windows).to_string(), agent, profile],
+                "UPDATE accounts SET hold=0,windows=? WHERE machine=? AND agent=? AND profile=?",
+                params![json!(windows).to_string(), machine, agent, profile],
             )?;
+            Ok(())
+        })
+    }
+    fn machines(&self, c: &Connection) -> Result<Vec<Machine>> {
+        let sql = "SELECT name,slots,enabled,hello,
+            (SELECT count(*) FROM away WHERE machine=name AND state!='over') FROM machines
+            ORDER BY added,name";
+        let mut all = collect(c, sql, [], |r| {
+            Ok(Machine {
+                name: r.get(0)?,
+                slots: r.get(1)?,
+                enabled: r.get(2)?,
+                hello: decode(r.get(3)?),
+                running: r.get(4)?,
+                contact: Contact::default(),
+            })
+        })?;
+        let contacts = self.contacts.lock().unwrap();
+        for m in &mut all {
+            m.contact = contacts.get(&m.name).cloned().unwrap_or_default()
+        }
+        Ok(all)
+    }
+    fn limits(&self, c: &Connection) -> Result<Limits> {
+        Ok(Limits {
+            machines: self.machines(c)?,
+            ..limits(c, self.reserve.into())?
+        })
+    }
+    pub fn add_machine(&self, name: &str, slots: i64) -> Result<()> {
+        self.write(|tx| {
+            let sql = "INSERT OR IGNORE INTO machines(name,slots,added) VALUES(?,?,?)";
+            if tx.execute(sql, params![name, slots, now()])? == 0 {
+                return Err(format!("{name} is already in the list.").into());
+            }
+            Ok(())
+        })
+    }
+    /// A machine that is paused finishes what it has.
+    pub fn update_machine(
+        &self,
+        name: &str,
+        slots: Option<i64>,
+        enabled: Option<bool>,
+    ) -> Result<()> {
+        self.write(|tx| {
+            let sql = "UPDATE machines SET slots=coalesce(?2,slots),enabled=coalesce(?3,enabled)
+                WHERE name=?1";
+            if tx.execute(sql, params![name, slots, enabled])? == 0 {
+                return Err("Unknown machine".into());
+            }
+            Ok(())
+        })
+    }
+    pub fn remove_machine(&self, name: &str) -> Result<()> {
+        self.write(|tx| {
+            let sql = "SELECT EXISTS(SELECT 1 FROM tasks WHERE state='running'
+                AND runner->>'machine'=?)";
+            if tx.query_row(sql, [name], |r| r.get(0))? {
+                let error =
+                    format!("Tasks still run on {name}. Wait for them or cancel them first.");
+                return Err(error.into());
+            }
+            if tx.execute("DELETE FROM machines WHERE name=?", [name])? == 0 {
+                return Err("Unknown machine".into());
+            }
+            for table in ["away", "homes", "accounts"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE machine=?"), [name])?;
+            }
+            Ok(())
+        })
+    }
+    /// Check that this can be selected for a goal. What a machine lacks is known once it answered.
+    pub fn can_use(&self, r: &Runner) -> Result<()> {
+        let all = self.machines(&self.db.lock().unwrap())?;
+        let m = all.iter().find(|m| m.name == r.machine);
+        if !m.ok_or("Unknown machine")?.hello.has(&r.agent, &r.profile) {
+            return Err(format!("{} is not available on {}", r.agent, r.machine).into());
+        }
+        Ok(())
+    }
+
+    /// Machines that need a connection: for new work, or for runs that are not cleaned up.
+    pub fn contacts(&self) -> Result<Vec<String>> {
+        let sql = "SELECT name FROM machines
+            WHERE enabled OR EXISTS(SELECT 1 FROM away WHERE machine=name)";
+        collect(&self.db.lock().unwrap(), sql, [], |r| r.get(0))
+    }
+    /// Note how the connection to a machine is.
+    pub fn contact(&self, name: &str, state: &'static str, text: &str) {
+        let mut all = self.contacts.lock().unwrap();
+        let c = all.entry(name.into()).or_default();
+        if state == "connected" {
+            c.lost = 0
+        } else if c.lost == 0 && state != "connecting" {
+            c.lost = now()
+        }
+        if c.state != state {
+            c.since = now()
+        }
+        (c.state, c.text) = (state, text.into())
+    }
+    /// Start nothing there for `ms`, because of `reason`.
+    pub fn hold(&self, name: &str, reason: &str, ms: i64) {
+        let mut all = self.contacts.lock().unwrap();
+        let c = all.entry(name.into()).or_default();
+        (c.hold, c.reason) = (now() + ms, clip(reason, 300))
+    }
+    pub fn forget(&self, name: &str) {
+        self.contacts.lock().unwrap().remove(name);
+    }
+    pub fn greeted(&self, name: &str, hello: &Hello) -> Result<()> {
+        let sql = "UPDATE machines SET hello=? WHERE name=?";
+        let db = self.db.lock().unwrap();
+        db.execute(sql, params![json!(hello).to_string(), name])?;
+        Ok(())
+    }
+    /// The runs on a machine, oldest first.
+    pub fn away(&self, machine: &str) -> Result<Vec<Away>> {
+        let sql = "SELECT run,goal,n,agent,state FROM away WHERE machine=? ORDER BY rowid";
+        collect(&self.db.lock().unwrap(), sql, [machine], |r| {
+            Ok(Away {
+                run: r.get(0)?,
+                goal: r.get(1)?,
+                n: r.get(2)?,
+                agent: r.get(3)?,
+                state: r.get(4)?,
+            })
+        })
+    }
+    pub fn spec(&self, run: &str) -> Result<Value> {
+        let db = self.db.lock().unwrap();
+        let sql = "SELECT spec FROM away WHERE run=?";
+        let text: String = db.query_row(sql, [run], |r| r.get(0))?;
+        Ok(serde_json::from_str(&text)?)
+    }
+    /// Take a step with a run that is still in the state `from`. False if the human was faster.
+    pub fn step(&self, run: &str, from: &str, to: &str) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        // A confirmed run is never sent again.
+        let sql = "UPDATE away SET state=?1,spec=iif(?1='going','',spec) WHERE run=?2 AND state=?3";
+        Ok(db.execute(sql, [to, run, from])? > 0)
+    }
+    /// The run never started, and never will.
+    pub fn unstart(&self, run: &str, why: &str) -> Result<()> {
+        self.write(|tx| unstart(tx, run, why))
+    }
+    /// Return everything to the queue that was not sent to this machine yet.
+    pub fn unsent(&self, machine: &str, why: &str) -> Result<()> {
+        let sql = "SELECT run FROM away WHERE machine=? AND state='new'";
+        let runs: Vec<String> = collect(&self.db.lock().unwrap(), sql, [machine], |r| r.get(0))?;
+        for run in runs {
+            self.unstart(&run, why)?
+        }
+        Ok(())
+    }
+    /// The goal gets a repository on this machine, to be removed when the goal is done.
+    pub fn home(&self, goal: &str, machine: &str) -> Result<Trees> {
+        let db = self.db.lock().unwrap();
+        db.execute("INSERT OR IGNORE INTO homes VALUES(?,?)", [goal, machine])?;
+        Ok(self.trees(goal, &self::goal(&db, goal)?))
+    }
+    /// Goals that are done and have nothing left to do on this machine but to disappear from it.
+    pub fn leavings(&self, machine: &str) -> Result<Vec<String>> {
+        let sql = "SELECT h.goal FROM homes h JOIN goals g ON g.id=h.goal
+            WHERE h.machine=?1 AND g.state='done' AND NOT EXISTS(SELECT 1 FROM away
+             WHERE machine=?1 AND goal=h.goal AND state!='over')";
+        collect(&self.db.lock().unwrap(), sql, [machine], |r| r.get(0))
+    }
+    /// These runs left nothing behind, or, without a list, the whole goal.
+    pub fn cleaned(&self, machine: &str, goal: &str, runs: Option<&[String]>) -> Result<()> {
+        self.write(|tx| {
+            let Some(runs) = runs else {
+                let sql = "DELETE FROM away WHERE machine=? AND goal=? AND state='over'";
+                tx.execute(sql, [machine, goal])?;
+                let sql = "DELETE FROM homes WHERE machine=? AND goal=?";
+                tx.execute(sql, [machine, goal])?;
+                return Ok(());
+            };
+            for run in runs {
+                tx.execute("DELETE FROM away WHERE run=? AND state='over'", [run])?;
+            }
             Ok(())
         })
     }
@@ -1253,7 +1651,7 @@ impl Store {
                 .map(|n| task(tx, id, *n))
                 .collect::<Result<Vec<_>>>()?;
             let reviewed = target.as_ref().and_then(|t| t.runner.as_ref());
-            let limits = limits(tx, self.reserve.into())?;
+            let limits = self.limits(tx)?;
             let Some(runner) = pick(&g.runners, &t, reviewed, &limits) else {
                 return Ok(None);
             };
@@ -1272,18 +1670,26 @@ impl Store {
             let notes = collect(tx, &sql, [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let session = random_id()?;
             let run = format!("{id}-{n}-{}", t.starts + 1);
-            let trees = g.isolate.then(|| self.trees(id, &g));
+            let away = !runner.machine.is_empty();
+            let mut trees = (g.isolate || away).then(|| self.trees(id, &g));
             // Where the task works: its own worktree, the one it reviews, or the landing worktree.
+            // Elsewhere always its own, so that each run can be removed there without the others.
             let place = match &target {
+                _ if away => &run,
                 Some(t) => &t.run,
                 None if t.kind == "work" => &run,
                 None => id,
             };
             // Only work is committed, so nothing else may write in a worktree.
             let mut own = g.clone();
-            if let Some(trees) = &trees {
+            if let Some(trees) = &mut trees {
                 own.cwd = trees.work(place).to_string_lossy().into_owned();
-                own.write = g.write && t.kind == "work"
+                own.write = g.write && t.kind == "work";
+                if away {
+                    // The other machine puts its own folders here. Nobody can guess this name.
+                    own.cwd = format!("{{{session}}}");
+                    (trees.dir, trees.repo) = Default::default()
+                }
             }
             let check = if g.write && t.kind == "work" {
                 &g.check
@@ -1295,27 +1701,54 @@ impl Store {
             } else {
                 &session
             };
+            let sql = "SELECT json_array(runner,run,session) FROM tasks WHERE goal=? AND n=?";
+            let before: String = tx.query_row(sql, params![id, n], |r| r.get(0))?;
             tx.execute(
                 "UPDATE tasks SET starts=starts+1,runner=?,run=?,session=? WHERE goal=? AND n=?",
                 params![json!(runner).to_string(), run, known, id, n],
             )?;
             shift(tx, id, n, "running")?;
-            event(tx, id, n, "task.started", &t.title)?;
-            let spec = json!({"agent":runner.agent,"profile":runner.profile,"model":runner.model,
+            let mut text = t.title.clone();
+            if away {
+                text = format!("{text} on {}", runner.machine)
+            }
+            event(tx, id, n, "task.started", &text)?;
+            let mut spec = json!({"agent":runner.agent,"profile":runner.profile,"model":runner.model,
                 "cwd":own.cwd,"write":own.write,"session":session,"kind":t.kind,
                 "trees":trees,"place":place,"check":check,"commands":g.commands,
                 "commit":message(id, &t),
                 "prompt":compose(&own, &t, &notes, &after, target.as_ref())});
+            if away {
+                // Every branch that the task starts from or reads about has to be there.
+                let seen = target.as_ref().filter(|_| g.isolate).map(|t| &t.run);
+                let earlier = Some(&t.run).filter(|r| g.isolate && t.kind == "work" && !r.is_empty());
+                spec["from"] = json!(seen.map_or(id, |run| run));
+                let all = std::iter::once(id).chain(seen.into_iter().chain(earlier).map(|r| r.as_str()));
+                spec["branches"] = json!(all.collect::<Vec<_>>());
+                let sql = "INSERT INTO away(run,goal,n,machine,agent,state,spec,before)
+                    VALUES(?,?,?,?,?,'new',?,?)";
+                let spec = spec.to_string();
+                tx.execute(sql, params![run, id, n, runner.machine, runner.agent, spec, before])?;
+            }
             Ok(Some(Start {
                 goal: id.into(),
                 n,
                 run,
                 spec,
+                away,
             }))
         })
     }
     /// Apply a finished run. Ignored unless the task is still running.
     pub fn finalize(&self, id: &str, n: i64, end: &Outcome) -> Result<()> {
+        self.apply(id, n, None, end)
+    }
+    /// The same for a run elsewhere. Bringing its work here takes time, so the task may have moved
+    /// on to another run.
+    pub fn arrived(&self, a: &Away, end: &Outcome) -> Result<()> {
+        self.apply(&a.goal, a.n, Some(&a.run), end)
+    }
+    fn apply(&self, id: &str, n: i64, run: Option<&str>, end: &Outcome) -> Result<()> {
         let mut r = parse_report(&end.text, end.ok);
         if r.unreported && r.status == Status::Failed && !end.error.is_empty() {
             r.summary = clip(&format!("The agent failed: {}", end.error), 600)
@@ -1323,16 +1756,17 @@ impl Store {
         self.write(|tx| {
             let g = goal(tx, id)?;
             let mut t = task(tx, id, n)?;
-            if t.state != "running" {
+            if t.state != "running" || run.is_some_and(|r| r != t.run) {
                 return Ok(());
             }
+            tx.execute("UPDATE away SET state='over' WHERE run=?", [&t.run])?;
             sweep(tx, id)?;
             if safe_id(&end.session) {
                 let sql = "UPDATE tasks SET session=? WHERE goal=? AND n=?";
                 tx.execute(sql, params![end.session, id, n])?;
             }
             if let Some(r) = &t.runner {
-                learn(tx, &r.agent, &r.profile, &end.windows)?
+                learn(tx, &r.key(), &end.windows)?
             }
             if let Some(at) = end.limited {
                 return postpone(tx, id, &t, at, &end.error);
@@ -1491,9 +1925,11 @@ impl Store {
         if stamp == 0 {
             return Ok(None);
         }
+        let g = goal(&db, id)?;
         let sql = "SELECT * FROM tasks WHERE goal=?";
         Ok(Some(Sweep {
-            trees: self.trees(id, &goal(&db, id)?),
+            isolate: g.isolate,
+            trees: self.trees(id, &g),
             tasks: collect(&db, sql, [id], task_row)?,
             stamp,
             done,
@@ -1560,7 +1996,7 @@ impl Store {
     /// `since` adds a digest of what happened after that time.
     pub fn overview(&self, capacity: usize, since: Option<i64>) -> Result<Value> {
         let db = self.db.lock().unwrap();
-        let limits = limits(&db, self.reserve.into())?;
+        let limits = self.limits(&db)?;
         let mut goals = collect(
             &db,
             &format!("{VIEW} {ROWS} ORDER BY state='done',needs>0 DESC,updated DESC,id"),
@@ -1595,7 +2031,8 @@ impl Store {
             db.query_row("SELECT coalesce(max(id),0) FROM events", [], |r| r.get(0))?;
         let mut out = json!({"goals":goals,"inbox":inbox,"inboxTotal":total,"running":running,
             "capacity":capacity,"revision":revision,"accounts":accounts(&db, &limits)?,
-            "reserve":self.reserve});
+            "reserve":self.reserve,
+            "machines":limits.machines.iter().map(|m| m.json(limits.now)).collect::<Vec<_>>()});
         if let Some(since) = since {
             let mut digest = json!({"done":0,"failed":0,"asked":0,"finished":0});
             let sql = "SELECT substr(kind,instr(kind,'.')+1),count(*) FROM events WHERE at>?
@@ -1618,7 +2055,7 @@ impl Store {
             .optional()?
             .ok_or("Unknown goal")?;
         goal["started"] = json!(started(&db, id)?);
-        waiting(&db, &mut goal, &limits(&db, self.reserve.into())?)?;
+        waiting(&db, &mut goal, &self.limits(&db)?)?;
         let sql = format!("SELECT t.*,{READY} ready FROM tasks t WHERE goal=? ORDER BY n");
         let tasks = collect(&db, &sql, [id], |r| task_json(r, false))?;
         let sql = "SELECT at,task,text FROM notes WHERE goal=? ORDER BY rowid DESC LIMIT 200";
@@ -1689,6 +2126,7 @@ mod tests {
             agent: agent.into(),
             profile: String::new(),
             model: model.into(),
+            ..Default::default()
         }
     }
     fn new(title: &str, after: &[i64]) -> NewTask {
@@ -1916,10 +2354,11 @@ mod tests {
                 hold: *hold,
                 ..Default::default()
             };
-            ((agent.to_string(), String::new()), account)
+            ((String::new(), agent.to_string(), String::new()), account)
         };
         Limits {
             accounts: rows.iter().map(row).collect(),
+            machines: vec![],
             reserve: 10.,
             now: 1000,
         }
@@ -2057,8 +2496,8 @@ mod tests {
         let v = s.overview(8, None).unwrap();
         assert_eq!(v["goals"][0]["waitingUntil"], account(&s, "Codex")["hold"]);
         assert_eq!((&v["inboxTotal"], &v["reserve"]), (&json!(0), &json!(10)));
-        s.resume("Codex", "").unwrap();
-        assert!(s.resume("Codex", "other").is_err());
+        s.resume("", "Codex", "").unwrap();
+        assert!(s.resume("", "Codex", "other").is_err());
         assert_eq!(begin(&s, &id).spec["agent"], "Codex");
         limited(&s, &id, 1, 1, &[]);
         assert_eq!(get(&s, &id, 1).feedback, format!("Add a test\n{LIMITED}"));
@@ -2066,12 +2505,12 @@ mod tests {
         let hold = account(&s, "Codex")["hold"].as_i64().unwrap() - now();
         assert!((50_000..=60_000).contains(&hold), "{hold}");
         // Trying again also sets aside a window that is used up, but not the reserve.
-        s.learn("Codex", "", &[window("Weekly", 5., now() / 1000 + 60)])
+        s.learn("", "Codex", "", &[window("Weekly", 5., now() / 1000 + 60)])
             .unwrap();
-        s.resume("Codex", "").unwrap();
+        s.resume("", "Codex", "").unwrap();
         let a = account(&s, "Codex");
         assert_eq!((&a["hold"], &a["usable"]), (&json!(0), &json!(false)));
-        s.resume("Claude Code", "").unwrap();
+        s.resume("", "Claude Code", "").unwrap();
         let a = account(&s, "Claude Code");
         assert_eq!(
             (&a["hold"], &a["windows"], &a["usable"]),
@@ -2091,11 +2530,11 @@ mod tests {
             window("Weekly", 40., ends + 9000),
         ];
         begin(&s, &id);
-        s.learn("Claude Code", "", &all).unwrap();
+        s.learn("", "Claude Code", "", &all).unwrap();
         limited(&s, &id, 1, 0, &[]);
         assert_eq!(account(&s, "Claude Code")["hold"], ends * 1000);
         // Windows that a run does not name stay known.
-        s.learn("Claude Code", "", &[window("5 hour", 80., ends)])
+        s.learn("", "Claude Code", "", &[window("5 hour", 80., ends)])
             .unwrap();
         let v = account(&s, "Claude Code");
         assert_eq!(v["windows"], json!([all[1], window("5 hour", 80., ends)]));
@@ -2111,7 +2550,8 @@ mod tests {
         let reset = now() / 1000 + 600;
         begin(&s, &id);
         for agent in ["Codex", "Claude Code"] {
-            s.learn(agent, "", &[window("Weekly", 10., reset)]).unwrap()
+            s.learn("", agent, "", &[window("Weekly", 10., reset)])
+                .unwrap()
         }
         // Running, then asking: `b` is not ready.
         assert_eq!(until(&s), 0);
@@ -2122,7 +2562,7 @@ mod tests {
         s.set_state(&id, "paused").unwrap();
         assert_eq!(until(&s), 0);
         s.set_state(&id, "active").unwrap();
-        s.learn("Codex", "", &[window("Weekly", 11., reset)])
+        s.learn("", "Codex", "", &[window("Weekly", 11., reset)])
             .unwrap();
         assert_eq!(until(&s), 0);
         assert!(s.start(&id).unwrap().is_some());
@@ -2130,14 +2570,15 @@ mod tests {
     #[test]
     fn codex_is_asked_only_for_active_goals() {
         let (s, id) = setup(false, false, &[]);
-        assert!(s.codex_due().unwrap());
-        s.learn("Codex", "", &[window("Weekly", 50., 9)]).unwrap();
-        assert!(!s.codex_due().unwrap());
+        assert!(s.codex_due("").unwrap());
+        s.learn("", "Codex", "", &[window("Weekly", 50., 9)])
+            .unwrap();
+        assert!(!s.codex_due("").unwrap());
         s.write(|tx| Ok(tx.execute("UPDATE accounts SET at=at-300001", [])?))
             .unwrap();
-        assert!(s.codex_due().unwrap());
+        assert!(s.codex_due("").unwrap());
         s.set_state(&id, "paused").unwrap();
-        assert!(!s.codex_due().unwrap());
+        assert!(!s.codex_due("").unwrap());
     }
     #[test]
     fn decisions_reach_every_later_task() {
@@ -2732,6 +3173,313 @@ mod tests {
         assert_eq!((t.state.as_str(), t.attempts), ("todo", 1));
         assert_eq!(t.feedback, "The check failed (exit 2): no");
         assert_eq!(s.detail(&id).unwrap()["goal"]["total"], 1);
+    }
+    /// Machines that are connected and have both agents, each with these slots.
+    fn meet(s: &Store, all: &[(&str, i64)]) {
+        for (name, slots) in all {
+            s.add_machine(name, *slots).unwrap();
+            let hello = Hello {
+                agents: vec!["Codex".into(), "Claude Code".into()],
+                profiles: vec![Profile::default()],
+                git: true,
+                ..Default::default()
+            };
+            s.greeted(name, &hello).unwrap();
+            s.contact(name, "connected", "Connected")
+        }
+    }
+    fn on(machine: &str, agent: &str) -> Runner {
+        Runner {
+            machine: machine.into(),
+            ..runner(agent, "")
+        }
+    }
+    /// A goal in a repository, as far as the store knows, whose agents are elsewhere.
+    fn far(isolate: bool, runners: &[Runner], tasks: usize) -> (Store, String) {
+        let tasks: Vec<_> = (0..tasks).map(|i| new(&format!("t{i}"), &[])).collect();
+        let (s, id) = setup(false, false, &tasks);
+        let sql = "UPDATE goals SET isolate=?1,write=?1,folder='app',base_commit='c0',runners=?2,
+            max_agents=9";
+        s.write(|tx| Ok(tx.execute(sql, params![isolate, json!(runners).to_string()])?))
+            .unwrap();
+        (s, id)
+    }
+    fn states(s: &Store, machine: &str) -> Vec<String> {
+        let all = s.away(machine).unwrap();
+        all.into_iter().map(|a| a.state).collect()
+    }
+    #[test]
+    fn accounts_and_runners_from_before_belong_to_this_computer() {
+        let old: Runner = decode(r#"{"agent":"Codex","profile":"","model":"m"}"#.into());
+        assert_eq!((old.agent.as_str(), old.machine.as_str()), ("Codex", ""));
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE accounts(agent TEXT NOT NULL,profile TEXT NOT NULL,
+             windows TEXT NOT NULL DEFAULT '[]',at INTEGER NOT NULL DEFAULT 0,
+             hold INTEGER NOT NULL DEFAULT 0,reason TEXT NOT NULL DEFAULT '',PRIMARY KEY(agent,profile));
+             INSERT INTO accounts VALUES('Codex','','[{"name":"Weekly","left":50.0,"reset":9}]',7,8,'why');
+             INSERT INTO goals VALUES('ab12cd34','Old','','/work','active',0,2,0,
+              '[{"agent":"Codex","profile":"","model":""}]',1,1);
+             INSERT INTO tasks(goal,n,title,brief,kind,state,runner,created,updated)
+             VALUES('ab12cd34',1,'a','','work','running','{"agent":"Codex","profile":""}',1,1);"#,
+        )
+        .unwrap();
+        let s = Store::init(db, "/trees".into(), 10).unwrap();
+        let s = Store::init(s.db.into_inner().unwrap(), "/trees".into(), 10).unwrap();
+        let v = s.overview(8, None).unwrap();
+        assert_eq!(
+            (v["accounts"].as_array().unwrap().len(), &v["machines"]),
+            (1, &json!([]))
+        );
+        let a = &v["accounts"][0];
+        assert_eq!(
+            (
+                &a["machine"],
+                &a["at"],
+                &a["running"],
+                &a["windows"][0]["left"]
+            ),
+            (&json!(""), &json!(7), &json!(1), &json!(50.))
+        );
+        assert_eq!(v["goals"][0]["runners"][0]["machine"], "");
+        assert_eq!(s.running().unwrap()[0].machine, "");
+        assert!(s.codex_due("").unwrap() && !s.codex_due("studio").unwrap());
+        // The same account on another machine is another one.
+        s.learn("studio", "Codex", "", &[window("Weekly", 1., 9)])
+            .unwrap();
+        assert_eq!(account(&s, "Codex")["windows"][0]["left"], 50.);
+    }
+    #[test]
+    fn work_goes_to_machines_that_can_take_it() {
+        let all = [on("a", "Codex"), on("b", "Codex"), on("b", "Claude Code")];
+        let (s, id) = far(true, &all[..2], 9);
+        let machine = |s: &Store, id: &str| {
+            s.start(id)
+                .unwrap()
+                .map(|x| get(s, id, x.n).runner.unwrap().machine)
+        };
+        assert_eq!(machine(&s, &id), None);
+        meet(&s, &[("a", 1), ("b", 3)]);
+        // One slot on `a`, three on `b`.
+        let mut used: Vec<_> = std::iter::from_fn(|| machine(&s, &id)).collect();
+        used.sort();
+        assert_eq!(used, ["a", "b", "b", "b"]);
+        let waits = || s.detail(&id).unwrap()["goal"]["waitingFor"].clone();
+        s.update_machine("b", Some(4), None).unwrap();
+        for stop in ["offline", "error", "connecting"] {
+            s.contact("b", stop, "");
+            assert_eq!(machine(&s, &id), None, "{stop}")
+        }
+        s.contact("b", "connected", "");
+        s.hold("b", "Disk full", 60_000);
+        assert_eq!(machine(&s, &id), None);
+        let v = s.overview(8, None).unwrap();
+        assert_eq!(
+            (&v["machines"][1]["state"], &v["machines"][1]["text"]),
+            (&json!("error"), &json!("Disk full"))
+        );
+        assert_eq!(
+            (&v["machines"][1]["running"], waits()),
+            (&json!(3), json!(""))
+        );
+        s.hold("b", "", -1);
+        s.update_machine("b", None, Some(false)).unwrap();
+        assert_eq!(machine(&s, &id), None);
+        s.update_machine("b", None, Some(true)).unwrap();
+        assert_eq!(machine(&s, &id).unwrap(), "b");
+        // A machine without this agent or profile.
+        let limits = Limits {
+            machines: s.machines(&s.db.lock().unwrap()).unwrap(),
+            now: now(),
+            ..Default::default()
+        };
+        let other = Runner {
+            profile: "/work".into(),
+            ..on("b", "Claude Code")
+        };
+        assert!(limits.reaches(&all[2]) && !limits.reaches(&other));
+        assert!(!limits.reaches(&on("c", "Codex")) && limits.reaches(&on("", "Codex")));
+        assert!(s.can_use(&all[2]).is_ok() && s.can_use(&other).is_err());
+        assert_eq!(
+            s.can_use(&on("c", "Codex")).unwrap_err().to_string(),
+            "Unknown machine"
+        );
+    }
+    #[test]
+    fn a_goal_says_which_machine_it_waits_for() {
+        let (s, id) = far(false, &[on("a", "Codex")], 1);
+        let waits = || {
+            let g = s.detail(&id).unwrap()["goal"].clone();
+            (g["waitingFor"].clone(), g["waitingUntil"] != 0)
+        };
+        s.add_machine("a", 1).unwrap();
+        assert_eq!(waits(), (json!("a"), false));
+        meet(&s, &[("b", 1)]);
+        let known = s.machines(&s.db.lock().unwrap()).unwrap().remove(1).hello;
+        s.greeted("a", &known).unwrap();
+        s.contact("a", "connected", "");
+        assert_eq!(waits(), (json!(""), false));
+        let reset = now() / 1000 + 600;
+        s.learn("a", "Codex", "", &[window("Weekly", 0., reset)])
+            .unwrap();
+        assert_eq!(waits(), (json!(""), true));
+        s.contact("a", "offline", "");
+        assert_eq!(waits(), (json!("a"), false));
+    }
+    #[test]
+    fn a_run_elsewhere_names_nothing_of_this_computer() {
+        let (s, id) = far(true, &[on("a", "Claude Code")], 1);
+        meet(&s, &[("a", 2)]);
+        let start = begin(&s, &id);
+        assert!(start.away);
+        let text = start.spec.to_string();
+        assert!(
+            !text.contains("/trees") && !text.contains("/work"),
+            "{text}"
+        );
+        let hole = start.spec["cwd"].as_str().unwrap();
+        assert!(hole.len() == 38 && start.spec["prompt"].as_str().unwrap().contains(hole));
+        assert_eq!(
+            (
+                &start.spec["from"],
+                &start.spec["place"],
+                &start.spec["branches"]
+            ),
+            (&json!(id), &json!(start.run), &json!([id]))
+        );
+        assert_eq!(s.spec(&start.run).unwrap(), start.spec);
+        let v = s.detail(&id).unwrap();
+        assert_eq!(v["events"][0]["text"], "t0 on a");
+        assert!(
+            v["tasks"][0]["session"]
+                .as_str()
+                .unwrap()
+                .starts_with("a:Claude Code:")
+        );
+        // The next attempt reads the branch of this one, a review starts from it.
+        s.finalize(&id, 1, &over("", false)).unwrap();
+        assert_eq!(states(&s, "a"), ["over"]);
+        let next = begin(&s, &id);
+        assert_eq!(next.spec["branches"], json!([id, start.run]));
+        s.write(|tx| Ok(tx.execute("UPDATE goals SET review=1", [])?))
+            .unwrap();
+        end(&s, &id, 1, json!({"status":"done"}));
+        let review = begin(&s, &id).spec;
+        assert_eq!(
+            (&review["from"], &review["place"], &review["write"]),
+            (&json!(next.run), &json!(format!("{id}-2-1")), &json!(false))
+        );
+    }
+    #[test]
+    fn only_a_run_that_never_started_goes_back() {
+        let (s, id) = far(true, &[on("a", "Codex")], 1);
+        meet(&s, &[("a", 1)]);
+        let back = |s: &Store| {
+            let t = get(s, &id, 1);
+            (t.state, t.attempts, t.run)
+        };
+        let run = begin(&s, &id).run;
+        s.unsent("a", "a cannot be reached").unwrap();
+        assert_eq!(back(&s), ("todo".into(), 0, "".into()));
+        assert!(states(&s, "a").is_empty() && events(&s, &id, "task.returned") == 1);
+        // The name of the first run is not used again.
+        let next = begin(&s, &id).run;
+        assert_ne!(run, next);
+        assert!(s.step(&next, "new", "sent").unwrap());
+        s.unsent("a", "").unwrap();
+        assert_eq!(states(&s, "a"), ["sent"]);
+        s.unstart(&next, "Disk full").unwrap();
+        assert_eq!(back(&s), ("todo".into(), 0, "".into()));
+        let last = begin(&s, &id).run;
+        s.step(&last, "new", "sent").unwrap();
+        s.step(&last, "sent", "going").unwrap();
+        assert!(s.spec(&last).is_err());
+        s.unstart(&last, "").unwrap();
+        s.unsent("a", "").unwrap();
+        assert_eq!(
+            (back(&s).0.as_str(), states(&s, "a")),
+            ("running", vec!["going".into()])
+        );
+    }
+    #[test]
+    fn a_cancelled_run_elsewhere_is_stopped_later() {
+        let (s, id) = far(true, &[on("a", "Codex")], 2);
+        meet(&s, &[("a", 2)]);
+        let (first, second) = (begin(&s, &id).run, begin(&s, &id).run);
+        // Not sent yet, so there is nothing to stop.
+        assert!(s.decide(&id, 1, "cancel", "").unwrap().is_empty());
+        assert!(!s.step(&first, "new", "sent").unwrap());
+        assert_eq!(states(&s, "a"), ["new"]);
+        s.step(&second, "new", "sent").unwrap();
+        let error = s.remove_machine("a").unwrap_err().to_string();
+        assert!(error.starts_with("Tasks still run on a."), "{error}");
+        let seen = s.away("a").unwrap().remove(0);
+        assert!(s.decide(&id, 2, "cancel", "").unwrap().is_empty());
+        assert_eq!(states(&s, "a"), ["stop"]);
+        // It keeps its slot until it is known to have stopped, and the connection is needed.
+        s.update_machine("a", None, Some(false)).unwrap();
+        assert_eq!(s.contacts().unwrap(), ["a"]);
+        assert_eq!(s.overview(8, None).unwrap()["machines"][0]["running"], 1);
+        // Its result comes too late, also for the run that follows it.
+        s.update_machine("a", None, Some(true)).unwrap();
+        s.decide(&id, 2, "retry", "").unwrap();
+        begin(&s, &id);
+        s.arrived(&seen, &over(&report(json!({"status":"done"})), true))
+            .unwrap();
+        assert_eq!(state(&s, &id, 2), "running");
+        assert!(s.step(&second, "stop", "over").unwrap());
+        s.cleaned("a", &id, Some(&[second])).unwrap();
+        assert_eq!(states(&s, "a"), ["new"]);
+        s.decide(&id, 2, "cancel", "").unwrap();
+        s.remove_machine("a").unwrap();
+        assert!(s.contacts().unwrap().is_empty() && s.remove_machine("a").is_err());
+        assert_eq!(s.detail(&id).unwrap()["goal"]["waitingFor"], "");
+    }
+    #[test]
+    fn a_done_goal_leaves_every_machine() {
+        let (s, id) = far(false, &[on("a", "Codex")], 1);
+        meet(&s, &[("a", 1)]);
+        let run = begin(&s, &id).run;
+        let trees = s.home(&id, "a").unwrap();
+        assert_eq!((trees.base.as_str(), trees.folder.as_str()), ("c0", "app"));
+        s.step(&run, "new", "sent").unwrap();
+        s.set_state(&id, "done").unwrap();
+        assert!(s.leavings("a").unwrap().is_empty());
+        assert!(!s.sweep(&id).unwrap().unwrap().isolate);
+        end(&s, &id, 1, json!({"status":"done"}));
+        assert_eq!(s.leavings("a").unwrap(), std::slice::from_ref(&id));
+        s.cleaned("a", &id, None).unwrap();
+        assert!(s.leavings("a").unwrap().is_empty() && states(&s, "a").is_empty());
+    }
+    #[test]
+    fn other_machines_need_committed_work() {
+        let all = [on("a", "Codex")];
+        let check = |repository, write, isolate| {
+            reachable(&all, repository, write, isolate).map_err(|e| e.to_string())
+        };
+        assert_eq!(check(true, true, true), Ok(()));
+        assert_eq!(check(true, false, false), Ok(()));
+        assert_eq!(check(true, true, false), Err(NO_COPIES.into()));
+        assert_eq!(check(false, false, false), Err(NO_REPOSITORY.into()));
+        assert!(reachable(&[runner("Codex", "")], false, true, false).is_ok());
+        // The same when a goal is created or changed.
+        let (s, id) = setup(false, false, &[]);
+        let edit = Edit {
+            runners: Some(all.to_vec()),
+            ..Default::default()
+        };
+        assert_eq!(s.update(&id, &edit).unwrap_err().to_string(), NO_REPOSITORY);
+        s.write(|tx| Ok(tx.execute("UPDATE goals SET base_commit='c0',write=1", [])?))
+            .unwrap();
+        assert_eq!(s.update(&id, &edit).unwrap_err().to_string(), NO_COPIES);
+        let g = Goal {
+            runners: all.to_vec(),
+            cwd: "/nonexistent".into(),
+            ..Default::default()
+        };
+        let made = s.create(&g, None, false, &[]);
+        assert_eq!(made.unwrap_err().to_string(), NO_REPOSITORY);
     }
     #[test]
     fn store_survives_reopening() {

@@ -1329,6 +1329,29 @@ summary.cap {
   gap: 6px;
   margin-bottom: 4px;
 }
+/* One line per machine, above its accounts. */
+.machine {
+  grid-column: 1 / -1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  font-size: 13px;
+}
+.machine:not(:first-child) {
+  margin-top: 6px;
+}
+.machine > .name {
+  max-width: 100%;
+}
+.machine > .soft {
+  flex-basis: 100%;
+}
+.machineActs {
+  display: flex;
+  margin-left: auto;
+}
 #accountRows {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
@@ -1367,6 +1390,9 @@ summary.cap {
 #command #accountRows button {
   min-height: var(--hit);
   padding: 0 10px;
+}
+#command #accountRows .quiet {
+  padding: 0 6px;
 }
 .windows {
   display: flex;
@@ -1694,8 +1720,8 @@ summary.cap {
   font-size: 13px;
   color: var(--mute);
 }
-/* A decision needs the whole question. */
-.line.ask {
+/* A decision needs the whole question, and trouble its good end. */
+.line:is(.ask, .whole) {
   overflow-wrap: anywhere;
   white-space: pre-line;
 }
@@ -1854,12 +1880,23 @@ dialog .check {
 .runnerRow > input {
   flex: 1 1 200px;
 }
-#goalDialog .inline {
+.away {
+  color: var(--mute);
+}
+.runnerRow :disabled,
+.check:has(:disabled) {
+  color: var(--mute);
+  cursor: default;
+}
+#awayHelp {
+  margin: 4px 0 0;
+}
+:is(#goalDialog, #machineDialog) .inline {
   display: flex;
   align-items: center;
   gap: 12px;
 }
-dialog .inline > #goalAgents {
+dialog .inline > :is(#goalAgents, #machineSlots) {
   width: 90px;
   margin: 0;
 }
@@ -1869,14 +1906,14 @@ dialog .inline > #goalAgents {
 :is(#writeHelp, #isolateHelp) {
   margin: 0 0 8px 24px;
 }
-:is(#checkHelp, #commandsHelp) {
+:is(#checkHelp, #commandsHelp, #slotsHelp) {
   margin: -8px 0 8px;
 }
 #isolateFixed {
   margin: 4px 0;
   overflow-wrap: anywhere;
 }
-:is(#goalDialog, #taskDialog) .actions {
+:is(#goalDialog, #taskDialog, #machineDialog) .actions {
   margin-top: 20px;
   justify-content: flex-end;
   gap: 8px;
@@ -2134,6 +2171,9 @@ dialog .inline > #goalAgents {
   }
   .accountHead {
     flex: 1;
+  }
+  #command #accountRows .machineActs button {
+    padding: 0 5px;
   }
   .least {
     display: inline;

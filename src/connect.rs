@@ -9,6 +9,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// For every connection to another machine: never ask for anything, never forward anything, and
+/// notice a dead connection within a minute.
+pub const SSH: [&str; 7] = [
+    "-T",
+    "-oBatchMode=yes",
+    "-oConnectTimeout=8",
+    "-oServerAliveInterval=15",
+    "-oServerAliveCountMax=3",
+    "-oClearAllForwardings=yes",
+    "-oForwardAgent=no",
+];
+/// Whether this can name another machine, as an SSH alias.
+pub fn is_alias(name: &str) -> bool {
+    !name.eq_ignore_ascii_case("local")
+        && !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b))
+}
+
 pub fn export(lib: &Library) -> std::io::Result<()> {
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
     writeln!(stdout, "tyrant-snapshot-1")?;
@@ -43,22 +64,9 @@ fn import(name: &str, reader: impl BufRead) -> Result<Vec<Arc<Session>>, ()> {
 }
 pub fn peer(lib: Arc<RwLock<Library>>, name: String) {
     loop {
-        let response = run(
-            "ssh",
-            &[
-                "-T",
-                "-oBatchMode=yes",
-                "-oConnectTimeout=8",
-                "-oClearAllForwardings=yes",
-                "-oForwardAgent=no",
-                "--",
-                &name,
-                "tyrant",
-                "snapshot",
-            ],
-            45,
-        )
-        .and_then(|v| import(&name, BufReader::new(v.as_slice())));
+        let args = [&SSH[..], &["--", &name, "tyrant", "snapshot"]].concat();
+        let response =
+            run("ssh", &args, 45).and_then(|v| import(&name, BufReader::new(v.as_slice())));
         {
             let mut lib = lib.write().unwrap();
             match response {
@@ -300,6 +308,25 @@ pub fn open_codex(_root: &Path) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_plain_names_reach_ssh() {
+        for name in ["studio", "me@studio.local", "build-1_a"] {
+            assert!(is_alias(name), "{name}")
+        }
+        for name in [
+            "",
+            "Local",
+            "-oProxyCommand=x",
+            "a b",
+            "a;b",
+            "a:b",
+            "a/b",
+            "$x",
+            "ä",
+        ] {
+            assert!(!is_alias(name), "{name}")
+        }
+    }
     #[test]
     fn remote_ids_are_namespaced() {
         let rows=import("studio",std::io::Cursor::new("tyrant-snapshot-1\n[{\"native\":\"123\",\"agent\":\"Codex\",\"machine\":\"Local\"},[{\"role\":\"user\",\"text\":\"hi\",\"at\":\"\"}]]\n")).unwrap();

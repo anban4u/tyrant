@@ -63,7 +63,10 @@
         </section>
         <section id="goals" aria-labelledby="goalsTitle">
           <section id="accounts" aria-labelledby="accountsTitle" hidden>
-            <h2 class="cap" id="accountsTitle">Accounts</h2>
+            <div class="spread">
+              <h2 class="cap" id="accountsTitle">Machines and accounts</h2>
+              <button class="quiet" id="addMachine" hidden>Add machine</button>
+            </div>
             <div id="accountRows"></div>
           </section>
           <div class="columnHead">
@@ -212,6 +215,9 @@
         <fieldset>
           <legend>Agents</legend>
           <div id="runnerRows"></div>
+          <p class="sub" id="awayHelp" hidden>
+            Other machines get what was committed when the goal was created, and the work of its tasks.
+          </p>
         </fieldset>
         <label class="inline"
           >Agents at once<input id="goalAgents" type="number" min="1" max="64" required
@@ -301,6 +307,32 @@
         <p class="error" id="taskError" role="alert"></p>
         <div class="row actions">
           <button type="button" data-close>Cancel</button><button class="primary" id="saveTask">Add task</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="machineDialog" aria-labelledby="machineTitle">
+      <form id="machineForm">
+        <h1 id="machineTitle"></h1>
+        <label id="aliasField"
+          >SSH alias<input
+            id="machineName"
+            maxlength="200"
+            aria-describedby="machineHelp"
+            autocapitalize="off"
+            autocomplete="off"
+            spellcheck="false"
+        /></label>
+        <label class="inline"
+          >Slots<input id="machineSlots" type="number" min="1" max="256" required aria-describedby="slotsHelp"
+        /></label>
+        <p class="sub" id="slotsHelp">How many agents may work there at the same time.</p>
+        <p class="sub" id="machineHelp">
+          Use a name that <code>ssh NAME</code> accepts without a password. Tyrant, git and the agents must
+          be installed there. Tyrant connects only to machines you add.
+        </p>
+        <p class="error" id="machineError" role="alert"></p>
+        <div class="row actions">
+          <button type="button" data-close>Cancel</button><button class="primary" id="saveMachine"></button>
         </div>
       </form>
     </dialog>

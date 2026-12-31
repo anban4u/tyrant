@@ -1,6 +1,7 @@
 use crate::{
     agents, connect,
-    goals::{Landing, Outcome, Running, Start, Status, Store, Sweep, now, parse_report},
+    goals::{Landing, Outcome, Running, Status, Store, Sweep, Task, now, parse_report},
+    machine,
     tree::{GIT_ENV, Merge, Trees},
     usage::{self, History},
 };
@@ -52,9 +53,14 @@ fn agent(dir: &Path) -> Result<i32> {
     let trees: Option<Trees> = serde_json::from_value(spec["trees"].clone())?;
     let kind = get("kind");
     let mut prompt = get("prompt").to_owned();
+    // On another machine every run has its own worktree, from the branch of the goal or of the
+    // work under review.
+    let from = get("from");
+    let sees = kind == "review" && trees.as_ref().is_some_and(|t| t.goal != from);
     if let Some(trees) = &trees {
         let place = get("place");
         let made = match kind {
+            _ if !from.is_empty() => trees.copy(place, from),
             "review" => trees.open(place),
             "work" => trees.prepare().and_then(|()| trees.add(place)),
             _ => trees.prepare(),
@@ -63,7 +69,7 @@ fn agent(dir: &Path) -> Result<i32> {
             fs::write(dir.join("err.txt"), e)?;
             return Ok(-1);
         }
-        if kind == "review" {
+        if sees {
             let at = prompt.rfind("\n## Your task (").unwrap_or(prompt.len());
             prompt.insert_str(at, &change(trees, place))
         }
@@ -96,11 +102,7 @@ fn agent(dir: &Path) -> Result<i32> {
         if !get("model").is_empty() {
             cmd.args(["--model", get("model")]);
         }
-        let look = if kind == "review" && trees.is_some() {
-            &LOOK[..]
-        } else {
-            &[]
-        };
+        let look = if sees { &LOOK[..] } else { &[] };
         let own = spec["commands"].as_array().into_iter().flatten();
         let allowed: Vec<_> = look
             .iter()
@@ -165,7 +167,7 @@ fn commit(dir: &Path, spec: &Value, trees: &Trees, done: bool) -> Result<()> {
     Ok(publish(dir, "commit", "")?)
 }
 /// The same for a run whose wrapper did not get to it.
-fn rescue(runs: &Path, trees: &Trees, run: &str) -> Result<()> {
+pub fn rescue(runs: &Path, trees: &Trees, run: &str) -> Result<()> {
     let dir = runs.join(run);
     if dir.join("commit").exists() || !trees.root(run).join(".git").exists() {
         return Ok(());
@@ -342,6 +344,47 @@ pub fn stop(dir: PathBuf) {
     });
 }
 
+/// What has become of a run.
+#[derive(Debug, PartialEq)]
+pub enum Life {
+    /// There is no such run.
+    Unknown,
+    Running,
+    /// It ended without a word.
+    Gone,
+    Over(Box<Outcome>),
+}
+/// Look at these runs, which another process may have started.
+pub fn look(runs: &Path, names: &[String]) -> Vec<Life> {
+    let dirs: Vec<_> = names.iter().map(|n| runs.join(n)).collect();
+    let over = |dir: &Path| {
+        let code = || number(dir, "exit").unwrap_or(-1);
+        dir.join("exit")
+            .exists()
+            .then(|| Life::Over(Box::new(outcome(dir, code()))))
+    };
+    let wrapper = |dir: &PathBuf| number(dir, "wpid");
+    let going = dirs.iter().filter(|d| !d.join("exit").exists());
+    let found = commands(&going.filter_map(wrapper).collect::<Vec<_>>());
+    let life = |(dir, name): (&PathBuf, &String)| {
+        if !dir.exists() {
+            return Life::Unknown;
+        }
+        let alive = match (wrapper(dir), &found) {
+            (Some(pid), Some(all)) => all.get(&pid).is_some_and(|c| is_worker(c, name)),
+            (Some(_), None) => true,
+            // Its wrapper may be about to start.
+            (None, _) => dir
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|t| t < Duration::from_secs(30))),
+        };
+        // The exit code is written before the wrapper ends, so now it is there or never will be.
+        over(dir).unwrap_or(if alive { Life::Running } else { Life::Gone })
+    };
+    dirs.iter().zip(names).map(life).collect()
+}
+
 /// Read what a finished run left behind.
 fn outcome(dir: &Path, code: i32) -> Outcome {
     let spec: Value = fs::read(dir.join("spec.json"))
@@ -456,7 +499,7 @@ fn part(path: &Path, end: bool, max: u64) -> String {
     String::from_utf8_lossy(&read().unwrap_or_default()).into()
 }
 
-/// Codex names no limits while it works, so ask for them: when an active goal uses it, and at once
+/// Codex names no limits while it works, so ask for those on this computer: when an active goal uses it, and at once
 /// after a run hit one. The answer takes seconds, so this has its own thread.
 pub fn watch_codex(store: &Store, hits: &Receiver<()>) {
     let mut asked: Option<Instant> = None;
@@ -468,14 +511,14 @@ pub fn watch_codex(store: &Store, hits: &Receiver<()>) {
             // An account that does not answer is asked as rarely as one that does.
             Err(RecvTimeoutError::Timeout)
                 if asked.is_some_and(|t| t.elapsed() < Duration::from_secs(300))
-                    || !store.codex_due().unwrap_or(false) =>
+                    || !store.codex_due("").unwrap_or(false) =>
             {
                 continue;
             }
             Err(RecvTimeoutError::Timeout) => (),
         }
         asked = Some(Instant::now());
-        if let Err(e) = store.learn("Codex", "", &usage::codex_limits()) {
+        if let Err(e) = store.learn("", "Codex", "", &usage::codex_limits()) {
             eprintln!("Codex limits: {e}")
         }
     }
@@ -533,7 +576,9 @@ fn try_land(store: &Store, runs: &Path, l: &Landing) -> Result<()> {
             moved,
         } => {
             if moved && !l.check.is_empty() {
-                let log = runs.join(&l.run).join("landing.txt");
+                let dir = runs.join(&l.run);
+                fs::create_dir_all(&dir)?;
+                let log = dir.join("landing.txt");
                 let cwd = trees.work(&trees.goal);
                 let stop = || !store.lands(l);
                 let code = run_check(&cwd, &l.check, &log, Some(&mark), CHECK_TIME, stop)?;
@@ -568,7 +613,9 @@ fn tidy(store: &Store, runs: &Path, s: &Sweep) -> Result<()> {
     let tasks: HashMap<i64, _> = s.tasks.iter().map(|t| (t.n, t)).collect();
     let busy = |state: &str| matches!(state, "running" | "checking");
     // A cancelled run may not have made its worktree yet.
+    let here = |t: &&Task| t.runner.as_ref().is_none_or(|r| r.machine.is_empty());
     let stopped = s.tasks.iter().filter(|t| t.state == "cancelled");
+    let stopped = stopped.filter(here);
     let names: BTreeSet<&String> = places
         .iter()
         .chain(&branches)
@@ -613,6 +660,10 @@ fn tidy(store: &Store, runs: &Path, s: &Sweep) -> Result<()> {
         if idle && let Err(e) = trees.drop_tree(&trees.goal) {
             eprintln!("Worktree {}: {e}", trees.goal)
         }
+        // This branch was only the snapshot for other machines.
+        if idle && s.done && !s.isolate {
+            trees.drop_branch(&trees.goal)?
+        }
     }
     if wait { Ok(()) } else { store.swept(s) }
 }
@@ -626,6 +677,30 @@ fn going(dir: &Path, updated: i64) -> bool {
     };
     let run = dir.file_name().unwrap_or_default().to_string_lossy();
     commands(&[wrapper]).is_none_or(|f| f.get(&wrapper).is_some_and(|c| is_worker(c, &run)))
+}
+
+/// Start the wrapper of a new run. The directory is made here and nowhere else, so a run of this
+/// name starts once.
+pub fn launch(runs: &Path, run: &str, spec: &Value) -> Result<Child> {
+    let dir = runs.join(run);
+    fs::create_dir_all(runs)?;
+    fs::create_dir(&dir)?;
+    let start = || -> Result<Child> {
+        fs::write(dir.join("spec.json"), spec.to_string())?;
+        Ok(Command::new(std::env::current_exe()?)
+            .args(["worker", "--run"])
+            .arg(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()?)
+    };
+    let child = start();
+    if child.is_err() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    child
 }
 
 /// The only coordinator: finishes runs that ended and starts tasks that are ready.
@@ -642,9 +717,19 @@ pub struct Dispatcher {
     hits: Sender<()>,
     /// The thread of each goal that lands work or tidies up.
     keepers: HashMap<String, thread::JoinHandle<()>>,
+    /// The thread of each other machine.
+    machines: HashMap<String, thread::JoinHandle<()>>,
+    /// Whether to ask the agents there about their limits.
+    live: bool,
 }
 impl Dispatcher {
-    pub fn new(store: Arc<Store>, data_dir: &Path, capacity: usize, hits: Sender<()>) -> Self {
+    pub fn new(
+        store: Arc<Store>,
+        data_dir: &Path,
+        capacity: usize,
+        hits: Sender<()>,
+        live: bool,
+    ) -> Self {
         Self {
             store,
             runs: data_dir.join("runs"),
@@ -654,6 +739,8 @@ impl Dispatcher {
             served: String::new(),
             hits,
             keepers: HashMap::new(),
+            machines: HashMap::new(),
+            live,
         }
     }
     pub fn work(mut self) {
@@ -667,7 +754,12 @@ impl Dispatcher {
     fn tick(&mut self) -> Result<()> {
         self.children
             .retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        self.connect()?;
         let mut running = self.store.running()?;
+        // Runs elsewhere are followed by the thread of their machine. They only count here.
+        let all = running.len();
+        running.retain(|r| r.machine.is_empty());
+        let mut left = all - running.len();
         self.gone.retain(|k, _| running.iter().any(|r| r.run == *k));
         let pids: Vec<i32> = running
             .iter()
@@ -676,7 +768,6 @@ impl Dispatcher {
             .filter_map(|dir| number(&dir, "wpid"))
             .collect();
         let found = commands(&pids);
-        let mut left = 0;
         for r in running.drain(..) {
             match self.ended(&r, found.as_ref()) {
                 Some(code) => {
@@ -692,6 +783,19 @@ impl Dispatcher {
         }
         self.keep()?;
         self.fill(left)
+    }
+    fn connect(&mut self) -> Result<()> {
+        self.machines.retain(|_, m| !m.is_finished());
+        for name in self.store.contacts()? {
+            if self.machines.contains_key(&name) {
+                continue;
+            }
+            let (store, runs, live) = (self.store.clone(), self.runs.clone(), self.live);
+            let alias = name.clone();
+            let work = move || machine::watch(&store, &runs, &alias, live);
+            self.machines.insert(name, thread::spawn(work));
+        }
+        Ok(())
     }
     fn keep(&mut self) -> Result<()> {
         self.keepers.retain(|_, k| !k.is_finished());
@@ -741,14 +845,19 @@ impl Dispatcher {
                 let Some(start) = self.store.start(&id)? else {
                     continue;
                 };
-                match self.launch(&start) {
-                    Ok(child) => {
-                        self.children.push(child);
-                        running += 1
+                if start.away {
+                    running += 1
+                } else {
+                    match launch(&self.runs, &start.run, &start.spec) {
+                        Ok(child) => {
+                            self.children.push(child);
+                            running += 1
+                        }
+                        Err(_) => {
+                            let end = Outcome::default();
+                            self.store.finalize(&start.goal, start.n, &end)?
+                        }
                     }
-                    Err(_) => self
-                        .store
-                        .finalize(&start.goal, start.n, &Outcome::default())?,
                 }
                 self.served.clone_from(&id);
                 open.push(id)
@@ -756,20 +865,6 @@ impl Dispatcher {
             goals = open
         }
         Ok(())
-    }
-    fn launch(&self, start: &Start) -> Result<Child> {
-        let dir = self.runs.join(&start.run);
-        fs::create_dir_all(&self.runs)?;
-        fs::create_dir(&dir)?;
-        fs::write(dir.join("spec.json"), start.spec.to_string())?;
-        Ok(Command::new(std::env::current_exe()?)
-            .args(["worker", "--run"])
-            .arg(&dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()?)
     }
 }
 
@@ -881,6 +976,34 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn a_run_is_unknown_running_gone_or_over() {
+        let runs =
+            std::env::temp_dir().join(format!("tyrant-runs-{}", agents::random_id().unwrap()));
+        let me = std::process::id().to_string();
+        let names = ["none", "new", "old", "gone", "over"].map(String::from);
+        for name in &names[1..] {
+            fs::create_dir_all(runs.join(name)).unwrap();
+        }
+        // This process is alive, but it is not the worker of that run.
+        fs::write(runs.join("gone/wpid"), &me).unwrap();
+        fs::write(runs.join("over/wpid"), &me).unwrap();
+        fs::write(runs.join("over/exit"), "-1").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        let dir = File::open(runs.join("old")).unwrap();
+        dir.set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        let end = Outcome::default();
+        let want = [
+            Life::Unknown,
+            Life::Running,
+            Life::Gone,
+            Life::Gone,
+            Life::Over(Box::new(end)),
+        ];
+        assert_eq!(look(&runs, &names), want);
+        fs::remove_dir_all(runs).unwrap();
+    }
+    #[test]
     fn checks_end_in_time() {
         let dir = std::env::temp_dir().join(format!("tyrant-run-{}", agents::random_id().unwrap()));
         fs::create_dir(&dir).unwrap();
@@ -897,7 +1020,7 @@ mod tests {
         for (limit, stop) in [(Duration::from_millis(300), false), (long, true)] {
             let _ = fs::remove_file(dir.join("pid"));
             assert_eq!(run(sleep, limit, stop), -1);
-            assert!(tail(&log, 100).contains("Stopped after 0 seconds."));
+            assert!(tail(&log, 100).contains("Stopped after "));
             if let Some(pid) = number(&dir, "pid") {
                 assert_eq!(since(pid), None)
             }

@@ -91,6 +91,13 @@ fn flag(v: &Value) -> Result<Option<bool>, String> {
         Err("Invalid goal settings".into())
     }
 }
+fn slots(v: &Value) -> Result<Option<i64>, String> {
+    let n = v.as_i64().filter(|n| (1..=256).contains(n));
+    if n.is_none() && !v.is_null() {
+        return Err("Use 1–256 slots".into());
+    }
+    Ok(n)
+}
 fn commands(v: &Value) -> Result<Vec<String>, String> {
     let error = "Use up to 30 commands of 1–200 characters, without parentheses or commas";
     let list: Vec<String> = serde_json::from_value(v.clone()).map_err(|_| error)?;
@@ -325,10 +332,20 @@ impl App {
             "/api/overview" => self.overview(b["since"].as_i64()),
             "/api/task" => {
                 let n = b["n"].as_i64().ok_or("Unknown task")?;
-                self.goals.task(id, n).map_err(|e| e.to_string())
+                let mut v = self.goals.task(id, n).map_err(|e| e.to_string())?;
+                self.transcript(&mut v["task"]);
+                Ok(v)
+            }
+            // What the dialog for a new goal can offer.
+            "/api/folder" => {
+                let found = self.folder(&b).ok().and_then(|f| crate::tree::probe(&f));
+                Ok(json!({"repository":found.is_some()}))
             }
             "/api/goal" => {
                 let mut v = self.goals.detail(id).map_err(|e| e.to_string())?;
+                for t in v["tasks"].as_array_mut().into_iter().flatten() {
+                    self.transcript(t)
+                }
                 if let Some(changes) = self.changes(id) {
                     v["changes"] = changes
                 }
@@ -362,6 +379,12 @@ impl App {
             .filter(|g| g["isolate"] == true)
             .map(|g| (string(g, "id").into(), g["base"].clone()))
             .collect();
+        if self.read_only {
+            for m in v["machines"].as_array_mut().into_iter().flatten() {
+                m["state"] = json!("off");
+                m["text"] = json!("Not connected in read-only mode")
+            }
+        }
         for i in v["inbox"].as_array_mut().into_iter().flatten() {
             if i["kind"] == "finished"
                 && let Some(base) = isolated.get(string(i, "goal"))
@@ -388,6 +411,16 @@ impl App {
         inbox.truncate(50);
         v["inbox"] = json!(inbox);
         Ok(v)
+    }
+    /// A task that ran elsewhere has a transcript here only if a `--peer` provides it.
+    fn transcript(&self, task: &mut Value) {
+        let away = task["runner"]["machine"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty());
+        let id = string(task, "session");
+        if away && !self.lib.read().unwrap().sessions.contains_key(id) {
+            task["session"] = json!("")
+        }
     }
     /// What an isolated goal changed so far. Git is asked at most every five seconds, and compares
     /// files only when the goal branch moved.
@@ -467,19 +500,27 @@ impl App {
             .iter()
             .map(|r| {
                 let profile = string(r, "profile");
+                let machine = string(r, "machine");
                 match string(r, "agent") {
                     "Codex" if !profile.is_empty() => return Err("Codex has no profiles".into()),
-                    "Claude Code" if !self.profiles.iter().any(|p| p == profile) => {
+                    "Claude Code"
+                        if machine.is_empty() && !self.profiles.iter().any(|p| p == profile) =>
+                    {
                         return Err("Unknown Claude profile".into());
                     }
                     "Codex" | "Claude Code" => (),
                     _ => return Err("Unsupported agent".into()),
                 }
-                Ok(Runner {
+                let runner = Runner {
                     agent: string(r, "agent").into(),
                     profile: profile.into(),
                     model: model(r)?.into(),
-                })
+                    machine: machine.into(),
+                };
+                if !machine.is_empty() {
+                    self.goals.can_use(&runner).map_err(|e| e.to_string())?
+                }
+                Ok(runner)
             })
             .collect()
     }
@@ -583,7 +624,22 @@ impl App {
             }
             "reject-plan" => store.plan(id, None, false),
             "merge" => store.merge(id),
-            "resume-account" => store.resume(string(b, "agent"), string(b, "profile")),
+            "resume-account" => {
+                let [machine, agent, profile] =
+                    ["machine", "agent", "profile"].map(|k| string(b, k));
+                store.resume(machine, agent, profile)
+            }
+            "add-machine" => {
+                let name = string(b, "name").trim();
+                if !connect::is_alias(name) {
+                    return Err("Use an SSH alias: letters, digits and . _ - @".into());
+                }
+                store.add_machine(name, slots(&b["slots"])?.unwrap_or(4))
+            }
+            "update-machine" => {
+                store.update_machine(string(b, "name"), slots(&b["slots"])?, flag(&b["enabled"])?)
+            }
+            "remove-machine" => store.remove_machine(string(b, "name")),
             _ => return Err("Action unavailable".into()),
         };
         result.map(|()| json!({"id":id})).map_err(|e| e.to_string())

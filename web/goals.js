@@ -35,10 +35,15 @@ function ahead(t) {
   if (m < 60) return m + 'm';
   return m < 1440 ? Math.round(m / 60) + 'h' : Math.round(m / 1440) + 'd';
 }
-function runnerName(r) {
-  const many = (settings.profiles || []).length > 1;
-  return r.agent + (r.agent === 'Claude Code' && many ? ' · ' + profileName(r.profile) : '');
+/** When the contact to the machine of a running task was lost, or 0. */
+const lostAt = (t) => (t.state === 'running' && t.runner.machine && machineOf(t.runner.machine)?.lost) || 0;
+const machineOf = (name) => overview?.machines.find((m) => m.name === name);
+/** An agent, with its profile where there are several. */
+function agentName(r) {
+  const profiles = (r.machine ? machineOf(r.machine)?.profiles : settings.profiles) || [];
+  return r.agent + (r.agent === 'Claude Code' && profiles.length > 1 ? ' · ' + profileName(r.profile) : '');
 }
+const runnerName = (r) => agentName(r) + (r.machine ? ' on ' + r.machine : '');
 
 /* Lists that update in place */
 
@@ -233,11 +238,18 @@ const changes = {
   merge: (t) => goalAction('merge', { id: t.goal }),
   allow: decideApproval('accept'),
   decline: decideApproval('decline'),
-  'resume-account': ({ agent, profile }) => goalAction('resume-account', { agent, profile }),
+  'resume-account': ({ machine, agent, profile }) =>
+    goalAction('resume-account', { machine, agent, profile }),
+  'pause-machine': ({ name }) => goalAction('update-machine', { name, enabled: false }),
+  'resume-machine': ({ name }) => goalAction('update-machine', { name, enabled: true }),
+  'remove-machine': ({ name }) => goalAction('remove-machine', { name }),
 };
 const questions = {
   cancel: (t) => 'Cancel the task “' + t.title + '”?',
   'reject-plan': (t) => 'Reject all proposed tasks of “' + t.goalTitle + '”?',
+  'remove-machine': (t) => 'Remove “' + t.name + '”? Goals that use only this machine will wait.' +
+    // Running tasks prevent this, so what is left was cancelled.
+    (t.running ? ' A cancelled agent may still be working there, and will not be stopped.' : ''),
   merge: (t) => 'Merge “' + t.goalTitle + '” into the branch ' + t.base + ' in ' + t.cwd + '?',
 };
 const visits = {
@@ -250,6 +262,7 @@ const visits = {
   settings: () => openGoalDialog(board.goal),
   diff: (t) => openDiff(t.goal, t.n, t.n ? '#' + t.n + ' ' + t.title : t.goalTitle),
   session: (t) => openSession(t.session, 'all'),
+  slots: (t) => openMachineDialog(t),
   transcript: (t) => openSession(t.session, 'workers'),
 };
 /** Run one action for the card, row or header `el`, which stays inactive until it is over. */
@@ -420,9 +433,43 @@ listen($('inbox'), (b) => {
   return [el, { ...i, n: i.task, cwd: i.cwd || overview.goals.find((g) => g.id === i.goal)?.cwd }];
 });
 
-/* Command: the accounts */
+/* Command: the machines and accounts */
 
-const accountKey = (a) => a.agent + ':' + a.profile;
+const machineStates = {
+  connected: ['s2', 'Connected'],
+  connecting: ['s3', 'Connecting'],
+  offline: ['s4', 'Offline'],
+  error: ['s4', 'Problem'],
+  off: ['s3', 'Paused'],
+};
+function machineMarkup(m) {
+  const [tone, label] = machineStates[m.state];
+  // What the label does not say already.
+  const more = m.text.replace('…', '') === label ? '' : m.text;
+  return (
+    '<div class="machine" tabindex="-1"><strong class="name">' +
+    esc(m.name) +
+    '</strong>' +
+    pill(tone, label) +
+    '<span class="working">' +
+    m.running +
+    ' of ' +
+    m.slots +
+    ' slots</span>' +
+    (canChange()
+      ? '<span class="machineActs">' +
+        (m.enabled ? actButton('pause-machine', 'Pause', 'quiet') : actButton('resume-machine', 'Resume', 'quiet')) +
+        actButton('slots', 'Slots', 'quiet') +
+        actButton('remove-machine', 'Remove', 'quiet') +
+        '</span>'
+      : '') +
+    (more
+      ? '<p class="soft">' + esc(more) + (m.lost && m.agents.length ? ' · ' + esc(ago(m.lost)) : '') + '</p>'
+      : '') +
+    '</div>'
+  );
+}
+const accountKey = (a) => [a.machine, a.agent, a.profile].join(':');
 function accountMarkup(a) {
   const reserve = overview.reserve,
     // A window that ended is full again.
@@ -445,7 +492,7 @@ function accountMarkup(a) {
     '<article class="account panel' +
     (state ? ' stuck' : '') +
     '" tabindex="-1"><div class="accountHead"><strong class="name">' +
-    esc(runnerName(a)) +
+    esc(agentName(a)) +
     '</strong><span class="working">' +
     a.running +
     ' running</span>' +
@@ -484,21 +531,46 @@ function accountMarkup(a) {
   );
 }
 function renderAccounts() {
-  $('accounts').hidden = !overview.accounts.length;
-  sync(
-    $('accountRows'),
-    overview.accounts.map((a) => [accountKey(a), accountMarkup(a)]),
-  );
+  const { machines, accounts } = overview;
+  $('addMachine').hidden = !canChange();
+  $('accounts').hidden = !accounts.length && !machines.length && !canChange();
+  const of = (name) =>
+    accounts.filter((a) => a.machine === name).map((a) => [accountKey(a), accountMarkup(a)]);
+  const here = accounts.reduce((n, a) => n + (a.machine ? 0 : a.running), 0);
+  sync($('accountRows'), [
+    ...(machines.length
+      ? [
+          [
+            'machine:',
+            '<div class="machine"><strong class="name">This computer</strong><span class="working">' +
+              here +
+              ' running</span></div>',
+          ],
+        ]
+      : []),
+    ...of(''),
+    ...machines.flatMap((m) => [['machine:' + m.name, machineMarkup(m)], ...of(m.name)]),
+  ]);
 }
 listen($('accountRows'), (b) => {
-  const el = b.closest('.account');
-  return [el, overview.accounts.find((a) => accountKey(a) === el.dataset.key)];
+  const el = b.closest('.account, .machine'),
+    { key } = el.dataset;
+  return [
+    el,
+    el.matches('.machine')
+      ? machineOf(key.replace('machine:', ''))
+      : overview.accounts.find((a) => accountKey(a) === key),
+  ];
 });
 
 /* Command: the goals */
 
 const waitPill = (g) =>
-  g.waitingUntil ? pill('s3', 'Waiting for limits · ' + ahead(g.waitingUntil)) : '';
+  g.waitingUntil
+    ? pill('s3', 'Waiting for limits · ' + ahead(g.waitingUntil))
+    : g.waitingFor
+      ? pill('s3', 'Waiting for ' + g.waitingFor)
+      : '';
 const live = (g) => g.total - g.counts.cancelled;
 function bar(g) {
   const c = g.counts,
@@ -698,8 +770,17 @@ function secondLine(t, closed) {
       return t.question;
     case 'failed':
       return t.feedback;
-    case 'running':
-      return 'Running · ' + (age(t.updated) === 'now' ? 'just now' : age(t.updated));
+    case 'running': {
+      const { machine } = t.runner;
+      if (lostAt(t))
+        return 'Lost contact with ' + machine + ' ' + ago(lostAt(t)) + '. The agent keeps working there.';
+      return (
+        'Running' +
+        (machine ? ' on ' + machine : '') +
+        ' · ' +
+        (age(t.updated) === 'now' ? 'just now' : age(t.updated))
+      );
+    }
     case 'checking':
       return t.landing ? 'Joining the work of the other tasks' : 'Being reviewed';
     case 'todo':
@@ -804,7 +885,7 @@ function taskMarkup(t, closed) {
     '</span><span class="taskText"><strong>' +
     esc(t.title) +
     '</strong>' +
-    (line ? '<span class="line' + (t.state === 'asking' ? ' ask' : '') + '">' + esc(line) + '</span>' : '') +
+    (line ? '<span class="line' + (t.state === 'asking' ? ' ask' : lostAt(t) ? ' whole' : '') + '">' + esc(line) + '</span>' : '') +
     '</span><span class="taskChips">' +
     taskChips(t) +
     '</span></button>' +
@@ -969,6 +1050,7 @@ const leads = {
   'task.asked': (e) => '#' + e.task + ' asked a question.',
   'task.answered': (e) => '#' + e.task + ' answered.',
   'task.retry': (e) => '#' + e.task + ' will be tried again.',
+  'task.returned': (e) => '#' + e.task + ' is back in the queue.',
   'task.limited': (e) => '#' + e.task + ' paused at a usage limit.',
   'task.failed': (e) => '#' + e.task + ' gave up.',
   'task.cancelled': (e) => '#' + e.task + ' cancelled.',
@@ -1200,37 +1282,91 @@ const drafted = ['goalName', 'goalBrief', 'goalTasks'];
 const readRunners = () =>
   [...$('runnerRows').children].flatMap((row) => {
     const [tick, model] = row.querySelectorAll('input');
-    const { agent, profile } = tick.dataset;
-    return tick.checked ? [{ agent, profile, model: model.value.trim() }] : [];
+    if (!tick.checked || tick.disabled) return [];
+    const { agent, profile, machine } = tick.dataset;
+    return [{ agent, profile, model: model.value.trim(), machine }];
   });
+// Whether the folder can be sent to other machines. Unknown counts as yes, since the server checks.
+let repository = true,
+  folderAsked = 0;
+async function checkFolder(cwd) {
+  const serial = ++folderAsked;
+  if (!overview?.machines.length) return;
+  try {
+    const v = await api('folder', { cwd });
+    if (serial === folderAsked) repository = v.repository;
+  } catch {
+    return;
+  }
+  showAway();
+}
+/** Say why an agent on another machine cannot be chosen. */
+function showAway() {
+  const apart = edited?.started ? edited.isolate : $('goalIsolate').checked;
+  const why = !repository
+    ? 'needs a folder in a Git repository'
+    : $('goalWrite').checked && !apart
+      ? 'needs an own copy for each task'
+      : '';
+  for (const note of $('runnerRows').querySelectorAll('.away')) {
+    const parts = note.closest('.runnerRow').querySelectorAll('input');
+    for (const input of parts) input.disabled = !!why || !parts[0].dataset.agent;
+    note.textContent = [note.dataset.state, why].filter(Boolean).join(' · ');
+  }
+}
 /** The settings of `goal`, or a new goal without one. */
 function openGoalDialog(goal = null) {
   edited = goal;
+  const machines = overview?.machines || [];
   const options = [
-    { agent: 'Codex', profile: '' },
-    ...(settings.profiles || ['']).map((profile) => ({ agent: 'Claude Code', profile })),
+    { agent: 'Codex', profile: '', machine: '' },
+    ...(settings.profiles || ['']).map((profile) => ({ agent: 'Claude Code', profile, machine: '' })),
+    ...machines.flatMap((m) =>
+      m.agents.length
+        ? m.agents.flatMap((agent) =>
+            (agent === 'Codex' ? [''] : m.profiles.map((p) => p.path)).map((profile) => ({
+              agent,
+              profile,
+              machine: m.name,
+            })),
+          )
+        : // It never answered, so its agents are not known.
+          [{ agent: '', profile: '', machine: m.name }],
+    ),
   ];
   $('runnerRows').innerHTML = options
     .map((r) => {
-      const used = goal?.runners.find((x) => x.agent === r.agent && x.profile === r.profile);
+      const used = goal?.runners.find(
+        (x) => x.agent === r.agent && x.profile === r.profile && x.machine === r.machine,
+      );
+      const name = r.agent ? runnerName(r) : 'Agents on ' + r.machine;
+      const { state } = machineOf(r.machine) || {};
       return (
         '<div class="runnerRow"><label class="check"><input type="checkbox" data-agent="' +
         esc(r.agent) +
         '" data-profile="' +
         esc(r.profile) +
+        '" data-machine="' +
+        esc(r.machine) +
         '"' +
-        (!goal || used ? ' checked' : '') +
-        ' /> ' +
-        esc(runnerName(r)) +
-        '</label><input aria-label="Model for ' +
-        esc(runnerName(r)) +
+        // Work leaves this computer only when it is asked to.
+        ((goal ? used : !r.machine) ? ' checked' : '') +
+        ' /><span>' +
+        esc(name) +
+        (r.machine
+          ? ' <small class="away" data-state="' +
+            (state === 'connected' ? '' : machineStates[state][1].toLowerCase()) +
+            '"></small>'
+          : '') +
+        '</span></label><input aria-label="Model for ' +
+        esc(name) +
         '" placeholder="Model (optional)" maxlength="120" value="' +
         esc(used?.model) +
         '" /></div>'
       );
     })
     .join('');
-  before = JSON.stringify(readRunners());
+  $('awayHelp').hidden = !machines.length;
   $('goalDialogTitle').textContent = goal ? 'Goal settings' : 'New goal';
   $('saveGoal').textContent = goal ? 'Save' : 'Create goal';
   $('goalName').value = goal ? goal.title : draft.goalName || '';
@@ -1249,7 +1385,10 @@ function openGoalDialog(goal = null) {
   $('isolateFixed').textContent = goal?.isolate
     ? 'Each task works in its own copy (Git worktree). Work collects on the branch ' + goal.branch + '.'
     : 'All tasks work directly in the folder.';
+  repository = true;
   showCopy();
+  before = JSON.stringify(readRunners());
+  if (!goal?.repository) checkFolder(goal ? goal.cwd : $('goalFolder').value.trim());
   $('goalReview').checked = goal ? goal.review : readRunners().length > 1;
   reviewTouched = !!goal;
   $('folderField').hidden = $('startField').hidden = !!goal;
@@ -1265,8 +1404,16 @@ $('goalDialog').onclose = () => {
 $('runnerRows').onchange = () => {
   if (!reviewTouched) $('goalReview').checked = readRunners().length > 1;
 };
-const showCopy = () => ($('copyField').hidden = !$('goalWrite').checked);
-$('goalWrite').onchange = showCopy;
+function showCopy() {
+  $('copyField').hidden = !$('goalWrite').checked;
+  showAway();
+}
+$('goalWrite').onchange = $('goalIsolate').onchange = showCopy;
+let folderTimer;
+$('goalFolder').oninput = () => {
+  clearTimeout(folderTimer);
+  folderTimer = setTimeout(() => checkFolder($('goalFolder').value.trim()), 250);
+};
 $('goalReview').onchange = () => (reviewTouched = true);
 $('startPlan').onchange = $('startTasks').onchange = () => {
   $('ownTasks').hidden = $('startPlan').checked;
@@ -1336,6 +1483,32 @@ $('taskForm').onsubmit = (e) => {
     });
     $('taskDialog').close();
     await reload();
+  });
+};
+let machineEdited = null;
+/** The slots of `machine`, or a new machine without one. */
+function openMachineDialog(machine = null) {
+  machineEdited = machine;
+  $('machineTitle').textContent = machine ? 'Slots on ' + machine.name : 'Add machine';
+  $('saveMachine').textContent = machine ? 'Save' : 'Add machine';
+  $('aliasField').hidden = $('machineHelp').hidden = !!machine;
+  $('machineName').required = !machine;
+  $('machineName').value = '';
+  $('machineSlots').value = machine ? machine.slots : 4;
+  $('machineError').textContent = '';
+  $('machineDialog').showModal();
+  if (machine) $('machineSlots').focus();
+}
+$('addMachine').onclick = () => openMachineDialog();
+$('machineForm').onsubmit = (e) => {
+  e.preventDefault();
+  submit($('saveMachine'), $('machineError'), async () => {
+    await goalAction(machineEdited ? 'update-machine' : 'add-machine', {
+      name: machineEdited ? machineEdited.name : $('machineName').value.trim(),
+      slots: Number($('machineSlots').value),
+    });
+    $('machineDialog').close();
+    await loadOverview();
   });
 };
 

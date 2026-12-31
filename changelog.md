@@ -4,6 +4,10 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2026-12-31
 
+- 19:57 Goal agents run on other machines over SSH: add a machine on Command, tick
+  its agents in a goal. Work travels through Git, agents survive a lost
+  connection, and accounts are tracked per machine (`src/machine.rs`,
+  `src/host.rs`, `tyrant host`). Tested with a simulated SSH only.
 - 19:08 Each task that edits a Git repository works in its own worktree. A check
   command must pass before work lands on the goal's branch; Merge brings it to
   the human's branch. Diff view. Allowed commands per goal for Claude Code

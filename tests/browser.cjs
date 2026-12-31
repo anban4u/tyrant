@@ -1,8 +1,9 @@
 /* Run with python3 tests/smoke.py node tests/browser.cjs, with Playwright on NODE_PATH.
-   Arguments: the address and the width. */
+   Arguments: the address, the width and the part: all or machines. */
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
-const { ids, show, waits } = JSON.parse(process.env.TYRANT_GOALS);
+const fs = require('node:fs');
+const { ids = {}, show, waits, root } = JSON.parse(process.env.TYRANT_GOALS);
 const width = Number(process.argv[3]);
 (async () => {
   const browser = await chromium.launch({ headless: true });
@@ -83,6 +84,116 @@ const width = Number(process.argv[3]);
       );
       assert.deepEqual(small, []);
     };
+
+    const finished = (count) =>
+      page.waitForFunction(
+        (count) => document.querySelectorAll('[data-key=done] .task').length === count,
+        count,
+        { timeout: 20000 },
+      );
+
+    // Another machine: added here, chosen for a goal, and out of reach while an agent works there.
+    async function machines() {
+      await page.goto(process.argv[2] + '/#/command');
+      await page.waitForSelector('#addMachine');
+      assert.equal(await page.locator('.machine').count(), 0);
+      await click('#addMachine');
+      await targets('#machineDialog');
+      await page.fill('#machineName', 'no alias');
+      await click('#saveMachine');
+      await page.waitForSelector('#machineError:text("Use an SSH alias")');
+      errors.length = 0;
+      await shot('addmachine');
+      await page.fill('#machineName', 'loft');
+      await page.fill('#machineSlots', '6');
+      await click('#saveMachine');
+      await page.waitForSelector('#machineDialog', { state: 'hidden' });
+      const loft = page.locator('.machine').filter({ hasText: 'loft' });
+      await loft.locator('.pill:text-is("Connected")').waitFor();
+      assert.match(await loft.innerText(), /0 of 6 slots/);
+      assert.match(await page.locator('.machine').first().innerText(), /^This computer\s+\d+ running$/);
+      await click('#newGoal');
+      const agents = page.locator('#runnerRows .runnerRow');
+      const there = agents.filter({ hasText: 'on loft' });
+      const boxes = there.locator('input[type=checkbox]');
+      await there.locator('.away:text("needs a folder in a Git repository")').first().waitFor();
+      assert.deepEqual(
+        (await there.locator('label').allInnerTexts()).map((t) => t.split(' on ')[0].trim()),
+        ['Codex', 'Claude Code · default', 'Claude Code · work'],
+      );
+      assert.ok(await boxes.first().isDisabled());
+      await page.fill('#goalFolder', 'client');
+      await page.waitForFunction(() => !document.querySelector('#runnerRows [data-machine=loft]').disabled);
+      await page.check('#goalWrite');
+      await page.uncheck('#goalIsolate');
+      assert.ok(await boxes.first().isDisabled());
+      assert.match(await there.first().innerText(), /needs an own copy for each task/);
+      await page.check('#goalIsolate');
+      for (const box of await agents.locator('input[type=checkbox]').all()) await box.uncheck();
+      await boxes.nth(2).check();
+      await page.fill('#goalName', 'Work in the loft ' + width);
+      await page.uncheck('#goalReview');
+      await page.check('#startTasks');
+      await page.fill('#goalTasks', 'Sweep the floor');
+      await there.last().scrollIntoViewIfNeeded();
+      await shot('faraway');
+      await targets('#goalDialog');
+      await click('#saveGoal');
+      await page.waitForSelector('#goalHead h1:text("Work in the loft")');
+      const remote = new URL(page.url()).hash.split('/').at(-1);
+      await finished(1);
+      assert.match(await row(1).innerText(), /Claude Code · work on loft/);
+      await page.waitForSelector('#sideList :text("Sweep the floor on loft")');
+      assert.match(await page.innerText('#goalHead'), /Claude Code · work on loft/);
+      await page.evaluate(
+        (id) => window.eval('goalAction')('add-task', { id, title: 'Move the boxes', brief: '[fake:sleep:4]' }),
+        remote,
+      );
+      await row(2).locator('.line:text("Running on loft")').waitFor();
+      const down = root + '/ssh-down-loft';
+      await until(() => fs.readFileSync(root + '/machines/loft/launches', 'utf8').includes('Move the boxes'));
+      fs.writeFileSync(down, '');
+      await row(2).locator('.line:text("Lost contact with loft just now. The agent keeps working there.")').waitFor();
+      await fitsIn('#goalView');
+      await shot('lost');
+      await click('.crumb a');
+      await click('#addMachine');
+      await page.fill('#machineName', 'barn');
+      await click('#saveMachine');
+      await loft.locator('.pill:text-is("Offline")').waitFor();
+      assert.match(await loft.innerText(), /(Connection refused|connection was lost) · just now/);
+      await page.locator('.machine').filter({ hasText: 'barn' }).locator('.pill:text-is("Connected")').waitFor();
+      await fitsIn('#command');
+      await targets('#command');
+      await page.locator('#accounts').scrollIntoViewIfNeeded();
+      await shot('machines');
+      fs.unlinkSync(down);
+      await click('#goalRows [href="#/goal/' + remote + '"]');
+      await finished(2);
+      await click('.crumb a');
+      // Slots, a pause and the end.
+      await loft.locator('[data-do=slots]').click();
+      assert.equal(await page.inputValue('#machineSlots'), '6');
+      assert.ok(!(await page.locator('#machineName').isVisible()));
+      await page.fill('#machineSlots', '2');
+      await click('#saveMachine');
+      await loft.locator(':text("0 of 2 slots")').waitFor();
+      await loft.locator('[data-do=pause-machine]').click();
+      await loft.locator('.pill:text-is("Paused")').waitFor();
+      await loft.locator('[data-do=resume-machine]').click();
+      await loft.locator('.pill:text-is("Connected")').waitFor();
+      confirmed.length = 0;
+      await page.locator('.machine').filter({ hasText: 'barn' }).locator('[data-do=remove-machine]').click();
+      await gone(page.locator('.machine').filter({ hasText: 'barn' }));
+      assert.match(confirmed.join(), /^Remove “barn”\?/);
+    }
+    // Checked against a server of its own, at the same time as the rest.
+    if (process.argv[4] === 'machines') {
+      await machines();
+      assert.deepEqual(errors, []);
+      console.log('Machine checks passed at width ' + width);
+      return;
+    }
 
     // Command is the default place when there are goals.
     await page.goto(process.argv[2]);
@@ -278,12 +389,6 @@ const width = Number(process.argv[3]);
     await click('#saveGoal');
     await page.waitForSelector('#goalHead h1:text("Two steps ' + width + '")');
     const made = new URL(page.url()).hash.split('/').at(-1);
-    const finished = (count) =>
-      page.waitForFunction(
-        (count) => document.querySelectorAll('[data-key=done] .task').length === count,
-        count,
-        { timeout: 20000 },
-      );
     await finished(2);
     await click('#goalHead [data-do=settings]');
     await page.fill('#goalAgents', '2');

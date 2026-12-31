@@ -146,6 +146,15 @@ operator manages; sessions are detail underneath it.
   finds an unchecked merge on it. Conflicts and failed checks go back to an
   agent, which is told the branch of the earlier attempt. Git runs without the
   human's hooks and signing there, and refuses any name that is not the goal's.
+- **Other machines are more hands, not more heads.** The hub keeps one SSH
+  connection per machine the human added and speaks one JSON object per line to
+  `tyrant host` there, which starts, polls and stops the same detached workers.
+  All goal state stays on the hub. A bare repository per goal on the far side
+  receives the goal's branch; each run gets a worktree there, and its branch is
+  fetched back and lands like local work. `start` is idempotent by run name and
+  refused from a superseded connection, so neither a lost link nor a restart of
+  the hub runs a task twice. A run on an unreachable machine stays `running`
+  until the machine answers or the human cancels it.
 - **Merging is the human's act.** Only the Merge button changes their checkout.
   It needs the original branch checked out and no uncommitted changes, uses
   their hooks and signing, and aborts on a conflict.
@@ -197,7 +206,9 @@ Security Policy, no inline script or style, bodies capped at 64 KB.
   their transcripts stay in the agent's own history.
 - The page polls. There is no event stream and no token-by-token output beyond
   the current reply of a managed session.
-- Remote machines are read-only, and a peer sends its whole snapshot each time.
+- A peer sends its whole history snapshot each time.
+- If a worker's wrapper is killed while its agent survives, the task is tried again
+  while the first agent still works in its own copy.
 - Claude Code sessions run in plan mode. There is no approval path for them.
 - Live status for sessions Tyrant did not start is a hint: Claude's own agent
   list, and which Codex rollouts a Codex process holds open.
@@ -212,17 +223,13 @@ In rough order:
 
 1. **Command line.** `tyrant goal` to create, watch and answer goals from a
    terminal, so that any agent can hand work to Tyrant.
-2. **Remote workers.** The same `tyrant worker` on another machine, started
-   through SSH, with the run directory as the durable record on that machine
-   and the hub collecting results. No new port.
-3. **Fresher Claude limits.** Learn them from interactive sessions too, through
+2. **Fresher Claude limits.** Learn them from interactive sessions too, through
    the status-line capture, not only from workers.
-4. **Slots per machine** next to the accounts on Command.
-5. **Notifications** when something lands in the inbox.
-6. **More agents** as workers: Gemini CLI and OpenCode in headless mode.
-7. **Durable interactive sessions.** A journal per managed session so a restart
+3. **Notifications** when something lands in the inbox.
+4. **More agents** as workers: Gemini CLI and OpenCode in headless mode.
+5. **Durable interactive sessions.** A journal per managed session so a restart
    can reattach to it.
-8. **Rex bindings.** Join a pane to a session only through a trusted runtime
+6. **Rex bindings.** Join a pane to a session only through a trusted runtime
    signal or an explicit user binding, re-verified on reconnect.
 
 ## Acceptance checks for the planned work
