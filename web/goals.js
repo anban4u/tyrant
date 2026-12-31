@@ -20,6 +20,29 @@ const joined = (names) =>
   names.length > 1 ? names.slice(0, -1).join(', ') + ' and ' + names.at(-1) : names.join('');
 // Read-only until the server has said otherwise.
 const canChange = () => settings.readOnly === false;
+/** A command as it is, with every sign that would not be seen by its number. */
+const visible = (text) =>
+  text.replace(
+    /[\p{Cc}\p{Cf}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\uffa0\ufff0-\ufffb\u{e0000}-\u{e0fff}]|[^\S ]/gu,
+    (c) => '⟨U+' + c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0') + '⟩',
+  );
+/** What agents may do, in the words for a goal that has not started or for one that has. */
+const reach = (g, edits) => (g.write ? edits : g.commands.length ? 'read-only, but may run commands' : 'read-only');
+/** Everything that a goal runs without asking: [what it is, the commands]. */
+const runsOf = (g) =>
+  [
+    [g.write ? 'Check after each task' : 'Check, once edits are allowed', g.check ? [g.check] : []],
+    [g.write ? 'May run without asking' : 'Read-only, but may run', g.commands],
+  ].filter(([, all]) => all.length);
+const runsMarkup = (g, more = []) =>
+  '<dl class="runs">' +
+  [...runsOf(g).map(([name, all]) => [name, all, 'code']), ...more]
+    .map(
+      ([name, all, tag = 'span']) =>
+        '<dt>' + name + ':</dt>' + all.map((c) => '<dd><' + tag + '>' + esc(visible(c)) + '</' + tag + '></dd>').join(''),
+    )
+    .join('') +
+  '</dl>';
 function ago(t, long = false) {
   const text = age(t);
   if (text === 'now') return 'just now';
@@ -62,7 +85,10 @@ const held = (el) =>
 function empty(el) {
   for (const i of el.querySelectorAll('input'))
     if (i.type === 'checkbox') i.checked = false;
-    else i.value = '';
+    else {
+      i.value = '';
+      if (i.matches('.answer input')) limitRemember(i);
+    }
 }
 // The page allows no inline styles, so widths are set from here.
 function fill(box) {
@@ -256,6 +282,16 @@ const goalAction = (action, data) =>
 const members = (t) =>
   !(t.count > 1) ? { n: t.n } : t.count > t.tasks.length ? { n: t.n, all: true, key: t.key } : { ns: t.tasks };
 const about = (action) => (t) => goalAction(action, { id: t.goal, ...members(t) });
+/** The same, but files that are in no branch go only if the human says so. */
+const closing = (action) => async (t) => {
+  const data = { id: t.goal, ...members(t) };
+  try {
+    await goalAction(action, data);
+  } catch (e) {
+    if (!/They will be deleted\.$/.test(e.message)) throw e;
+    if (confirm(e.message + ' Go on?')) await goalAction(action, { ...data, discard: true });
+  }
+};
 const setState = (state) => (t) => goalAction('state', { id: t.goal, state });
 const decideApproval = (action) => (t) =>
   api('action', { action, id: t.session, version: t.version, request: crypto.randomUUID() });
@@ -264,8 +300,8 @@ const changes = {
   answer: (t, answer, remember) =>
     goalAction('answer', { id: t.goal, n: t.n, answer, remember, ...(t.key && { all: true, key: t.key }) }),
   retry: about('retry'),
-  accept: about('accept'),
-  cancel: about('cancel'),
+  accept: closing('accept'),
+  cancel: closing('cancel'),
   approve: (t) => goalAction('approve-plan', { id: t.goal, ns: [t.n] }),
   'approve-plan': (t) => goalAction('approve-plan', { id: t.goal }),
   'reject-plan': (t) => goalAction('reject-plan', { id: t.goal }),
@@ -278,7 +314,7 @@ const changes = {
     try {
       await setState('done')(t);
     } catch (e) {
-      if (!/did not land\.$/.test(e.message)) throw e;
+      if (!/did not land\.|They will be deleted\.$/.test(e.message)) throw e;
       if (confirm(e.message + ' Their branches will be deleted. Mark the goal done anyway?'))
         await goalAction('state', { id: t.goal, state: 'done', discard: true });
     }
@@ -303,14 +339,24 @@ const changes = {
   'resume-machine': ({ name }) => goalAction('update-machine', { name, enabled: true }),
   'remove-machine': ({ name }) => goalAction('remove-machine', { name }),
 };
+/** What to ask before an action. Nothing is asked where the text is empty. */
 const questions = {
+  active: (t) =>
+    t.suggested && runsOf(t).length
+      ? 'Start “' +
+        t.goalTitle +
+        '”? This runs without asking again.\n' +
+        runsOf(t)
+          .map(([name, all]) => '\n' + name + ':\n' + all.map((c) => '  ' + visible(c) + '\n').join(''))
+          .join('')
+      : '',
   cancel: (t) =>
     (t.count > 1 ? 'Cancel these ' + t.count + ' tasks?' : 'Cancel the task “' + t.title + '”?') +
     (t.unlanded ? ' Work that did not land will be deleted.' : ''),
   'reject-plan': (t) => 'Reject all proposed tasks of “' + t.goalTitle + '”?',
   'stop-each': (t) => 'Stop here? The other ' + plural(t.rest, 'task') + ' will be cancelled.',
   discard: (t) => 'Discard the suggested goal “' + t.goalTitle + '”?',
-  'remove-machine': (t) => 'Remove “' + t.name + '”? Goals that use only this machine will wait.' +
+  'remove-machine': (t) => 'Remove “' + t.name + '”? Goals that use only this machine need other agents then.' +
     // Running tasks prevent this, so what is left was cancelled.
     (t.running ? ' A cancelled agent may still be working there, and will not be stopped.' : ''),
   merge: (t) => 'Merge “' + t.goalTitle + '” into the branch ' + t.base + ' in ' + t.cwd + '?',
@@ -323,7 +369,13 @@ const visits = {
     openTaskDialog(t.goal);
   },
   correct: (t) => openTaskDialog(t.goal, t),
-  settings: () => openGoalDialog(board.goal),
+  settings: (t) =>
+    mode === 'goal'
+      ? openGoalDialog(board.goal)
+      : api('goal', { id: t.goal }).then(
+          ({ goal }) => openGoalDialog(goal),
+          (e) => toast(e.message),
+        ),
   duplicate: () =>
     ownWork().then(
       (work) => openGoalDialog(null, { ...board.goal, ...work }),
@@ -338,7 +390,8 @@ const visits = {
 /** Run one action for the card, row or header `el`, which stays inactive until it is over. */
 async function perform(el, t, verb, answer) {
   if (visits[verb]) return visits[verb](t);
-  if (el.dataset.busy || (questions[verb] && !confirm(questions[verb](t)))) return;
+  const question = questions[verb]?.(t);
+  if (el.dataset.busy || (question && !confirm(question))) return;
   el.dataset.busy = 1;
   const active = document.activeElement,
     key = el.contains(active) ? active.dataset.key : '',
@@ -380,14 +433,43 @@ const optionButtons = (options) =>
       actButton('answer', '<b>' + (i + 1) + '</b>' + esc(o), 'option', ' data-answer="' + esc(o) + '"'),
     )
     .join('');
-/** Whether an answer also becomes a rule. */
-const REMEMBER =
-  '<label class="remember"><input type="checkbox" /><span>Remember for all goals in this folder</span></label>';
-const answerForm = (title) =>
+/** Whether an answer also becomes a rule, which holds in `scope`. Both have to fit into it whole. */
+function rememberBox(question, scope) {
+  const long = new Blob([question]).size > 2000,
+    label = 'Remember for all goals in ' + (scope.split('/').filter(Boolean).at(-1) || '/');
+  return (
+    '<label class="remember" title="' +
+    esc(scope) +
+    '"><input type="checkbox"' +
+    (long ? ' disabled' : '') +
+    ' /><span data-label="' +
+    esc(label) +
+    '">' +
+    (long ? 'This question is too long to be remembered' : esc(label)) +
+    '</span></label>'
+  );
+}
+/** An answer that is typed may be too long for that. */
+function limitRemember(input) {
+  const box = input.closest('form').nextElementSibling?.querySelector('input'),
+    text = box?.nextElementSibling;
+  if (!box || (box.disabled && !text.dataset.long)) return;
+  const long = [...input.value.trim()].length > 2000;
+  box.disabled = long;
+  if (long) {
+    box.checked = false;
+    text.dataset.long = 1;
+  } else delete text.dataset.long;
+  text.textContent = long ? 'An answer of more than 2,000 characters cannot be remembered' : text.dataset.label;
+}
+document.addEventListener('input', (e) => {
+  if (e.target.matches('.answer input')) limitRemember(e.target);
+});
+const answerForm = (title, question, scope) =>
   '<form class="answer"><input aria-label="Answer for ' +
   esc(title) +
   '" placeholder="Or type an answer…" maxlength="8000" autocomplete="off" /><button>Send</button></form>' +
-  REMEMBER;
+  rememberBox(question, scope);
 
 /* Command: the inbox */
 
@@ -435,7 +517,7 @@ const cards = {
     main: i.text,
     fold: memberList(i, 'Asked by ' + i.count + ' tasks'),
     more: i.waiting ? plural(i.waiting, 'task waits', 'tasks wait') + ' on this one' : '',
-    change: optionButtons(i.options) + answerForm(i.title),
+    change: optionButtons(i.options) + answerForm(i.title, i.text, i.scope),
   }),
   plan: (i) => {
     const titles = i.text.split('; ');
@@ -477,12 +559,17 @@ const cards = {
   goal: (i) => ({
     pill: pill('s1', 'Suggestion'),
     main: 'An agent suggests a goal',
-    list: i.text ? '<p class="soft">' + esc(i.text) + '</p>' : '',
+    list:
+      (i.text ? '<p class="soft">' + esc(i.text) + '</p>' : '') +
+      runsMarkup(i, [
+        ['Folder', [i.cwd]],
+        ['Agents', [joined([...new Set(i.runners.map(runnerName))])]],
+      ]),
     more: [
       [i.count > i.plan && plural(i.count - i.plan, 'task'), i.plan && (i.count > i.plan ? 'a' : 'A') + 'n agent plans the work']
         .filter(Boolean)
         .join(' and '),
-      i.write ? 'wants to edit files' : 'read-only',
+      reach(i, 'wants to edit files'),
       i.by && 'from ' + i.by,
       i.trustAsked && 'asked to use the project’s own Claude settings, which is off',
     ]
@@ -491,6 +578,12 @@ const cards = {
     change: actButton('active', 'Start', 'primary'),
     visit: actButton('open', 'Open'),
     last: actButton('discard', 'Discard'),
+  }),
+  stuck: (i) => ({
+    pill: pill('s4', 'No agent'),
+    main: i.text,
+    change: actButton('settings', 'Choose agents', 'primary') + actButton('done', 'Mark goal done'),
+    visit: actButton('open', 'Open'),
   }),
   budget: (i) => ({
     pill: pill('s0', 'Task limit'),
@@ -697,7 +790,7 @@ function tell() {
 listen($('inbox'), (b) => {
   const el = b.closest('.card'),
     i = inbox.get(el.dataset.key);
-  return [el, { ...i, n: i.task, rest: i.count, cwd: i.cwd || overview.goals.find((g) => g.id === i.goal)?.cwd }];
+  return [el, { ...i, suggested: i.kind === 'goal', n: i.task, rest: i.count, cwd: i.cwd || overview.goals.find((g) => g.id === i.goal)?.cwd }];
 });
 
 /* Command: the machines and accounts */
@@ -753,15 +846,17 @@ function accountMarkup(a) {
     { windows, back, out } = limitsOf(a),
     left = (w) => (w.left == null ? 'Unknown' : Math.round(w.left) + '% left');
   const least = windows.filter((w) => w.left != null).sort((x, y) => x.left - y.left)[0];
-  const state = out
-    ? '<span class="pill s4" title="' +
-      esc(a.reason) +
-      '"><span class="wide">Limit reached ·&nbsp;</span>back in ' +
-      ahead(back) +
-      '</span>'
-    : a.usable
-      ? ''
-      : pill('s0', 'Saving the last ' + reserve + '% for you');
+  const state = a.absent
+    ? '<span class="pill s4">' + esc(a.reason) + '</span><small>next try in ' + ahead(back) + '</small>'
+    : out
+      ? '<span class="pill s4" title="' +
+        esc(a.reason) +
+        '"><span class="wide">Limit reached ·&nbsp;</span>back in ' +
+        ahead(back) +
+        '</span>'
+      : a.usable
+        ? ''
+        : pill('s0', 'Saving the last ' + reserve + '% for you');
   return (
     '<article class="account panel' +
     (state ? ' stuck' : '') +
@@ -822,7 +917,11 @@ const troubles = ({ machines, accounts }) => [
     .map((m) => (m.state === 'offline' ? m.name + ' offline' : m.name + ': ' + m.text)),
   ...accounts
     .filter((a) => limitsOf(a).out)
-    .map((a) => runnerName(a) + ' at its limit until ' + clock(limitsOf(a).back)),
+    .map((a) =>
+      a.absent
+        ? a.reason + (a.machine ? ' on ' + a.machine : '')
+        : runnerName(a) + ' at its limit until ' + clock(limitsOf(a).back),
+    ),
 ];
 const TROUBLES = 3;
 let hostsOpen = localStorage.tyrantMachines === 'open';
@@ -890,11 +989,15 @@ listen($('accountRows'), (b) => {
 /* Command: the goals */
 
 const waitPill = (g) =>
-  g.waitingUntil
-    ? pill('s3', 'Waiting for limits · ' + ahead(g.waitingUntil))
-    : g.waitingFor
-      ? pill('s3', 'Waiting for ' + g.waitingFor)
-      : '';
+  g.waitingWhy
+    ? pill('s3', 'Waiting: ' + g.waitingWhy)
+    : g.waitingUntil
+      ? pill('s3', 'Waiting for limits · ' + ahead(g.waitingUntil))
+      : g.stuck
+        ? pill('s4', 'No agent: ' + g.stuck)
+        : g.waitingFor
+          ? pill('s3', 'Waiting for ' + g.waitingFor)
+          : '';
 const live = (g) => g.total - g.counts.cancelled;
 function bar(g) {
   const c = g.counts,
@@ -1047,6 +1150,7 @@ let board = null,
   fetching = '',
   side = 'activity',
   briefOpen = false,
+  runsOpen = false,
   goalAsked = 0,
   goalShown = 0;
 const unfolded = new Set(),
@@ -1058,7 +1162,7 @@ function showGoal() {
   openTask = reveal = sought = 0;
   fetching = '';
   side = 'activity';
-  briefOpen = false;
+  briefOpen = runsOpen = false;
   unfolded.clear();
   pages.clear();
   $('taskFilter').value = '';
@@ -1211,7 +1315,7 @@ function taskBody(t) {
       : '';
   const acts = !canChange()
     ? ''
-    : (t.state === 'asking' ? optionButtons(t.options) + answerForm(t.title) : '') +
+    : (t.state === 'asking' ? optionButtons(t.options) + answerForm(t.title, t.question, board.goal.scope) : '') +
       (offers[t.state] || [])
         .map((v) =>
           actButton(
@@ -1262,7 +1366,7 @@ function taskMarkup(t) {
     (open
       ? taskBody(t)
       : t.state === 'asking' && t.options.length && canChange()
-        ? '<div class="taskBody"><div class="acts">' + optionButtons(t.options) + REMEMBER + '</div></div>'
+        ? '<div class="taskBody"><div class="acts">' + optionButtons(t.options) + rememberBox(t.question, board.goal.scope) + '</div></div>'
         : '') +
     '</li>'
   );
@@ -1365,14 +1469,14 @@ function renderHead() {
     suggested: ['s1', 'Suggested'],
   }[g.state];
   const suggested = g.state === 'suggested';
+  const runs = runsOf(g).length > 0;
   const { changes: changed } = board,
     open = changed?.files && !changed.merged && g.base && canChange(),
     ready = open && g.finished;
   const setup = [
     joined([...new Set(g.runners.map(runnerName))]),
-    g.write ? 'edits allowed' : 'read-only',
+    reach(g, 'edits allowed'),
     g.isolate ? 'each task in its own copy' : '',
-    g.write && g.check ? 'every task checked' : '',
     g.review ? 'every task reviewed' : '',
     g.trust ? 'uses the project’s own Claude settings' : '',
     { ask: '', run: 'starts work by itself', decide: 'decides by itself', custom: 'own rules while you are away' }[
@@ -1422,7 +1526,17 @@ function renderHead() {
       (g.doneHour ? '<span>' + g.doneHour + ' finished in the last hour</span>' : '') +
       '<span>' +
       esc(setup.filter(Boolean).join(' · ')) +
-      '</span></div>' +
+      '</span>' +
+      // A suggestion shows all of it at once.
+      (runs && !suggested
+        ? '<button class="quiet" id="runsToggle" data-key="runs" aria-expanded="' +
+          runsOpen +
+          '"><span>' +
+          (g.check ? 'Check: ' + esc(visible(g.check)) : plural(g.commands.length, 'allowed command')) +
+          '</span></button>'
+        : '') +
+      '</div>' +
+      (suggested ? runsMarkup(g, [['Folder', [g.cwd]]]) : runs && runsOpen ? runsMarkup(g) : '') +
       (g.brief
         ? '<div><p id="briefText" class="' +
           (briefOpen ? '' : 'clamp') +
@@ -1570,6 +1684,10 @@ const goalTarget = () => ({
   base: board.goal.base,
   cwd: board.goal.cwd,
   rest: board.goal.rest,
+  suggested: board.goal.state === 'suggested',
+  write: board.goal.write,
+  check: board.goal.check,
+  commands: board.goal.commands,
 });
 listen($('goalHead'), () => [$('goalHead'), goalTarget()]);
 listen($('taskGroups'), (b) => {
@@ -1580,8 +1698,9 @@ listen($('taskGroups'), (b) => {
   return [row, { ...goalTarget(), n, title, unlanded, session: full?.n === n ? full.session : '' }];
 });
 $('goalHead').addEventListener('click', (e) => {
-  if (e.target.id !== 'briefToggle') return;
-  briefOpen = !briefOpen;
+  if (e.target.id === 'briefToggle') briefOpen = !briefOpen;
+  else if (e.target.closest('#runsToggle')) runsOpen = !runsOpen;
+  else return;
   renderHead();
 });
 $('taskGroups').addEventListener('click', (e) => {
@@ -1815,7 +1934,9 @@ function showMore() {
   $('moreLine').textContent = [
     plural(Number($('goalAgents').value) || 0, 'agent') + ' at once',
     $('goalWrite').checked && (check ? 'check: ' + check : 'no check'),
-    commands ? plural(commands, 'allowed command') : 'no allowed commands',
+    commands
+      ? ($('goalWrite').checked ? '' : 'read-only, but ') + plural(commands, 'allowed command')
+      : 'no allowed commands',
     models.length ? joined(models) : 'default models',
     $('goalTrust').checked && 'project’s Claude settings',
   ]
@@ -1938,15 +2059,12 @@ async function addFiles() {
   if (!pattern || $('addFiles').disabled) return;
   $('addFiles').disabled = true;
   try {
-    const { files, more } = await api('files', { cwd: $('goalFolder').value.trim(), pattern }),
+    const { files, text } = await api('files', { cwd: $('goalFolder').value.trim(), pattern }),
       old = items();
     const all = [...new Set([...old, ...files])];
     $('goalItems').value = all.join('\n');
-    $('filesNote').textContent = more
-      ? 'More files match. These are the first ' + files.length + '.'
-      : files.length
-        ? plural(all.length - old.length, 'file') + ' added'
-        : 'No file matches';
+    $('filesNote').textContent =
+      (files.length ? plural(all.length - old.length, 'file') + ' added' : 'No file matches') + (text && '. ' + text);
     showEach();
   } catch (e) {
     $('filesNote').textContent = e.message;
@@ -2243,13 +2361,21 @@ async function loadRules() {
 function editRule(rule = null) {
   ruleEdited = rule;
   $('ruleForm').hidden = !canChange();
-  $('ruleText').value = rule?.text || '';
+  // An answer has two parts.
+  const asks = !!rule?.question;
+  $('ruleTextField').hidden = asks;
+  $('ruleAnswerFields').hidden = !asks;
+  $('ruleText').required = !asks;
+  $('ruleQuestion').required = $('ruleAnswer').required = asks;
+  $('ruleText').value = (!asks && rule?.text) || '';
+  $('ruleQuestion').value = rule?.question || '';
+  $('ruleAnswer').value = asks ? rule.answer : '';
   $('ruleFolder').value = rule?.folder || '';
   $('ruleName').textContent = rule ? 'Change the rule' : 'New rule';
   $('saveRule').textContent = rule ? 'Save' : 'Add rule';
   $('cancelRule').hidden = !rule;
   $('ruleError').textContent = '';
-  if (rule) $('ruleText').focus();
+  if (rule) $(asks ? 'ruleAnswer' : 'ruleText').focus();
 }
 $('openRules').onclick = async () => {
   await loadRules();
@@ -2277,7 +2403,12 @@ $('ruleRows').onclick = async (e) => {
 $('ruleForm').onsubmit = (e) => {
   e.preventDefault();
   submit($('saveRule'), $('ruleError'), async () => {
-    const data = { text: $('ruleText').value.trim(), folder: $('ruleFolder').value.trim() };
+    const data = {
+      ...(ruleEdited?.question
+        ? { question: $('ruleQuestion').value.trim(), answer: $('ruleAnswer').value.trim() }
+        : { text: $('ruleText').value.trim() }),
+      folder: $('ruleFolder').value.trim(),
+    };
     if (ruleEdited) await goalAction('update-rule', { rule: ruleEdited.id, ...data });
     else await goalAction('add-rule', data);
     editRule();

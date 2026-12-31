@@ -68,7 +68,8 @@ fn fill(task: &str, item: &str) -> Result<(String, String)> {
     if brief.chars().count() > 16_000 {
         return Err("The task for an item has more than 16,000 characters".into());
     }
-    Ok((clip(brief.lines().next().unwrap_or(""), 160), brief))
+    let title = line(&clip(brief.lines().next().unwrap_or(""), 160));
+    Ok((title, brief))
 }
 /// The tasks that were tried, for their card, and how many there are.
 pub(super) fn tried(c: &Connection, id: &str) -> Result<(Vec<Value>, i64)> {
@@ -97,7 +98,7 @@ impl Store {
             if let Some(task) = task {
                 let sql = "UPDATE goals SET each_task=? WHERE id=?";
                 tx.execute(sql, [task, id])?;
-                let sql = "UPDATE tasks SET title=?,brief=? WHERE goal=? AND n=?";
+                let sql = "UPDATE tasks SET title=?,brief=?,theirs=0 WHERE goal=? AND n=?";
                 let mut change = tx.prepare(sql)?;
                 for (n, item) in &rest {
                     let (title, brief) = fill(task, item)?;

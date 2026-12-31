@@ -1,7 +1,7 @@
 use crate::{
     agents::{self, Jobs},
     connect, files,
-    goals::{self, Decided, Each, Edit, Goal, NewTask, Runner, View, Which},
+    goals::{self, Decided, Each, Edit, Goal, NewTask, RuleEdit, Runner, View, Which},
     library::{self, Library, Organization, Session},
     tree::Stat,
 };
@@ -388,8 +388,8 @@ impl App {
                     500,
                     "Enter a pattern, for example src/**/*.py",
                 )?;
-                let (files, more) = files::find(&self.folder(&b)?, &pattern);
-                Ok(json!({"files":files,"more":more}))
+                let found = files::find(&self.folder(&b)?, &pattern);
+                Ok(json!({"files":found.files,"more":found.more,"text":found.text}))
             }
             "/api/rules" => {
                 let rules = self.goals.rules().map_err(|e| e.to_string())?;
@@ -417,10 +417,11 @@ impl App {
                     self.transcript(t);
                     self.silence(t)
                 }
-                if view.state.is_empty()
-                    && let Some(changes) = self.changes(id)
-                {
-                    v["changes"] = changes
+                if view.state.is_empty() {
+                    v["goal"]["scope"] = json!(self.around(id));
+                    if let Some(changes) = self.changes(id) {
+                        v["changes"] = changes
+                    }
                 }
                 Ok(v)
             }
@@ -459,6 +460,9 @@ impl App {
             }
         }
         for i in v["inbox"].as_array_mut().into_iter().flatten() {
+            if i["kind"] == "ask" {
+                i["scope"] = json!(self.around(string(i, "goal")))
+            }
             if i["kind"] == "finished"
                 && let Some(base) = isolated.get(string(i, "goal"))
                 && let Some(changes) = self.changes(string(i, "goal"))
@@ -486,6 +490,10 @@ impl App {
         inbox.truncate(goals::INBOX_SIZE);
         v["inbox"] = json!(inbox);
         Ok(v)
+    }
+    /// The folder where an answer in this goal holds if it is remembered.
+    fn around(&self, id: &str) -> String {
+        self.goals.scope(id, &self.root).unwrap_or_default()
     }
     /// A task that ran elsewhere has a transcript here only if a `--peer` provides it.
     fn transcript(&self, task: &mut Value) {
@@ -769,11 +777,10 @@ impl App {
                     Which::One(number()?)
                 };
                 let one = matches!(which, Which::One(_));
-                let out = if action == "answer" && b["remember"] == true {
-                    store.answer(id, which, &answer, &self.root)
-                } else {
-                    store.decide(id, which, action, &answer)
-                };
+                let remember = action == "answer" && b["remember"] == true;
+                let root = remember.then_some(self.root.as_path());
+                let discard = flag(&b["discard"])?.unwrap_or(false);
+                let out = store.settle(id, which, action, &answer, root, discard);
                 let mut out = out.map_err(|e| e.to_string())?;
                 for run in out.runs.drain(..) {
                     crate::worker::stop(self.data_dir.join("runs").join(run))
@@ -811,10 +818,16 @@ impl App {
             }
             "update-rule" => {
                 let some = |key: &str| Some(&b[key]).filter(|v| !v.is_null());
-                let words = some("text").map(rule).transpose()?;
-                let folder = some("folder").map(|v| self.scope(v)).transpose()?;
-                let n = b["rule"].as_i64().ok_or("Unknown rule")?;
-                store.update_rule(n, words.as_deref(), folder.as_deref(), flag(&b["enabled"])?)
+                let error = "Use a question and an answer of 1–2,000 characters each";
+                let whole = |v| text(v, 1, 2000, error);
+                let edit = RuleEdit {
+                    text: some("text").map(rule).transpose()?,
+                    question: some("question").map(whole).transpose()?,
+                    answer: some("answer").map(whole).transpose()?,
+                    folder: some("folder").map(|v| self.scope(v)).transpose()?,
+                    enabled: flag(&b["enabled"])?,
+                };
+                store.update_rule(b["rule"].as_i64().ok_or("Unknown rule")?, &edit)
             }
             "remove-rule" => store.remove_rule(b["rule"].as_i64().ok_or("Unknown rule")?),
             "merge" => store.merge(id),

@@ -239,7 +239,7 @@ const width = Number(process.argv[3]);
       confirmed.length = 0;
       await page.locator('.machine').filter({ hasText: 'barn' }).locator('[data-do=remove-machine]').click();
       await gone(page.locator('.machine').filter({ hasText: 'barn' }));
-      assert.match(confirmed.join(), /^Remove “barn”\?/);
+      assert.match(confirmed.join(), /^Remove “barn”\? Goals that use only this machine need other agents/);
       await guards();
     }
     // Work that did not land or was not reviewed, edits that are allowed later, and agents in trouble.
@@ -268,6 +268,7 @@ const width = Number(process.argv[3]);
       const late = await make('Only look', ['plain'], { write: false, isolate: false });
       const lost = await make('Half done', ['[fake:write:a.txt:a][fake:fail]', '[fake:write:b.txt:b][fake:fail]']);
       const crash = await make('Nobody looked', ['[fake:reviewcrash]'], { review: true });
+      const aside = await make('Vendor a library', ['[fake:nest][fake:fail]']);
       const slow = await make('Slow', ['[fake:sleep:60]'], { cwd: '.', write: false, isolate: false });
       await settled(late, 'done');
       await settled(lost, 'failed', 'failed');
@@ -321,6 +322,42 @@ const width = Number(process.argv[3]);
       ]);
       assert.match(errors.join(), /^[^,]*status of 400[^,]*$/);
       errors.length = 0;
+
+      // Files that are in no branch are named first, and kept if the human says no.
+      await settled(aside, 'failed');
+      await visit(aside);
+      confirmed.length = 0;
+      await row(1).locator('.taskHead').click();
+      await row(1).locator('[data-do=cancel]').click();
+      await row(1).locator('.pill:text-is("Cancelled")').waitFor();
+      assert.equal(confirmed.length, 2);
+      assert.match(confirmed[1], new RegExp('^These files are in no branch: .*/trees/' + aside + '-1-1.*They will be deleted\\. Go on\\?$'));
+      errors.length = 0;
+
+      // Nobody can work on a goal whose machine is paused.
+      const loft = [{ agent: 'Codex', profile: '', model: '', machine: 'loft' }];
+      await page.evaluate(() => window.eval('goalAction')('update-machine', { name: 'loft', enabled: false }));
+      const alone = await make('Paint the loft', ['plain'], { runners: loft });
+      await visit(alone);
+      await page.waitForSelector('#goalHead .pill:text-is("No agent: loft is paused")');
+      await click('.crumb a');
+      const stuck = card('stuck', alone);
+      await stuck.locator('.main:text-is("No agent can work on this goal: loft is paused.")').waitFor();
+      await stuck.scrollIntoViewIfNeeded();
+      await targets('#command');
+      await shot('stuck');
+      await stuck.locator('button:text-is("Choose agents")').click();
+      await page.waitForSelector('#goalDialog[open] #goalDialogTitle:text-is("Goal settings")');
+      assert.equal(await page.inputValue('#goalName'), 'Paint the loft ' + width);
+      await page.check('#runnerRows [data-agent=Codex][data-machine=""]');
+      await click('#saveGoal');
+      await gone(stuck);
+      await until(async () => (await api('goal', { id: alone })).goal.finished);
+      const empty = await make('Leave the loft', ['plain'], { runners: loft });
+      await card('stuck', empty).locator('button:text-is("Mark goal done")').click();
+      await gone(card('stuck', empty));
+      assert.equal((await api('goal', { id: empty })).goal.state, 'done');
+      await page.evaluate(() => window.eval('goalAction')('update-machine', { name: 'loft', enabled: true }));
 
       await visit(slow);
       const run = root + '/.tyrant/runs/' + slow + '-1-1';
@@ -581,9 +618,14 @@ const width = Number(process.argv[3]);
       await page.fill('#filesPattern', 'lib/*');
       await page.keyboard.press('Enter');
       await page.waitForSelector('#filesNote:text-is("No file matches")');
+      const part = 'This folder is too large to search all of it, so files may be missing.';
+      await page.route('**/api/files', (route) => route.fulfill({ json: { files: [], more: true, text: part } }));
+      await click('#addFiles');
+      await page.waitForSelector('#filesNote:text-is("No file matches. ' + part + '")');
+      await page.unroute('**/api/files');
       await page.fill('#filesPattern', 'src/**/*.py');
       await click('#addFiles');
-      await page.waitForSelector('#filesNote:text-is("59 files added")');
+      await page.waitForSelector('#filesNote:text-is("59 files added. 1 file with an unusual name was left out.")');
       assert.ok(await page.isChecked('#tryFirst'));
       assert.equal(
         await page.innerText('#eachLine'),
@@ -673,6 +715,14 @@ const width = Number(process.argv[3]);
       // An answer that is remembered, on a card and in a goal.
       await click('.crumb a');
       const ask = card('ask', ids.first);
+      assert.equal(await ask.locator('.remember').innerText(), 'Remember for all goals in shop');
+      // Only what a rule can hold whole can be remembered.
+      await ask.locator('.remember input').check();
+      await ask.locator('.answer input').fill('x'.repeat(2001));
+      assert.ok(await ask.locator('.remember input').isDisabled());
+      assert.match(await ask.locator('.remember').innerText(), /more than 2,000 characters cannot be remembered/);
+      await ask.locator('.answer input').fill('');
+      assert.ok(!(await ask.locator('.remember input').isChecked()));
       await ask.locator('.remember input').check();
       await page.waitForTimeout(2200);
       assert.ok(await ask.locator('.remember input').isChecked());
@@ -707,6 +757,17 @@ const width = Number(process.argv[3]);
       await page.fill('#ruleText', 'Write plain words, without exclamation marks');
       await click('#saveRule');
       await rules.first().locator(':text-is("Write plain words, without exclamation marks")').waitFor();
+      // An answer has two fields.
+      await rules.last().locator('[data-do=edit]').click();
+      assert.ok(!(await page.locator('#ruleText').isVisible()));
+      assert.equal(await page.inputValue('#ruleQuestion'), 'Which currency should the prices have?');
+      assert.equal(await page.inputValue('#ruleAnswer'), 'pounds');
+      await page.fill('#ruleAnswer', 'pounds, never pence');
+      await fitsIn('#rulesDialog');
+      await shot('ruleanswer');
+      await click('#saveRule');
+      await rules.last().locator(':text-is("Which currency should the prices have? → pounds, never pence")').waitFor();
+      assert.ok(await page.locator('#ruleText').isVisible());
       await rules.last().locator('[data-do=pause]').click();
       await rules.last().locator('small:text("Paused")').waitFor();
       await fitsIn('#rulesDialog');
@@ -826,11 +887,26 @@ const width = Number(process.argv[3]);
     await page.evaluate(() => window.eval('loadOverview')());
 
     // What an agent suggests waits in the inbox, and nowhere else.
-    const idea = await suggest('Speed up the tests ' + width, { write: true, plan: true });
+    const long = 'npm run test -- ' + 'x'.repeat(170);
+    const idea = await suggest('Speed up the tests ' + width, {
+      write: true,
+      plan: true,
+      check: 'test -d . && echo \u202eko',
+      commands: ['npm run lint', long],
+    });
     await card('goal', idea).waitFor();
     const said = await card('goal', idea).innerText();
     for (const text of ['Speed up the tests', 'An agent suggests a goal', 'Every test runs', 'An agent plans the work · wants to edit files · from Claude Code session 7f3a'])
       assert.ok(said.includes(text), said);
+    // Everything it would run can be read, whatever it hides.
+    const shows = async (box, ...all) => {
+      assert.deepEqual(await box.locator('code').allInnerTexts(), all);
+      for (const code of await box.locator('code').all())
+        assert.ok(await code.evaluate((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight + 1));
+    };
+    const seen = ['test -d . && echo ⟨U+202E⟩ko', 'npm run lint', long];
+    await shows(card('goal', idea), ...seen);
+    assert.match(said, /Folder:\s+\/.*\/workspace\s+Agents:\s+Codex/);
     assert.equal(await page.locator('#goalRows [href="#/goal/' + idea + '"]').count(), 0);
     await card('goal', idea).scrollIntoViewIfNeeded();
     await shot('suggested');
@@ -838,9 +914,38 @@ const width = Number(process.argv[3]);
     await page.waitForSelector('#goalHead .pill:text-is("Suggested")');
     assert.equal(await page.locator('#goalHead :is([data-do=paused], [data-do=done])').count(), 0);
     await fitsIn('#goalView');
+    await shows(page.locator('#goalHead'), ...seen);
+    assert.match(await page.innerText('#goalHead .runs'), /Folder:\s+\/.*\/workspace$/);
+    await shot('suggestedgoal');
+    confirmed.length = 0;
     await click('#goalHead [data-do=active]:text-is("Start")');
     await page.waitForSelector('#goalHead .pill:text-is("Active")');
+    assert.equal(confirmed.length, 1);
+    for (const text of seen) assert.ok(confirmed[0].includes(text), confirmed[0]);
+    // The check stays in sight, and all of it is one click away.
+    const runs = page.locator('#runsToggle');
+    assert.equal(await runs.innerText(), 'Check: ' + seen[0]);
+    assert.equal(await page.locator('#goalHead code').count(), 0);
+    await runs.click();
+    await shows(page.locator('#goalHead'), ...seen);
+    await targets('#goalHead');
+    await runs.click();
+    assert.equal(await page.locator('#goalHead code').count(), 0);
     await finished(1);
+    await click('#goalHead [data-do=done]');
+    await page.waitForSelector('#goalHead [data-do=active]:text("Reopen")');
+    // Read-only is not all that is said where commands may run.
+    const look = await suggest('Only look ' + width, { commands: ['make probe'] });
+    await page.evaluate(() => window.eval('go')('#/command'));
+    await card('goal', look).waitFor();
+    assert.match(await card('goal', look).innerText(), /Read-only, but may run:\s+make probe[^]*read-only, but may run commands/);
+    confirmed.length = 0;
+    await card('goal', look).locator('[data-do=active]').click();
+    await gone(card('goal', look));
+    assert.match(confirmed.join(), /make probe/);
+    await click('#goalRows [href="#/goal/' + look + '"]');
+    await page.waitForSelector('#goalHead :text("read-only, but may run commands")');
+    await page.waitForSelector('#runsToggle :text-is("1 allowed command")');
     await click('#goalHead [data-do=done]');
     await page.waitForSelector('#goalHead [data-do=active]:text("Reopen")');
     confirmed.length = 0;
@@ -879,6 +984,17 @@ const width = Number(process.argv[3]);
     await click('.crumb a');
     await account.scrollIntoViewIfNeeded();
     await shot('accounts');
+    // One that is not installed is at no limit.
+    await pretend((v) => ({
+      ...v,
+      accounts: v.accounts.map((a) => (a.hold ? { ...a, absent: true, reason: 'claude was not found' } : a)),
+      goals: v.goals.map((g) => (g.id === waits ? { ...g, waitingWhy: 'claude was not found' } : g)),
+    }));
+    await account.locator('.pill:text-is("claude was not found")').waitFor();
+    assert.match(await account.innerText(), /next try in 2h/);
+    await waiting.locator(':scope:text-is("Waiting: claude was not found")').waitFor();
+    await page.waitForSelector('#hostsTrouble .pill:text-is("claude was not found")', { state: 'attached' });
+    await honest();
     await account.locator('[data-do=resume-account]').click();
     await gone(account.locator('.pill'));
     await card('finished', waits).waitFor();

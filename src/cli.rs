@@ -29,15 +29,16 @@ const HELP: &str = "Tyrant goals · work for many agents, from a terminal
   tyrant goal rules                Your rules for all goals, or for those in one folder
   tyrant goal help-agent           Text for CLAUDE.md or AGENTS.md, so that agents know all this
 
-Only you, not agents:
+Only you, not agents. Without a terminal they need --yes:
   tyrant goal answer ID N TEXT     Answer task N and all others with the same question
   tyrant goal approve ID           Approve the proposed tasks, or go on after the first items were tried
   tyrant goal retry ID [N]         Try task N again, or every task that failed
-  tyrant goal cancel ID N          Cancel a task
+  tyrant goal cancel ID N [--discard]
+                                   Cancel a task. --discard deletes files of it that are in no branch
   tyrant goal pause ID             Start no new agents
   tyrant goal resume ID            Go on, or start a goal that an agent suggested
   tyrant goal done ID [--discard]  Put the goal away. --discard deletes work that did not land
-  tyrant goal merge ID [--yes]     Merge the work into your branch
+  tyrant goal merge ID             Merge the work into your branch. --yes skips the question
   tyrant goal rules add TEXT [--folder DIR]
   tyrant goal rules remove ID
 
@@ -98,6 +99,7 @@ approving and merging are refused for agents.";
 const NOT_RUNNING: &str = "Tyrant is not running. Start it with: tyrant serve";
 const HUMAN: &str = "Only the human can do this. It is waiting in Tyrant's inbox.";
 const RULES: &str = "Only the human can change the rules.";
+const TERMINAL: &str = "Run this in a terminal, or add --yes.";
 const WORKER: &str = "Put more work under \"tasks\" in your report instead.";
 
 type Result<T> = std::result::Result<T, String>;
@@ -287,26 +289,57 @@ const KINDS: [Kind; 19] = [
     kind("answer", "ID N TEXT", 3, 3),
     kind("approve", "ID", 1, 1),
     kind("retry", "ID [N]", 1, 2),
-    kind("cancel", "ID N", 2, 2),
+    Kind {
+        flags: &["discard"],
+        ..kind("cancel", "ID N [--discard]", 2, 2)
+    },
     kind("pause", "ID", 1, 1),
     kind("resume", "ID", 1, 1),
     Kind {
         flags: &["discard"],
         ..kind("done", "ID [--discard]", 1, 1)
     },
-    Kind {
-        flags: &["yes"],
-        ..kind("merge", "ID [--yes]", 1, 1)
-    },
+    kind("merge", "ID [--yes]", 1, 1),
     Kind {
         values: &["folder"],
         ..kind("rules", "[add TEXT [--folder DIR] | remove ID]", 0, 2)
     },
     kind("help", "", 0, 0),
 ];
-/// What an agent must leave to the human.
+/// What an agent must leave to the human, like a change of the rules.
 const HUMAN_ONLY: [&str; 8] = [
     "answer", "approve", "retry", "cancel", "pause", "resume", "done", "merge",
+];
+/// What agents set for the commands they run. Not what sets them up, which the human may export, and
+/// not what an editor sets for every terminal in it, like CLAUDE_CODE_SSE_PORT.
+const MARKS: [(&str, &[&str]); 5] = [
+    (
+        "Codex",
+        &[
+            "CODEX_THREAD_ID",
+            "CODEX_SANDBOX",
+            "CODEX_SANDBOX_NETWORK_DISABLED",
+            "CODEX_SESSION_ID",
+            "CODEX_CI",
+            "CODEX_SHELL",
+            "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+        ],
+    ),
+    (
+        "Claude Code",
+        &[
+            "CLAUDECODE",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_EXECPATH",
+            "CLAUDE_CODE_CHILD_SESSION",
+            "CLAUDE_CODE_BRIDGE_SESSION_ID",
+            "CLAUDE_CODE_REMOTE",
+        ],
+    ),
+    ("Gemini CLI", &["GEMINI_CLI"]),
+    ("OpenCode", &["OPENCODE"]),
+    ("Cursor", &["CURSOR_AGENT", "CURSOR_TRACE_ID"]),
 ];
 #[derive(Debug, Default, PartialEq)]
 struct Args {
@@ -322,6 +355,15 @@ impl Args {
     fn all(&self, name: &str) -> Vec<&str> {
         let own = self.options.iter().filter(|(n, _)| n == name);
         own.map(|(_, v)| v.as_str()).collect()
+    }
+    /// Whether this is a decision of the human.
+    fn decides(&self) -> bool {
+        HUMAN_ONLY.contains(&self.command.as_str())
+            || self.command == "rules"
+                && self
+                    .words
+                    .first()
+                    .is_some_and(|w| matches!(w.as_str(), "add" | "remove"))
     }
     /// The last one counts.
     fn get(&self, name: &str) -> Option<&str> {
@@ -389,7 +431,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
     for (name, value) in later {
         let known = |list: &[&str]| list.contains(&name.as_str());
         let valued = known(kind.values) || name == "data-dir";
-        if !valued && !known(kind.flags) && !known(&["json", "agent"]) {
+        let sure = name == "yes" && (kind.name == "rules" || HUMAN_ONLY.contains(&kind.name));
+        if !valued && !known(kind.flags) && !known(&["json", "agent"]) && !sure {
             return Err(format!("“{}” has no option --{name}.", kind.name));
         }
         if !valued && value.is_some() {
@@ -408,23 +451,40 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
 ///
 /// This keeps an honest agent from deciding for the human by mistake. It is no security boundary:
 /// any process of this user could read `server.json` and ask the server itself.
-fn caller(env: impl Fn(&str) -> Option<String>, told: bool) -> Option<String> {
-    let set = |name: &str| env(name).is_some();
-    let session = |agent: &str, id: Option<String>| match id {
+fn caller(env: &[(String, String)], told: bool) -> Option<String> {
+    let value = |name: &str| env.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+    let session = |agent: &str, id: Option<&str>| match id {
         Some(id) if !id.is_empty() => format!("{agent} session {id}"),
         _ => agent.into(),
     };
     // Codex may have been started by Claude Code, and hardly ever the other way round.
-    let name = if set("CODEX_THREAD_ID") || set("CODEX_SANDBOX") {
-        session("Codex", env("CODEX_THREAD_ID"))
-    } else if set("CLAUDECODE") {
-        session("Claude Code", env("CLAUDE_CODE_SESSION_ID"))
-    } else if told || set("TYRANT_RUN") {
-        "An agent".into()
-    } else {
-        return None;
+    let mark = MARKS
+        .iter()
+        .find(|(_, all)| all.iter().any(|n| value(n).is_some()));
+    let name = match mark {
+        Some((name @ "Codex", _)) => session(name, value("CODEX_THREAD_ID")),
+        Some((name @ "Claude Code", _)) => session(name, value("CLAUDE_CODE_SESSION_ID")),
+        Some((name, _)) => (*name).into(),
+        None if env.iter().any(|(n, _)| n.starts_with("AIDER_")) => "Aider".into(),
+        None if told || value("TYRANT_RUN").is_some() => "An agent".into(),
+        None => return None,
     };
     Some(name.chars().take(80).collect())
+}
+/// Whether this caller may do that. `present` says that a human can type here, which most agents that
+/// `caller` does not know cannot offer.
+fn permit(a: &Args, agent: bool, present: bool) -> Result<()> {
+    if !a.decides() {
+        return Ok(());
+    }
+    if agent {
+        let rules = a.command == "rules";
+        return Err(if rules { RULES } else { HUMAN }.into());
+    }
+    if !present && !a.has("yes") {
+        return Err(TERMINAL.into());
+    }
+    Ok(())
 }
 
 /// An agent as it was named: `claude:work@mill=opus`.
@@ -576,7 +636,7 @@ fn new_each(a: &Args, items: &str, files: &Value) -> Result<Value> {
         return Err("Name the items with --items or --files.".into());
     }
     if files["more"] == true {
-        return Err("More than 5,000 files match. Use a narrower pattern.".into());
+        return Err(format!("The list is not complete. {}", s(files, "text")));
     }
     let all = items.lines().map(str::trim).filter(|i| !i.is_empty());
     let all: Vec<_> = all
@@ -607,6 +667,49 @@ fn s(v: &Value, key: &str) -> String {
         .chars()
         .filter(plain)
         .collect()
+}
+/// A command as it is, with every sign that would not be seen by its number.
+fn visible(text: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || c.is_whitespace() && c != ' '
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
+                | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}'
+                | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e0fff}')
+    };
+    let mut out = String::new();
+    for c in text.chars() {
+        match hidden(c) {
+            true => out += &format!("⟨U+{:04X}⟩", c as u32),
+            false => out.push(c),
+        }
+    }
+    out
+}
+/// Whether agents may change files, and what else they may do.
+fn access(g: &Value) -> &'static str {
+    match (g["write"] == true, list(&g["commands"]).next().is_some()) {
+        (true, _) => "edits files",
+        (false, false) => "read-only",
+        (false, true) => "read-only, but may run commands",
+    }
+}
+/// Everything that a goal runs on this computer without asking, one per line.
+fn runs(g: &Value) -> Vec<String> {
+    let mut all = vec![];
+    if let Some(check) = g["check"].as_str().filter(|c| !c.is_empty()) {
+        let when = if g["write"] == true {
+            "Check after each task"
+        } else {
+            "Check once edits are allowed"
+        };
+        all.push(format!("{when}: {}", visible(check)))
+    }
+    let own = list(&g["commands"]).filter_map(Value::as_str);
+    all.extend(own.map(|c| format!("May run without asking: {}", visible(c))));
+    all
 }
 fn int(v: &Value, key: &str) -> i64 {
     v[key].as_i64().unwrap_or(0)
@@ -723,13 +826,17 @@ fn doing(g: &Value) -> String {
         if busy > 0 {
             all.push(format!("{busy} running"))
         }
-        if int(g, "waitingUntil") > 0 {
+        if !s(g, "waitingWhy").is_empty() {
+            all.push(format!("waits: {}", s(g, "waitingWhy")))
+        } else if int(g, "waitingUntil") > 0 {
             all.push(format!(
                 "waits for limits, {}",
                 ahead(int(g, "waitingUntil"))
             ))
         }
-        if !s(g, "waitingFor").is_empty() {
+        if !s(g, "stuck").is_empty() {
+            all.push(format!("no agent: {}", s(g, "stuck")))
+        } else if !s(g, "waitingFor").is_empty() {
             all.push(format!("waits for {}", s(g, "waitingFor")))
         }
     }
@@ -780,23 +887,30 @@ fn show_goal(v: &Value, url: &str, look: Look) -> String {
     let mut out = String::new();
     let mut facts = vec![id.clone(), doing(g)];
     facts.push(format!("{} of {} done", int(&g["counts"], "done"), live(g)));
-    let edits = if g["write"] == true {
-        "edits files"
-    } else {
-        "read-only"
-    };
-    let mut place = vec![s(g, "cwd"), edits.into()];
+    let mut place = vec![s(g, "cwd"), access(g).into()];
     if !s(g, "branch").is_empty() {
         place.push(format!("branch {}", s(g, "branch")))
+    }
+    if g["state"] == "suggested" {
+        let agents: Vec<_> = list(&g["runners"]).map(who).collect();
+        place.push(format!("with {}", agents.join(", ")))
     }
     let _ = writeln!(out, "{}", look.strong(&s(g, "title")));
     let _ = writeln!(out, "{}", facts.join(" · "));
     let _ = writeln!(out, "{}", look.soft(&place.join(" · ")));
+    for line in runs(g) {
+        let _ = writeln!(out, "{line}");
+    }
     let _ = writeln!(out, "{}", look.soft(url));
     let whole = if g["state"] == "suggested" {
         Some(("An agent suggests this goal. It has not started.", "resume"))
     } else if g["state"] == "done" {
         None
+    } else if !s(g, "stuck").is_empty() {
+        Some((
+            "No agent can work on it. Choose others in its settings.",
+            "",
+        ))
     } else if int(g, "rest") > 0 && !tries(g) {
         Some((
             "The first items were tried. Look at them, then go on with the others.",
@@ -967,9 +1081,10 @@ fn show_inbox(v: &Value, look: Look) -> String {
             "goal" => {
                 head("Suggested goal", &place(""));
                 let mut facts = vec![plural(count, "task")];
-                if i["write"] == true {
-                    facts.push("wants to edit files".into())
-                }
+                facts.push(match access(i) {
+                    "edits files" => "wants to edit files".into(),
+                    other => other.into(),
+                });
                 if i["trustAsked"] == true {
                     facts
                         .push("asked to use the project's own Claude settings, which is off".into())
@@ -979,7 +1094,13 @@ fn show_inbox(v: &Value, look: Look) -> String {
                 }
                 let brief = short(&s(i, "text"), 400);
                 let gap = if brief.is_empty() { "" } else { "\n" };
-                (brief + gap + &facts.join(" · "), format!("resume {id}"))
+                let agents: Vec<_> = list(&i["runners"]).map(who).collect();
+                let mut text = brief + gap + &facts.join(" · ");
+                text += &format!("\nIn {} with {}", s(i, "cwd"), agents.join(", "));
+                for line in runs(i) {
+                    text += &format!("\n{line}")
+                }
+                (text, format!("resume {id}"))
             }
             "tried" => {
                 head("Tried", &place(""));
@@ -994,6 +1115,11 @@ fn show_inbox(v: &Value, look: Look) -> String {
                 let rows: String = list(&i["trial"]).map(row).collect();
                 let text = format!("{}. Continue with the other {count}?{rows}", s(i, "text"));
                 (text, format!("approve {id}"))
+            }
+            "stuck" => {
+                head("No agent", &place(""));
+                let text = s(i, "text") + "\nChoose agents in the settings of the goal";
+                (text, format!("done {id}"))
             }
             "budget" => {
                 head("Task limit", &place(""));
@@ -1062,6 +1188,8 @@ fn verdict(g: &Value) -> Option<(i32, &'static str)> {
         || int(c, "proposed") > if tries(g) { int(g, "rest") } else { 0 }
     {
         Some((2, "The human is needed."))
+    } else if g["stuck"].as_str().is_some_and(|s| !s.is_empty()) {
+        Some((2, "No agent can work on this goal."))
     } else if !busy && g["state"] == "paused" {
         Some((2, "The human paused this goal."))
     } else if !busy && int(c, "todo") == 0 {
@@ -1156,12 +1284,23 @@ fn show_rules(v: &Value) -> String {
     }
     table(&rows)
 }
+/// How to go on when something would be lost.
+fn advise(e: String) -> String {
+    if e.ends_with("They will be deleted.") {
+        return format!("{e} Add --discard if that is fine.");
+    }
+    if e.ends_with("did not land.") {
+        return format!("{e} Add --discard to delete it.");
+    }
+    e
+}
 fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
     let colour = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let look = Look {
         colour,
         agent: agent.is_some(),
     };
+    permit(a, agent.is_some(), io::stdin().is_terminal())?;
     match a.command.as_str() {
         "help" => {
             put(&format!("{HELP}\n"));
@@ -1171,8 +1310,6 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             put(&format!("{AGENTS}\n"));
             return Ok(0);
         }
-        "rules" if agent.is_some() && !a.words.is_empty() => return Err(RULES.into()),
-        name if agent.is_some() && HUMAN_ONLY.contains(&name) => return Err(HUMAN.into()),
         "new" | "add" if std::env::var_os("TYRANT_RUN").is_some() => return Err(WORKER.into()),
         _ => (),
     }
@@ -1228,6 +1365,9 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
                 None => Value::Null,
             };
             let each = new_each(a, &items()?, &files)?;
+            if !s(&files, "text").is_empty() {
+                eprintln!("{}", s(&files, "text"))
+            }
             if !each.is_null() {
                 data["each"] = each
             }
@@ -1365,7 +1505,10 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             let text = format!("{} will be tried again.", plural(int(&v, "done"), "task"));
             (v, text)
         }
-        "cancel" => (act("cancel", json!({"n":a.n(1)?}))?, "Cancelled.".into()),
+        "cancel" => {
+            let data = json!({"n":a.n(1)?,"discard":a.has("discard")});
+            (act("cancel", data).map_err(advise)?, "Cancelled.".into())
+        }
         "pause" | "resume" | "done" => {
             let (state, text) = match a.command.as_str() {
                 "pause" => ("paused", "Paused. Agents that run finish their task."),
@@ -1373,10 +1516,7 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
                 _ => ("done", "Done."),
             };
             let data = json!({"state":state,"discard":a.has("discard")});
-            let v = act("state", data).map_err(|e| match e.ends_with("did not land.") {
-                true => format!("{e} Add --discard to delete it."),
-                false => e,
-            })?;
+            let v = act("state", data).map_err(advise)?;
             (v, text.into())
         }
         "merge" => {
@@ -1384,9 +1524,6 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             let g = &v["goal"];
             let base = s(g, "base");
             if !a.has("yes") {
-                if !io::stdin().is_terminal() {
-                    return Err("Add --yes to merge without being asked.".into());
-                }
                 let title = s(g, "title");
                 eprint!(
                     "Merge “{title}” into the branch {base} in {}? [y/N] ",
@@ -1409,8 +1546,11 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
 pub fn main(dir: &Path, args: Vec<String>) -> ! {
     let code = parse(args).and_then(|a| {
         let dir = a.get("data-dir").map_or(dir.into(), PathBuf::from);
-        let env = |name: &str| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
-        run(&a, &dir, caller(env, a.has("agent")))
+        let text = |v: std::ffi::OsString| v.to_string_lossy().into_owned();
+        let env: Vec<_> = std::env::vars_os()
+            .map(|(name, v)| (text(name), text(v)))
+            .collect();
+        run(&a, &dir, caller(&env, a.has("agent")))
     });
     exit(code.unwrap_or_else(|e| {
         eprintln!("{e}");
@@ -1489,12 +1629,8 @@ mod tests {
     #[test]
     fn agents_are_told_from_the_human() {
         let from = |set: &[(&str, &str)], told| {
-            let find = |name: &str| {
-                set.iter()
-                    .find(|(n, _)| *n == name)
-                    .map(|(_, v)| v.to_string())
-            };
-            caller(find, told)
+            let set = set.iter().map(|(n, v)| (n.to_string(), v.to_string()));
+            caller(&set.collect::<Vec<_>>(), told)
         };
         assert_eq!(from(&[], false), None);
         assert_eq!(
@@ -1511,12 +1647,80 @@ mod tests {
             from(&[("CODEX_SANDBOX", "seatbelt")], false).unwrap(),
             "Codex"
         );
-        let codex = [("CODEX_THREAD_ID", "é".repeat(90))];
-        let name = caller(
-            |n| codex.iter().find(|(k, _)| *k == n).map(|(_, v)| v.clone()),
-            false,
-        );
+        let name = from(&[("CODEX_THREAD_ID", &"é".repeat(90))], false);
         assert_eq!(name.unwrap().chars().count(), 80);
+        for (mark, name) in [
+            ("GEMINI_CLI", "Gemini CLI"),
+            ("OPENCODE", "OpenCode"),
+            ("CURSOR_AGENT", "Cursor"),
+            ("CURSOR_TRACE_ID", "Cursor"),
+            ("AIDER_MODEL", "Aider"),
+            ("CLAUDE_CODE_ENTRYPOINT", "Claude Code"),
+            ("CODEX_SANDBOX_NETWORK_DISABLED", "Codex"),
+        ] {
+            assert_eq!(from(&[(mark, "1")], false).unwrap(), name, "{mark}")
+        }
+        for setting in [
+            "CODEX_HOME",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            "GEMINI_API_KEY",
+            "TERM",
+        ] {
+            assert_eq!(from(&[(setting, "1")], false), None, "{setting}")
+        }
+    }
+    #[test]
+    fn decisions_need_a_human() {
+        let try_ = |line: &[&str], agent, present| permit(&args(line).unwrap(), agent, present);
+        for line in [
+            &["answer", "a", "1", "x"][..],
+            &["approve", "a"],
+            &["retry", "a"],
+            &["cancel", "a", "1"],
+            &["pause", "a"],
+            &["resume", "a"],
+            &["done", "a"],
+            &["merge", "a"],
+            &["rules", "add", "x"],
+            &["rules", "remove", "1"],
+        ] {
+            let sure = [line, &["--yes"]].concat();
+            assert_eq!(try_(line, false, true), Ok(()));
+            assert_eq!(try_(line, false, false).unwrap_err(), TERMINAL);
+            assert_eq!(try_(&sure, false, false), Ok(()));
+            // An agent does not get there with it.
+            assert!([HUMAN, RULES].contains(&&*try_(&sure, true, true).unwrap_err()))
+        }
+        for line in [&["list"][..], &["rules"], &["new", "x"], &["show", "a"]] {
+            assert_eq!(try_(line, true, false), Ok(()))
+        }
+        assert!(args(&["list", "--yes"]).is_err());
+    }
+    #[test]
+    fn a_suggestion_names_everything_it_runs() {
+        let look = Look {
+            colour: false,
+            agent: false,
+        };
+        let check = "make \u{202e}tset\n\u{1b}[2Jrm -rf x";
+        let seen = "make ⟨U+202E⟩tset⟨U+000A⟩⟨U+001B⟩[2Jrm -rf x";
+        let commands = ["cargo test".to_owned(), "y".repeat(190) + "\u{200b}"];
+        let long = "y".repeat(190) + "⟨U+200B⟩";
+        for write in [true, false] {
+            let own = json!({"kind":"goal","goal":"ab","goalTitle":"T","count":1,"text":"B","write":write,
+                "check":check,"commands":commands,"cwd":"/w","runners":[{"agent":"Codex"}],
+                "id":"ab","state":"suggested","title":"T"});
+            let inbox = show_inbox(&json!({"inbox":[own],"inboxTotal":1}), look);
+            for text in [&inbox, &show_goal(&json!({"goal":own}), "", look)] {
+                for part in [seen, "cargo test", &long, "/w", "with Codex"] {
+                    assert!(text.contains(part), "{part} in {text}")
+                }
+                assert_eq!(text.contains("read-only, but may run commands"), !write);
+            }
+            assert!(inbox.contains("In /w with Codex"));
+        }
     }
     #[test]
     fn agents_by_name() {
@@ -1661,7 +1865,11 @@ mod tests {
             assert_eq!(make(&line, "a", Value::Null).unwrap()["tryFirst"], first)
         }
         assert!(make(&each, "\n", json!({"files":[]})).is_err());
-        assert!(make(&each, "a", json!({"files":[],"more":true})).is_err());
+        let part = json!({"files":["b"],"more":true,"text":"Files may be missing."});
+        assert_eq!(
+            make(&each, "a", part).unwrap_err(),
+            "The list is not complete. Files may be missing."
+        );
         assert!(make(&each[..2], "", Value::Null).is_err());
         assert!(make(&["--items", "-"], "a", Value::Null).is_err());
         assert!(
@@ -1718,6 +1926,10 @@ mod tests {
         assert_eq!(end("paused", false, json!({"todo":1,"running":1})), None);
         assert_eq!(end("paused", false, json!({"todo":1})), Some(2));
         assert_eq!(end("active", false, json!({"cancelled":1})), Some(2));
+        let stuck =
+            |why| json!({"state":"active","finished":false,"counts":{"todo":1},"stuck":why});
+        assert_eq!(verdict(&stuck("")), None);
+        assert_eq!(verdict(&stuck("mill was removed")).unwrap().0, 2);
     }
     #[test]
     fn agents_cannot_control_the_terminal() {

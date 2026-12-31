@@ -77,9 +77,10 @@ fn agent(dir: &Path) -> Result<i32> {
     let sees = kind == "review" && trees.as_ref().is_some_and(|t| t.goal != seen);
     if let Some(trees) = &trees {
         let place = get("place");
+        let runs = dir.parent().unwrap_or(dir);
         let made = match kind {
             _ if !from.is_empty() => trees.copy(place, from),
-            "review" if sees => trees.open(place),
+            "review" if sees => trees.open(place).and_then(|()| save(runs, trees, place)),
             "work" => trees.prepare().and_then(|()| trees.add(place)),
             _ => trees.prepare(),
         };
@@ -141,7 +142,8 @@ fn agent(dir: &Path) -> Result<i32> {
     if stop() {
         return Ok(-1);
     }
-    let mut child = cmd
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let child = cmd
         // `tyrant goal` tells its callers apart by this.
         .env("TYRANT_RUN", dir.file_name().unwrap_or_default())
         .current_dir(get("cwd"))
@@ -149,7 +151,26 @@ fn agent(dir: &Path) -> Result<i32> {
         .stderr(File::create(dir.join("err.txt"))?)
         // It can be stopped with everything it started, and this process is left to tell.
         .process_group(0)
-        .spawn()?;
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        // The same error as for a program that is missing, but it is about this task.
+        Err(_) if !Path::new(get("cwd")).is_dir() => {
+            fs::write(
+                dir.join("err.txt"),
+                format!("There is no folder {}", get("cwd")),
+            )?;
+            return Ok(-1);
+        }
+        Err(e) => {
+            let why = match e.kind() {
+                io::ErrorKind::NotFound => format!("{program} was not found"),
+                _ => format!("{program} could not be started: {e}"),
+            };
+            publish(dir, "absent", &why)?;
+            return Ok(-1);
+        }
+    };
     let saved = publish(dir, "pid", &child.id().to_string());
     // An agent that exits early closes the pipe. Its exit code tells the rest. One that does not
     // read must not hold up its end.
@@ -226,13 +247,25 @@ pub fn rescue(runs: &Path, trees: &Trees, run: &str) -> Result<bool> {
     commit(&dir, &spec, trees, false)?;
     Ok(true)
 }
+/// The same before anybody looks at the work.
+fn save(runs: &Path, trees: &Trees, run: &str) -> std::result::Result<(), String> {
+    let saved = rescue(runs, trees, run).map(drop);
+    saved.map_err(|e| format!("The work could not be saved. {e}"))
+}
 /// What a reviewer reads about the work in its worktree.
 fn change(trees: &Trees, run: &str) -> String {
     let base = trees.branch(&trees.goal);
+    let diff = trees.run_diff(run, 20_000);
+    if diff
+        .as_ref()
+        .is_ok_and(|d| d.stat.is_empty() && d.text.is_empty())
+    {
+        return "\n## The change\n\nThe agent changed no files.\n".into();
+    }
     let mut out = format!(
         "\n## The change\n\nThe change is on this branch. See it with: git diff {base}...HEAD\nTyrant committed it for the agent. Work of other tasks may be missing here: it is merged and checked again when this lands. Judge only this change.\n"
     );
-    if let Ok(d) = trees.run_diff(run, 20_000) {
+    if let Ok(d) = diff {
         let end = if d.clipped { "\n…" } else { "" };
         out += &format!("\n````diff\n{}\n\n{}{end}\n````\n", d.stat, d.text)
     }
@@ -564,6 +597,7 @@ fn outcome(dir: &Path, code: i32) -> Outcome {
         end.session = spec["session"].as_str().unwrap_or("").into();
         end.text = result.unwrap_or(said)
     }
+    end.absent = fs::read_to_string(dir.join("absent")).ok();
     if end.ok || !parse_report(&end.text, false).unreported {
         end.limited = None
     }
@@ -963,12 +997,45 @@ impl Dispatcher {
         }
     }
     pub fn work(mut self) {
+        if let Err(e) = self.recover() {
+            eprintln!("Goals: {e}")
+        }
         loop {
             if let Err(e) = self.tick() {
                 eprintln!("Goals: {e}")
             }
             thread::sleep(Duration::from_millis(500))
         }
+    }
+    /// Return tasks to the queue whose runs never began, because Tyrant ended just before. Only this
+    /// process starts any here, so without a directory there is none.
+    fn recover(&self) -> Result<()> {
+        for r in self.store.running()? {
+            if r.machine.is_empty() && !self.runs.join(&r.run).exists() {
+                self.store.unstarted(&r)?
+            }
+        }
+        Ok(())
+    }
+    /// What a run left behind, with the work that its wrapper did not get to save.
+    fn end(&self, run: &str, code: i32) -> Outcome {
+        let dir = self.runs.join(run);
+        let mut end = outcome(&dir, code);
+        let spec = fs::read(dir.join("spec.json")).unwrap_or_default();
+        let spec: Value = serde_json::from_slice(&spec).unwrap_or_default();
+        let trees = serde_json::from_value::<Option<Trees>>(spec["trees"].clone());
+        let works = spec["kind"] == "work" && spec["write"] == true && end.absent.is_none();
+        if let Some(trees) = trees.ok().flatten().filter(|_| works) {
+            match rescue(&self.runs, &trees, run) {
+                Ok(false) => (),
+                Ok(true) => {
+                    end.fault = fault(&dir);
+                    end.kept = trees.kept(run)
+                }
+                Err(e) => end.check = Some(format!("The work could not be saved. {e}")),
+            }
+        }
+        end
     }
     fn tick(&mut self) -> Result<()> {
         self.children
@@ -999,7 +1066,7 @@ impl Dispatcher {
         for r in running.drain(..) {
             match self.ended(&r, found.as_ref()) {
                 Some(code) => {
-                    let end = outcome(&self.runs.join(&r.run), code);
+                    let end = self.end(&r.run, code);
                     self.store.finalize(&r.goal, r.n, &end)?;
                     if r.codex && end.limited.is_some() {
                         // Nobody listens when live checks are off.
@@ -1636,6 +1703,177 @@ mod tests {
         fs::remove_file(log).unwrap();
     }
     #[test]
+    fn a_landing_is_checked_also_once_nobody_may_edit() {
+        let s = Site::new(2, "test ! -f bad.txt");
+        s.attempt("a.txt", json!({"status":"done"}));
+        s.attempt("bad.txt", json!({"status":"done"}));
+        let e = Edit {
+            write: Some(false),
+            ..Default::default()
+        };
+        s.store.update(&s.id, &e).unwrap();
+        s.keep();
+        // The first one landed as it was checked. The branch had moved for the second.
+        assert_eq!(
+            (&s.task(1)["state"], &s.task(2)["state"]),
+            (&json!("done"), &json!("todo"))
+        );
+        let why = s.task(2)["feedback"].clone();
+        assert!(
+            why.as_str()
+                .unwrap()
+                .starts_with("The check failed on top of"),
+            "{why}"
+        );
+    }
+    #[test]
+    fn a_check_that_was_replaced_while_it_ran_fails_nothing() {
+        let s = Site::new(1, "true");
+        s.attempt("a.txt", json!({"status":"done"}));
+        let change = |check: String| {
+            let e = Edit {
+                check: Some(check),
+                ..Default::default()
+            };
+            s.store.update(&s.id, &e).unwrap()
+        };
+        let mark = s.lab.root.join("ran");
+        change(format!("touch {}; /bin/sleep 60; false", mark.display()));
+        thread::scope(|scope| {
+            let begin = Instant::now();
+            let landing = scope.spawn(|| s.keep());
+            while !mark.exists() && begin.elapsed() < Duration::from_secs(20) {
+                thread::sleep(Duration::from_millis(10))
+            }
+            change("test -f a.txt".into());
+            landing.join().unwrap();
+            assert!(begin.elapsed() < Duration::from_secs(40));
+        });
+        let t = s.task(1);
+        assert_eq!((&t["state"], &t["attempts"]), (&json!("done"), &json!(0)));
+        assert!(s.events("task.returned").is_empty());
+        // The same if it ended by itself just before.
+        let s = Site::new(1, "true");
+        s.attempt("a.txt", json!({"status":"done"}));
+        let old = s.store.landing(&s.id).unwrap().unwrap();
+        let e = Edit {
+            check: Some("false".into()),
+            ..Default::default()
+        };
+        s.store.update(&s.id, &e).unwrap();
+        s.store
+            .returned(&old, "check", "The check failed", false)
+            .unwrap();
+        assert_eq!(s.task(1)["state"], "checking");
+    }
+    /// A run whose wrapper died before it saved this file.
+    fn die(s: &Site, file: &str) -> (i64, String) {
+        let start = s.store.start(&s.id).unwrap().unwrap();
+        let dir = s.runs.join(&start.run);
+        private(&dir).unwrap();
+        fs::write(dir.join("spec.json"), start.spec.to_string()).unwrap();
+        s.trees.add(&start.run).unwrap();
+        if !file.is_empty() {
+            fs::write(s.trees.work(&start.run).join(file), "x\n").unwrap()
+        }
+        let report = json!({"status":"done"});
+        fs::write(dir.join("last.txt"), format!("```tyrant\n{report}\n```")).unwrap();
+        (start.n, start.run)
+    }
+    #[test]
+    fn a_review_sees_what_a_dead_run_left() {
+        let s = Site::new(3, "");
+        let (_, run) = die(&s, "a.txt");
+        assert_eq!(
+            change(&s.trees, &run),
+            "\n## The change\n\nThe agent changed no files.\n"
+        );
+        save(&s.runs, &s.trees, &run).unwrap();
+        assert!(change(&s.trees, &run).contains("+x"));
+        // The dispatcher saves it as soon as it finds the run dead.
+        let (_, run) = die(&s, "b.txt");
+        let end = s.dispatcher().end(&run, -1);
+        assert!(change(&s.trees, &run).contains("+x") && end.fault.is_none());
+        // A change that is empty is called so.
+        let (_, run) = die(&s, "");
+        s.dispatcher().end(&run, -1);
+        assert!(change(&s.trees, &run).contains("The agent changed no files."));
+    }
+    #[test]
+    fn a_run_that_never_began_goes_back() {
+        let s = Site::new(2, "");
+        let d = s.dispatcher();
+        let lost = s.store.start(&s.id).unwrap().unwrap();
+        let there = s.store.start(&s.id).unwrap().unwrap();
+        private(&s.runs.join(&there.run)).unwrap();
+        d.recover().unwrap();
+        let (a, b) = (s.task(lost.n), s.task(there.n));
+        assert_eq!(
+            (&a["state"], &a["attempts"], &b["state"]),
+            (&json!("todo"), &json!(0), &json!("running"))
+        );
+    }
+    #[test]
+    fn files_kept_aside_go_only_when_the_human_says_so() {
+        let s = Site::new(3, "");
+        let nest = |report: Value| {
+            let start = s.store.start(&s.id).unwrap().unwrap();
+            let dir = s.runs.join(&start.run);
+            private(&dir).unwrap();
+            fs::write(dir.join("spec.json"), start.spec.to_string()).unwrap();
+            s.trees.add(&start.run).unwrap();
+            let inner = s.trees.work(&start.run).join("lib");
+            fs::create_dir(&inner).unwrap();
+            let init = Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .arg(&inner)
+                .status();
+            assert!(init.unwrap().success());
+            fs::write(inner.join("x"), "x").unwrap();
+            fs::write(dir.join("last.txt"), format!("```tyrant\n{report}\n```")).unwrap();
+            conclude(&dir, &start.spec, Some(&s.trees), 0).unwrap();
+            fs::write(dir.join("exit"), "0").unwrap();
+            s.store.finalize(&s.id, start.n, &outcome(&dir, 0)).unwrap();
+            s.trees.root(&start.run)
+        };
+        let decide = |n, action, discard| {
+            let out = s
+                .store
+                .settle(&s.id, Which::One(n), action, "", None, discard);
+            out.map(drop).map_err(|e| e.to_string())
+        };
+        // The first attempt leaves a repository, and the last one work that can be accepted.
+        let first = nest(json!({"status":"failed"}));
+        for _ in 0..2 {
+            s.attempt("a.txt", json!({"status":"failed"}));
+        }
+        let second = nest(json!({"status":"blocked","ask":"Why?"}));
+        s.keep();
+        let error = |root: &Path| {
+            let root = root.display();
+            format!("These files are in no branch: {root}. They will be deleted.")
+        };
+        assert_eq!(decide(1, "accept", false).unwrap_err(), error(&first));
+        assert_eq!(decide(2, "cancel", false).unwrap_err(), error(&second));
+        let done = s.state("done", false).unwrap_err();
+        assert!(
+            done.contains(&first.display().to_string()) && done.ends_with("They will be deleted.")
+        );
+        s.keep();
+        assert!(first.exists() && second.exists());
+        assert_eq!(
+            (&s.task(1)["state"], &s.task(2)["state"]),
+            (&json!("failed"), &json!("asking"))
+        );
+        decide(1, "accept", true).unwrap();
+        decide(2, "cancel", true).unwrap();
+        // Nothing is asked where nothing is lost.
+        decide(3, "cancel", false).unwrap();
+        s.keep();
+        assert!(!first.exists() && !second.exists() && s.task(1)["state"] == "done");
+    }
+    #[test]
     fn a_repository_in_the_work_waits_for_the_next_attempt() {
         let s = Site::new(1, "");
         let start = s.store.start(&s.id).unwrap().unwrap();
@@ -1672,9 +1910,10 @@ mod tests {
             (&json!("todo"), &json!(1), &json!(text))
         );
         assert!(inner.join("x").exists() && t["unlanded"] == true);
-        assert_eq!(
-            s.state("done", false).unwrap_err(),
-            "1 task has work that did not land."
+        let error = s.state("done", false).unwrap_err();
+        assert!(
+            error.starts_with("1 task has work that did not land. These files are in no branch: "),
+            "{error}"
         );
         let run = s.attempt("x.txt", json!({"status":"done"}));
         s.keep();

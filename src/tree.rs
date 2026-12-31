@@ -4,8 +4,10 @@ use crate::{connect::SSH, library::clip};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashSet},
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::Read,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     thread,
@@ -146,7 +148,7 @@ fn conflicts(dir: &Path) -> Vec<String> {
     parts(&list.unwrap_or_default())
 }
 /// The first names, and how many more there are.
-fn named(all: &[String]) -> String {
+pub fn named(all: &[String]) -> String {
     let first = all[..all.len().min(NAMED)].join(", ");
     match all.len().saturating_sub(NAMED) {
         0 => first,
@@ -223,11 +225,15 @@ pub fn probe(cwd: &Path) -> Option<Place> {
 }
 
 /// The files in this folder that Git tracks, relative to it. None outside of a work tree.
-pub fn known(cwd: &Path) -> Option<Vec<String>> {
+pub fn known(cwd: &Path) -> Option<Vec<OsString>> {
     if git(cwd, &["rev-parse", "--is-inside-work-tree"]).ok()? != "true" {
         return None;
     }
-    Some(parts(&git(cwd, &["ls-files", "-z"]).ok()?))
+    let mut c = own(cwd).ok()?;
+    let out = c.args(["ls-files", "-z"]).output().ok()?;
+    let names = out.stdout.split(|b| *b == 0).filter(|n| !n.is_empty());
+    let names = names.map(|n| OsStr::from_bytes(n).into()).collect();
+    out.status.success().then_some(names)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

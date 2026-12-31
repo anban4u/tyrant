@@ -483,7 +483,13 @@
       <ul id="ruleRows"></ul>
       <p id="noRules" hidden>No rules yet.</p>
       <form id="ruleForm">
-        <label><span id="ruleName"></span><input id="ruleText" required maxlength="500" autocomplete="off" /></label>
+        <label id="ruleTextField"
+          ><span id="ruleName"></span><input id="ruleText" required maxlength="500" autocomplete="off"
+        /></label>
+        <div id="ruleAnswerFields" hidden>
+          <label>Question<textarea id="ruleQuestion" rows="3" maxlength="2000"></textarea></label>
+          <label>Answer<textarea id="ruleAnswer" rows="3" maxlength="2000"></textarea></label>
+        </div>
         <label
           >Folder<input id="ruleFolder" list="folders" placeholder="Everywhere" autocomplete="off" spellcheck="false"
         /></label>

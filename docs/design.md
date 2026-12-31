@@ -174,8 +174,10 @@ operator manages; sessions are detail underneath it.
 - **Rules belong to the human.** A rule holds everywhere or in one folder, is part
   of every prompt there, and answers the exact question it came from. Only the
   human can create one.
-- **Outcomes are recorded.** The fate of every attempt at a work task is one row
+- **Outcomes are recorded.** The fate of every started attempt at a work task is one row
   with agent, model and duration. The scorecard reads them; routing does not.
+- **Agents' words are quoted.** What an agent wrote reaches another prompt on one
+  line or behind `> `, and cannot open a section or pass for a decision.
 - **Agents may suggest, the human starts.** `tyrant goal` talks to the running
   server, the only writer, through its HTTP API and `server.json` (mode 0600). A
   caller with an agent's environment variables counts as an agent: its goals are
@@ -199,7 +201,9 @@ operator manages; sessions are detail underneath it.
   ignored. A goal can opt in, but never for reviews or for branches that change
   those files.
 - **Failure to start is not failure.** A worker that cannot be launched returns
-  its task uncounted, and launches pause with a growing delay. An agent is
+  its task uncounted, and launches pause with a growing delay. An agent program
+  that is not installed rests its account for ten minutes. A goal that no agent
+  can work on any more becomes a card for the human. An agent is
   stopped after `--max-hours`, with TERM and then KILL to its group.
 - **Permissions stay explicit.** Workers are read-only unless the goal allows
   edits: Claude Code runs in plan mode or `acceptEdits`, Codex in the

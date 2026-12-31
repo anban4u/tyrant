@@ -133,7 +133,7 @@ tyrant goal new "Type hints" --edit --check "mypy src" \
 - **Standing rules.** Tick "Remember for all goals in this folder" when you
   answer, and the answer holds for every goal there. Add your own under
   **Rules**. Agents see the rules that apply in every task; they cannot create
-  them.
+  them. The rules of one folder may have 8,000 characters together.
 - **While you are away.** For each goal, choose whether Tyrant asks you about
   everything, starts plans and follow-up tasks by itself, or also decides open
   questions. In the last mode agents take the option that is easiest to undo and
@@ -176,9 +176,10 @@ Your agents can use it too. `tyrant goal help-agent` prints a short text for you
 to Tyrant and pick up the result.
 
 What an agent hands over is a **suggestion**: it waits in your inbox and nothing
-runs until you press Start. The command refuses to let agents answer, approve,
-retry, cancel or merge. This prevents mistakes; it is not a security boundary,
-because any program you run could call Tyrant's local API.
+runs until you press Start. The card shows every command the goal would run. The
+command refuses to let agents answer, approve, retry, cancel or merge; for you,
+those need a terminal or `--yes`. This prevents mistakes; it is not a security
+boundary, because any program you run could call Tyrant's local API.
 
 ## Browsing sessions
 

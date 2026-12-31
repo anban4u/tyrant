@@ -2,6 +2,14 @@
 
 Changes made by Claude, newest first. Times are local (IST).
 
+## 2027-01-01
+
+- 00:22 Fixes after a second review: suggested goals show every command they would
+  run; the landing check no longer depends on the edit setting; agents' text is
+  quoted in prompts; rules and remembered answers are never cut; kept files are
+  not deleted without asking; a missing agent program costs no attempt; decisions
+  from the command line need a terminal or `--yes`.
+
 ## 2026-12-31
 
 - 23:13 One task for many items (up to 5,000), with a trial of three; standing rules

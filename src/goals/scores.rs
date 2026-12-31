@@ -53,7 +53,7 @@ impl Store {
     /// The work of the last `days`, by agent and model. Plans and reviews are no work.
     pub fn scores(&self, days: i64) -> Result<Vec<Value>> {
         let sql = "SELECT agent,model,goal,n,result,seconds,retries FROM outcomes
-            WHERE kind='work' AND at>?";
+            WHERE kind='work' AND at>? AND result!='cancelled'";
         let db = self.db.lock().unwrap();
         let mut query = db.prepare(sql)?;
         let mut rows = query.query([now() - days * 86_400_000])?;

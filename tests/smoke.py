@@ -54,6 +54,11 @@ def work(prompt):
   old=file.read_text() if 'Your work conflicts' in own and file.exists() else ''
   file.parent.mkdir(parents=True,exist_ok=True)
   file.write_text(old+text+'\n')
+ # A repository of its own inside of the work.
+ if '[fake:nest]' in own:
+  import subprocess
+  subprocess.run(['git','init','-q','lib'],check=True)
+  Path('lib/x').write_text('x')
  for name in re.findall(r'\[fake:read:([^\]]+)\]',own):done['summary']+=': '+Path(name).read_text().strip()
  # The demo writes down what each of its tasks reports.
  script=Path.home()/'demo.json'
@@ -505,6 +510,8 @@ def lists(width,root):
     edit(data,"UPDATE tasks SET state='done',result='Read.',updated=n WHERE goal=?",[(long,)])
     edit(data,"UPDATE goals SET state='paused' WHERE id=?",[(long,)])
     outcomes(data,('Claude Code','claude-opus-5',88,9,dict(rejected=7,check=4)),('Codex','',41,14,dict(check=12,conflict=5)),('Codex','a-model-with-a-very-long-name-2026-12-01',4,31,dict(failed=2)))
+    (root/'workspace/shop/src/ odd.py').touch()
+    git(root/'workspace/shop','add','-A')
     ask=[create(f'{t} {width}','[fake:ask:Which currency should the prices have?]',cwd='shop') for t in ('Show the prices','Print the receipts')]
     for g in ask:settle(g,'asking')
     return dict(ids=dict(long=long,first=ask[0],second=ask[1]))
@@ -845,6 +852,17 @@ def guards(root,data):
         assert swept_() and api('goal',id=g)['goal']['state']=='active'
         goal(action='state',id=g,state='done',discard=True)
         until(lambda:not swept_())
+        # Files that no branch has go only if the human names them.
+        g=isolated('site','Nested','[fake:nest][fake:fail]')
+        settle(g,'failed')
+        kept=[data.resolve()/'trees'/f'{g}-1-{i}' for i in (1,2,3)]
+        until(lambda:all((p/'lib/x').exists() for p in kept))
+        for args in (dict(action='cancel',n=1),dict(action='state',state='done')):
+            error=goal(400,id=g,**args)['error']
+            assert str(kept[0]) in error and error.endswith('They will be deleted.'),error
+        assert all((p/'lib/x').exists() for p in kept) and states(g)==['failed']
+        goal(action='cancel',id=g,n=1,discard=True)
+        until(lambda:not any(p.exists() for p in kept))
         # A task that says nothing for long, and one that never ends.
         g=create('Quiet','[fake:sleep:60]',runners=[CODEX])
         out=data/'runs'/(g+'-1-1')/'out.jsonl'
@@ -874,6 +892,14 @@ def restart(root,data):
     with served(root,'--max-agents','64'):
         settle(g,*['done']*4)
         assert all(t['attempts']==0 for t in tasks(g))
+    # As if the server had ended between saving a task as running and making its folder.
+    edit(data,"UPDATE tasks SET state='running',run=goal||'-1-9',updated=? WHERE goal=? AND n=1",[(int(time.time()*1000),g)])
+    begin=time.monotonic()
+    with served(root,'--max-agents','64'):
+        settle(g,*['done']*4,seconds=15)
+        t=tasks(g)[0]
+        assert time.monotonic()-begin<15 and t['attempts']==0 and t['run']!=g+'-1-9'
+        assert any(e['text'].endswith('Tyrant ended before the agent started') for e in api('goal',id=g)['events'])
 
 def limits(root,data):
     """Accounts at their usage limit, and answers that later tasks know."""
@@ -922,6 +948,20 @@ def limits(root,data):
         line='Decision: Which region? → eu-west'
         assert dict(api('goal',id=g)['notes'][0],at=0)==dict(at=0,task=1,text=line)
         assert '\n- '+line+'\n' in prompt(g,2)
+        # An agent that is not installed is no failure of the task. Others go on.
+        (root/'codex').rename(root/'codex-away')
+        g=create('Missing',*['plain']*4,maxAgents=2)
+        settle(g,*['done']*4)
+        a=account('Codex')
+        assert {(t['runner']['agent'],t['attempts']) for t in tasks(g)}=={('Claude Code',0)}
+        assert (a['reason'],a['absent'],a['usable'])==('codex was not found',True,False) and 500<a['hold']/1000-time.time()<=600
+        g=create('Nobody','plain',runners=[CODEX])
+        until(lambda:summary(g)['waitingWhy']=='codex was not found')
+        assert (states(g),count(g,'task.started'),inbox(g))==(['todo'],0,[])
+        assert 'waits: codex was not found' in command(root,'list')
+        (root/'codex-away').rename(root/'codex')
+        goal(action='resume-account',agent='Codex',profile='')
+        settle(g,'done')
     # The human's share of an account is left alone.
     for agent in ('Codex','Claude Code'):limit(data,agent,Weekly=(40 if agent=='Codex' else 60,24))
     with served(root,'--reserve','50'):
@@ -1122,7 +1162,11 @@ def machines(root,data):
         time.sleep(.6)
         v=api('goal',id=g)['goal']
         assert states(g)==['todo'] and (v['waitingFor'],v['waitingUntil'],v['repository'])==('mill',0,True)
+        # Nobody else can work on it, so the human has to say how it goes on.
+        assert card(g,'stuck')['text']=='No agent can work on this goal: mill is paused.'
+        assert command(root,'wait',g,code=2).startswith('No agent can work on this goal.') and 'mill is paused' in command(root,'inbox')
         goal(action='update-machine',name='mill',enabled=True,slots=1)
+        assert not inbox(g)
         settle(g,'done')
 
 def strangers(root,data):
@@ -1363,13 +1407,17 @@ def crowd(root,data):
         print(f'Inbox: 500 questions on 5 cards, overview in {max(took):.1f} ms')
 
 def command(root,*args,code=0,cwd=None,stdin='',**env):
-    """`tyrant goal` as the human types it. What an agent has in its environment is in `env`."""
+    """`tyrant goal` without a terminal. What an agent has in its environment is in `env`."""
     p=subprocess.run([str(BIN),'goal',*args],cwd=cwd or root/'workspace',env=dict(HOME=str(root),PATH=str(root),**env),input=stdin,capture_output=True,text=True,timeout=60)
     assert p.returncode==code and '\x1b' not in p.stdout,(args,p.returncode,p.stdout,p.stderr)
     return (p.stderr if code==1 else p.stdout).strip()
 def cli(root,data):
     """Goals from a terminal, by the human and by agents."""
-    tyrant=lambda *args,**options:command(root,*args,**options)
+    decides=('answer','approve','retry','cancel','pause','resume','done','merge')
+    def tyrant(*args,**options):
+        # There is no terminal here, so the human says so.
+        sure=args and args[0] in decides or args[:2] in (('rules','add'),('rules','remove'))
+        return command(root,*args,*(['--yes'] if sure else []),**options)
     down='Tyrant is not running. Start it with: tyrant serve'
     human="Only the human can do this. It is waiting in Tyrant's inbox."
     file=data/'server.json'
@@ -1408,9 +1456,17 @@ def cli(root,data):
         assert big in tyrant('diff',g) and len(json.loads(tyrant('diff',g,'--json'))['diff'])>42000
         assert tyrant('task',g,'9',code=1)=='Unknown task' and tyrant('show','zz',code=1).startswith('There is no goal zz.')
         assert json.loads(tyrant('show',g,'--json'))['goal']['id']==g and json.loads(tyrant('list','--json'))['goals'][0]['id']==g
-        assert tyrant('merge',g,code=1)=='Add --yes to merge without being asked.' and not (top/'a.txt').exists()
+        for args in (['answer',g,'1','x'],['approve',g],['retry',g],['cancel',g,'1'],['pause',g],['resume',g],['done',g],['merge',g],['rules','add','x'],['rules','remove','1']):
+            assert command(root,*args,code=1)=='Run this in a terminal, or add --yes.'
+        assert not (top/'a.txt').exists() and api('goal',id=g)['goal']['state']=='active' and not api('rules')['rules']
+        # In a terminal nothing is needed.
+        ours,theirs=os.openpty()
+        p=subprocess.run([str(BIN),'goal','pause',g],env=dict(HOME=str(root),PATH=str(root)),stdin=theirs,capture_output=True,text=True,timeout=60)
+        for end in (ours,theirs):os.close(end)
+        assert p.returncode==0 and api('goal',id=g)['goal']['state']=='paused',p
+        tyrant('resume',g)
         assert 'tyrant goal merge '+g in tyrant('inbox')
-        assert tyrant('merge',g,'--yes')=='Merged into main.' and (top/'a.txt').read_text()=='hello\n'
+        assert tyrant('merge',g)=='Merged into main.' and (top/'a.txt').read_text()=='hello\n'
         lost=tyrant('new','Lost','--edit','--task','Half\n[fake:write:h.txt:h][fake:fail]','--no-review','--trust-project','--with','codex','--wait',code=2,cwd=top).split()[0]
         assert api('goal',id=lost)['goal']['trust']
         assert tyrant('done',lost,code=1)=='1 task has work that did not land. Add --discard to delete it.'
@@ -1426,8 +1482,8 @@ def cli(root,data):
         assert f'Question  {g} #1  Ask' in tyrant('inbox') and 'Asked by 2 tasks' in tyrant('inbox')
         assert tyrant('add',g,'After it','--after','1,#2','--brief','Later')=='Added #4.' and tasks(g)[3]['after']==[1,2]
         # An agent decides nothing, whichever it is.
-        for env in (dict(CLAUDECODE='1'),dict(CODEX_THREAD_ID=A),dict(CODEX_SANDBOX='seatbelt'),dict(TYRANT_RUN=g+'-1-1')):
-            for args in (['answer',g,'1','eu'],['approve',g],['retry',g],['cancel',g,'1'],['pause',g],['resume',g],['done',g],['merge',g,'--yes']):
+        for env in (dict(CLAUDECODE='1'),dict(CODEX_THREAD_ID=A),dict(CODEX_SANDBOX='seatbelt'),dict(TYRANT_RUN=g+'-1-1'),dict(GEMINI_CLI='1'),dict(OPENCODE='1'),dict(CURSOR_AGENT='1'),dict(AIDER_MODEL='x')):
+            for args in (['answer',g,'1','eu'],['approve',g],['retry',g],['cancel',g,'1'],['pause',g],['resume',g],['done',g],['merge',g]):
                 assert tyrant(*args,code=1,**env)==human
         # What an agent adds waits for the human. One that works on a task has its report for that.
         assert tyrant('add',g,'By an agent',CLAUDECODE='1')=='Added #5. It waits for the human to approve it.' and states(g)[4]=='proposed'
@@ -1477,7 +1533,7 @@ def cli(root,data):
         for run in map(json.loads,(root/'argv').read_text().splitlines()):assert re.fullmatch(r'[0-9a-f]{8}-\d+-\d+',run['run'])
         # What an agent suggests waits for the human.
         before=len(list((data/'runs').iterdir()))
-        out=tyrant('new','Port the tests','--brief','All of them','--edit','--mode','decide','--agents','9','--task','a','--task','b',CLAUDECODE='1',CLAUDE_CODE_SESSION_ID=A)
+        out=tyrant('new','Port the tests','--brief','All of them','--edit','--check','test -d .','--allow','make fmt','--allow','git log\u202e --all','--mode','decide','--agents','9','--task','a','--task','b',CLAUDECODE='1',CLAUDE_CODE_SESSION_ID=A)
         g=out.split()[0]
         assert "Suggested. The human starts it in Tyrant's inbox." in out
         i=card(g,'goal')
@@ -1486,6 +1542,9 @@ def cli(root,data):
         assert (v['state'],v['decide'],v['follow'],v['approve'],v['maxAgents'])==('suggested','ask','ask','ask',4)
         assert tyrant('wait',g,code=2,CLAUDECODE='1').startswith('The human has not started this goal yet.')
         assert 'Suggested goal' in tyrant('inbox') and 'suggested' in tyrant('list')
+        # Everything it would run, with what a terminal would hide.
+        for text in (tyrant('inbox'),tyrant('show',g)):
+            for part in ('Check after each task: test -d .','make fmt','git log⟨U+202E⟩ --all',str(top.resolve().parent)):assert part in text,(part,text)
         time.sleep(1.2)
         assert states(g)==['todo','todo'] and len(list((data/'runs').iterdir()))==before
         assert tyrant('done',g,code=1)=='Start or discard this goal first.'
@@ -1528,11 +1587,13 @@ def each(root,data):
         (loose/f).parent.mkdir(parents=True,exist_ok=True)
         (loose/f).touch()
     (loose/'out').symlink_to(root)
+    for f in (' a.py','a\nb.py','c\t.py'):(loose/f).touch()
     with served(root,'--max-agents','64'):
         found=lambda cwd,pattern:api('files',cwd=cwd,pattern=pattern)
-        assert found('shop','src/**/*.py')==dict(files=['src/a.py','src/b.py','src/deep/c.py'],more=False)
+        assert found('shop','src/**/*.py')==dict(files=['src/a.py','src/b.py','src/deep/c.py'],more=False,text='')
         assert found('shop/src','*.py')['files']==['a.py','b.py']
-        assert found('loose','**/*.py')['files']==['sub/y.py','x.py'] and found('loose','out/**')['files']==[]
+        assert found('loose','**/*.py')==dict(files=['sub/y.py','x.py'],more=False,text='3 files with unusual names were left out.')
+        assert found('loose','out/**')['files']==[]
         for bad in (dict(cwd='..',pattern='*'),dict(cwd='shop',pattern=' ')):api('files',400,**bad)
         for bad in (dict(items=[]),dict(items=['x'*501]),dict(items=[str(i) for i in range(5001)]),dict(items=['a'],task=' '),dict(items='a')):
             goal(400,action='create',title='x',cwd='.',runners=[CODEX],each=dict(dict(task='Do {item}'),**bad))
@@ -1607,6 +1668,20 @@ def each(root,data):
         n=goal(action='add-rule',text='Write plain words',folder='loose')['rule']
         goal(action='update-rule',rule=n,text='Write short words',folder='',enabled=False)
         assert [(r['text'],r['folder'],r['enabled']) for r in api('rules')['rules']]==[('Write short words','',False),('Which currency? → euro',str(top.resolve()),True)]
+        # The two parts of an answer change on their own, and stay whole.
+        long='€'+'uro '*499+'x'
+        assert len(long)==1998
+        goal(action='update-rule',rule=rule['id'],answer=long)
+        goal(400,action='update-rule',rule=rule['id'],text='x')
+        goal(400,action='update-rule',rule=rule['id'],answer='x'*2001)
+        now=next(r for r in api('rules')['rules'] if r['id']==rule['id'])
+        assert (now['text'],now['question'],now['answer'])==('Which currency? → '+long,'Which currency?',long)
+        assert goal(400,action='answer',id=g,n=1,answer='x'*2001,remember=True)['error'].startswith('Only a question and an answer of up to 2,000')
+        assert states(g)==['asking']
+        # What does not fit into a prompt is refused.
+        fill=[goal(action='add-rule',text=f'{i:02}'+'y'*489)['rule'] for i in range(12)]
+        assert goal(400,action='add-rule',text='y'*500,folder='shop')['error'].startswith('The rules for this folder are too long together (8,')
+        for r in fill:goal(action='remove-rule',rule=r)
         goal(action='remove-rule',rule=n)
         goal(400,action='remove-rule',rule=n)
 
@@ -1736,7 +1811,7 @@ def demo(port):
                 job('Limit uploads per user and hour','Adding a counter per user.',sleep=3000)],review=True)
             # What an agent asked for, from a terminal.
             add('Replace the date library','The date library is no longer maintained and is used in 41 files. Move them to the built-in functions, module by module, and compare the output before and after.',[
-                dict(title=t,brief='Keep the format of every date that users see.') for t in ('Replace it in the reports','Replace it in the calendar','Replace it in the exports','Remove the library')],suggested=True,by='Claude Code session 5b1f0c2e')
+                dict(title=t,brief='Keep the format of every date that users see.') for t in ('Replace it in the reports','Replace it in the calendar','Replace it in the exports','Remove the library')],suggested=True,by='Claude Code session 5b1f0c2e',check='pytest -q tests && python3 tools/compare_dates.py',commands=['pytest','python3 tools/compare_dates.py'])
             # A large goal in full swing.
             parts='accounts alerts archive audit backup calendar cache comments contacts dashboards drafts editor exports filters forms gallery history imports inbox labels layouts maps metrics payments profiles queue reports search settings themes'.split()
             kinds='unit integration permission migration rendering keyboard error-handling pagination time-zone concurrency'.split()
