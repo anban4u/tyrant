@@ -254,10 +254,20 @@ Security Policy, no inline script or style, bodies capped at 64 KB.
 
 In rough order:
 
-1. **More agents** as workers: Gemini CLI and OpenCode in headless mode.
-2. **Durable interactive sessions.** A journal per managed session so a restart
+1. **One instruction, many items.** A task per file, folder or line, from one
+   template.
+2. **Standing rules.** A decision that holds for every goal, or for every goal in
+   one folder.
+3. **A scorecard** of agents and models: how often their work passes the first
+   time.
+4. **More agents** as workers. Both candidates need work before they can keep the
+   promises above. OpenCode (tried: 1.17.8) runs plugins and MCP servers of the
+   repository unless `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `--pure` stop it,
+   which is not verified, and two runs at the same time can fail with "database
+   is locked". Gemini CLI (0.7.0) has no switch to ignore a project's settings.
+5. **Durable interactive sessions.** A journal per managed session so a restart
    can reattach to it.
-3. **Rex bindings.** Join a pane to a session only through a trusted runtime
+6. **Rex bindings.** Join a pane to a session only through a trusted runtime
    signal or an explicit user binding, re-verified on reconnect.
 
 ## Acceptance checks for the planned work
