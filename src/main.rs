@@ -1,0 +1,183 @@
+mod agents;
+mod connect;
+mod library;
+mod sources;
+mod usage;
+mod web;
+use library::Library;
+use std::{
+    path::PathBuf,
+    sync::{Arc, RwLock},
+    thread,
+    time::Duration,
+};
+type Error = Box<dyn std::error::Error + Send + Sync>;
+const HELP: &str = "Tyrant · local session dashboard
+
+  tyrant [serve] [--port 4317] [--data-dir DIR] [--workspace DIR] [--read-only]
+                [--rex] [--peer SSH_ALIAS] [--no-live]
+  tyrant claude-usage  Read a Claude status-line event on stdin and store just its limits
+  tyrant check       Count local conversations without printing their contents
+  tyrant snapshot    Write local session history to stdout for a trusted SSH peer
+
+The listener is IPv4 loopback only. --workspace restricts new sessions to a
+directory and its descendants (defaults to the current directory).
+--read-only disables agent control. Organization edits remain local.
+--rex enables the optional terminal picker. --peer may be repeated.
+--no-live disables querying CLI status. The history scan stays active.";
+fn main() -> Result<(), Error> {
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("Missing HOME")?);
+    let mut dir = home.join(".tyrant");
+    let mut workspace = std::env::current_dir()?;
+    let mut port: u16 = 4317;
+    let mut read_only = false;
+    let mut rex = false;
+    let mut live = true;
+    let mut peers = vec![];
+    let mut mode = "serve";
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "serve" => (),
+            "snapshot" => mode = "snapshot",
+            "claude-usage" => mode = "claude-usage",
+            "check" => mode = "check",
+            "--data-dir" => dir = PathBuf::from(args.next().ok_or("Expected data directory")?),
+            "--port" => port = args.next().ok_or("Missing port")?.parse()?,
+            "--workspace" => workspace = PathBuf::from(args.next().ok_or("Expected workspace")?),
+            "--read-only" => read_only = true,
+            "--rex" => rex = true,
+            "--no-live" => live = false,
+            "--peer" => {
+                let name = args.next().ok_or("Expected SSH alias")?;
+                if name.eq_ignore_ascii_case("local")
+                    || name.is_empty()
+                    || name.starts_with('-')
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b))
+                {
+                    return Err("Use a unique SSH alias".into());
+                }
+                if !peers.contains(&name) {
+                    peers.push(name)
+                }
+            }
+            "--help" | "-h" => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            _ => return Err(format!("Unknown argument {arg}\n{HELP}").into()),
+        }
+    }
+    if mode == "claude-usage" {
+        usage::capture_claude(&dir, std::io::stdin().lock())?;
+        return Ok(());
+    }
+    let codex_root = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"))
+        .join("sessions");
+    let profiles = sources::claude_profiles(
+        &home,
+        std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+    );
+    let mut scanner = sources::Scanner::new(home, profiles.clone());
+    if mode != "serve" {
+        let shared = Arc::new(RwLock::new(Library::default()));
+        scanner.scan(&shared);
+        let lib = shared.read().unwrap();
+        if mode == "snapshot" {
+            connect::export(&lib)?
+        } else {
+            let mut counts = std::collections::BTreeMap::new();
+            for s in lib.sessions.values() {
+                let i = counts.entry(&s.agent).or_insert((0, 0));
+                i.0 += 1;
+                i.1 += s.count
+            }
+            for (agent, (count, messages)) in counts {
+                println!("{agent}: {count} sessions, {messages} messages")
+            }
+            println!("Total: {} sessions", lib.sessions.len());
+            for e in &lib.warnings {
+                eprintln!("{e}")
+            }
+        }
+        return Ok(());
+    }
+    let root = workspace.canonicalize()?;
+    if !root.is_dir() {
+        return Err("Workspace must be a directory".into());
+    }
+    let mut library = Library::open(&dir)?;
+    let lock = std::fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("tyrant.lock"))?;
+    lock.try_lock()
+        .map_err(|_| "Another Tyrant process is using this data directory")?;
+    for peer in &peers {
+        library.peers.insert(peer.clone(), false);
+    }
+    let shared = Arc::new(RwLock::new(library));
+    let server = Arc::new(tiny_http::Server::http(("127.0.0.1", port))?);
+    let host = server
+        .server_addr()
+        .to_ip()
+        .ok_or("Expected local address")?
+        .to_string();
+    let app = Arc::new(web::App {
+        host: host.clone(),
+        root,
+        profiles: profiles.iter().map(|(p, _)| p.clone()).collect(),
+        read_only,
+        rex,
+        lib: shared.clone(),
+        jobs: Default::default(),
+        nonce: agents::random_id()?,
+        usage: Default::default(),
+        data_dir: dir,
+        live,
+        recent: Default::default(),
+    });
+    println!("Tyrant is listening at http://{host}/");
+    println!("History stays local. Press Ctrl+C to stop.");
+    for peer in peers {
+        let lib = shared.clone();
+        thread::spawn(move || connect::peer(lib, peer));
+    }
+    if live {
+        let l = shared.clone();
+        thread::spawn(move || {
+            loop {
+                let live = connect::open_codex(&codex_root)
+                    .into_iter()
+                    .chain(connect::claude_status(&profiles))
+                    .collect();
+                l.write().unwrap().live = live;
+                thread::sleep(Duration::from_secs(12))
+            }
+        });
+    }
+    thread::spawn(move || {
+        loop {
+            scanner.scan(&shared);
+            thread::sleep(Duration::from_secs(3));
+        }
+    });
+    for _ in 0..5 {
+        let srv = server.clone();
+        let app = app.clone();
+        thread::spawn(move || {
+            for req in srv.incoming_requests() {
+                app.handle(req)
+            }
+        });
+    }
+    for req in server.incoming_requests() {
+        app.handle(req)
+    }
+    Ok(())
+}

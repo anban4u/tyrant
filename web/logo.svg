@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-5 -5 138 138">
+<title>Tyrant</title>
+<path d="M70.6 1.3L78.9 20.5L94.5 14.7L96.3 31.2L118.8 29.0L107.3 48.5L122.6 57.0L109.7 68.8L123.6 84.4L103.1 88.2L105.3 104.7L88.8 102.8L85.9 125.2L69.5 109.7L57.8 122.7L49.1 107.5L30.9 117.6L31.7 96.8L15.1 95.2L20.7 79.5L-0.5 71.8L18.3 59.2L8.2 44.9L24.9 39.8L19.1 19.8L39.2 25.2L44.4 9.4L58.5 18.3z" fill="#FFC52E" stroke="#1D1B26" stroke-width="6" stroke-linejoin="round"/>
+<g transform="translate(6 13) scale(.9)">
+<path d="M10 122C14 100 34 92 60 92s46 8 50 30Q60 132 10 122z" fill="#6A3FB0" stroke="#1D1B26" stroke-width="6" stroke-linejoin="round"/>
+<g transform="translate(4 4) rotate(-9 60 64)">
+<path d="M0 3C-8.6 -7.2 -6.9 -16.8 0 -24C6.9 -16.8 8.6 -7.2 0 3z" transform="translate(31.3 43.5) rotate(-82)" fill="#58CF6B" stroke="#1D1B26" stroke-width="4.5" stroke-linejoin="round"/>
+<path d="M0 3C-9.4 -7.8 -7.5 -18.2 0 -26C7.5 -18.2 9.4 -7.8 0 3z" transform="translate(38.4 34.0) rotate(-48)" fill="#2FA84F" stroke="#1D1B26" stroke-width="4.5" stroke-linejoin="round"/>
+<path d="M0 3C-8.6 -7.2 -6.9 -16.8 0 -24C6.9 -16.8 8.6 -7.2 0 3z" transform="translate(52.0 28.7) rotate(-16)" fill="#58CF6B" stroke="#1D1B26" stroke-width="4.5" stroke-linejoin="round"/>
+<path d="M0 3C-9.4 -7.8 -7.5 -18.2 0 -26C7.5 -18.2 9.4 -7.8 0 3z" transform="translate(68.0 28.7) rotate(16)" fill="#2FA84F" stroke="#1D1B26" stroke-width="4.5" stroke-linejoin="round"/>
+<path d="M0 3C-8.6 -7.2 -6.9 -16.8 0 -24C6.9 -16.8 8.6 -7.2 0 3z" transform="translate(81.6 34.0) rotate(48)" fill="#58CF6B" stroke="#1D1B26" stroke-width="4.5" stroke-linejoin="round"/>
+<path d="M0 3C-8.6 -7.2 -6.9 -16.8 0 -24C6.9 -16.8 8.6 -7.2 0 3z" transform="translate(88.7 43.5) rotate(82)" fill="#2FA84F" stroke="#1D1B26" stroke-width="4.5" stroke-linejoin="round"/>
+<path d="M60 22C80 22 90 32 91 50C99 66 98 106 60 107C22 106 21 66 29 50C30 32 40 22 60 22z" fill="#FF9E7A" stroke="#1D1B26" stroke-width="6.5" stroke-linejoin="round"/>
+<path d="M33 69Q60 57 87 67Q93 100 61 101Q28 101 33 69z" fill="#5C0A1C" stroke="#1D1B26" stroke-width="6" stroke-linejoin="round"/>
+<path d="M36 69.5Q60 60 84.5 68L83 77Q60 70 37 79z" fill="#FFFFFF"/>
+<path d="M43 95Q46 82 59 86Q74 80 79 93Q71 99.5 61 99.5Q50 99.5 43 95z" fill="#FF4668"/>
+<circle cx="45" cy="48" r="12.5" fill="#FFFFFF" stroke="#1D1B26" stroke-width="5.5"/><circle cx="76" cy="49" r="10" fill="#FFFFFF" stroke="#1D1B26" stroke-width="5.5"/>
+<circle cx="48" cy="50" r="4" fill="#1D1B26"/><circle cx="73.5" cy="50.5" r="4" fill="#1D1B26"/>
+<path d="M34 33L56 43M90 32L67 43" stroke="#1D1B26" stroke-width="9" stroke-linecap="round"/>
+<ellipse cx="60" cy="58" rx="10.5" ry="8" fill="#F2553D" stroke="#1D1B26" stroke-width="5.5"/>
+</g>
+</g>
+</svg>

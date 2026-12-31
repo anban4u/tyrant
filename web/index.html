@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="tyrant" content="__NONCE__" />
+    <title>Tyrant · Sessions</title>
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header id="topbar">
+      <div class="brand">
+        <img src="/logo.svg" alt="" width="30" height="30" />
+        <span>Tyrant</span>
+      </div>
+      <label id="search">
+        <svg
+          aria-hidden="true"
+          width="15"
+          height="15"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.2"
+          stroke-linecap="round"
+        >
+          <circle cx="11" cy="11" r="7" />
+          <path d="M20 20l-3.5-3.5" />
+        </svg>
+        <input
+          id="query"
+          type="search"
+          aria-label="Search sessions and output"
+          placeholder="Search sessions, labels and output"
+        />
+        <kbd id="shortcut" aria-hidden="true">⌘K</kbd>
+      </label>
+      <div class="actions">
+        <span id="connection">Connecting…</span>
+        <button id="rex" hidden>Rex panes</button>
+        <button class="primary" id="new" hidden>New agent</button>
+      </div>
+    </header>
+    <main>
+      <nav id="rail" aria-label="Filters">
+        <div class="sheetHead">
+          <strong>Filters</strong>
+          <button class="close" id="closeRail" aria-label="Close filters">
+            <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12">
+              <path d="M2 2l8 8M10 2l-8 8" />
+            </svg>
+          </button>
+        </div>
+        <div id="railBody"></div>
+      </nav>
+      <section id="sessions" aria-label="Sessions">
+        <div id="listHead">
+          <button id="filters" aria-controls="rail" aria-expanded="false">Filters</button>
+          <div id="viewTitle"><strong id="viewName">All sessions</strong> <span id="shown"></span></div>
+          <label id="byField"
+            ><span>Group by</span
+            ><select id="by" aria-label="Group sessions by">
+              <option value="recent">Attention</option>
+              <option value="group">Group</option>
+              <option value="state">Status</option>
+              <option value="agent">Agent</option>
+              <option value="profileGroup">Account</option>
+              <option value="project">Project</option>
+              <option value="host">Machine</option>
+              <option value="model">Model</option>
+            </select></label
+          >
+        </div>
+        <div id="list"></div>
+      </section>
+      <div id="workspace">
+        <section id="detail" aria-label="Conversation"></section>
+        <aside id="usagePanel" aria-labelledby="usageTitle" hidden>
+          <div class="sheetHead">
+            <strong id="usageTitle">Account &amp; usage</strong>
+            <button class="close" id="closeUsage" aria-label="Close account and usage">
+              <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12">
+                <path d="M2 2l8 8M10 2l-8 8" />
+              </svg>
+            </button>
+          </div>
+          <div id="accountBody" aria-live="polite"></div>
+          <div class="spread foot">
+            <small id="checked"></small><button id="refreshUsage">Refresh</button>
+          </div>
+        </aside>
+      </div>
+    </main>
+
+    <dialog id="launcher" aria-labelledby="newTitle">
+      <form id="launch">
+        <div class="spread">
+          <h1 id="newTitle">New local agent</h1>
+          <button type="button" data-close>Close</button>
+        </div>
+        <label
+          >Agent<select id="agent">
+            <option>Codex</option>
+            <option>Claude Code</option>
+          </select></label
+        >
+        <label id="profileField">Claude profile<select id="profile"></select></label>
+        <label>Model<input id="model" placeholder="Use CLI default" maxlength="120" /></label>
+        <label>Working directory<input id="cwd" required placeholder="Project folder" /></label>
+        <div id="projectRoot" class="sub"></div>
+        <label id="writeField"
+          ><input type="checkbox" id="write" /> Allow Codex to edit workspace files</label
+        >
+        <p class="sub" id="access"></p>
+        <label
+          >Task<textarea
+            id="task"
+            rows="4"
+            required
+            placeholder="What should the agent work on?"
+          ></textarea>
+        </label>
+        <p class="error" id="launchError"></p>
+        <div class="spread">
+          <small>Uses your CLI account and quota</small
+          ><button class="primary" id="start">Start agent</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="organizer" aria-labelledby="organizeTitle">
+      <form id="organizeForm">
+        <h1 id="organizeTitle">Organize session</h1>
+        <div class="sub">These changes stay in Tyrant. They don’t affect the agent.</div>
+        <label>Session name<input id="rename" maxlength="160" placeholder="Use original name" /></label>
+        <label
+          >Group<input id="groupName" maxlength="80" placeholder="Type a new group or choose below"
+        /></label>
+        <div class="chips" id="groupChoices"></div>
+        <label>Labels<input id="labels" placeholder="e.g. urgent, review" /></label>
+        <div class="sub">Separate labels with commas or choose below.</div>
+        <div class="chips" id="labelChoices"></div>
+        <p class="error" id="editError"></p>
+        <div class="row actions">
+          <button type="button" id="cancelEdit">Cancel</button
+          ><button class="primary">Save changes</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="panes" aria-labelledby="paneTitle">
+      <div class="spread">
+        <h1 id="paneTitle">Rex panes</h1>
+        <button data-close>Close</button>
+      </div>
+      <p class="sub">
+        Select a running agent for a recent screen preview. Terminal panes are separate from
+        conversation history.
+      </p>
+      <div id="paneRows"></div>
+      <pre id="screen" hidden></pre>
+      <div class="spread">
+        <p id="paneStatus" class="sub"></p>
+        <button id="focus" hidden>Show in Rex</button>
+      </div>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>
