@@ -475,6 +475,7 @@ impl App {
                 store.plan(id, ns.as_deref(), true)
             }
             "reject-plan" => store.plan(id, None, false),
+            "resume-account" => store.resume(string(b, "agent"), string(b, "profile")),
             _ => return Err("Action unavailable".into()),
         };
         result.map(|()| json!({"id":id})).map_err(|e| e.to_string())

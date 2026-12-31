@@ -27,6 +27,12 @@ function ago(t, long = false) {
     (long ? plural(Number(unit[1]), { m: 'minute', h: 'hour', d: 'day' }[unit[2]]) : text) + ' ago'
   );
 }
+/** How long until `t`: "3h". */
+function ahead(t) {
+  const m = Math.max(1, Math.ceil((t - Date.now()) / 60000));
+  if (m < 60) return m + 'm';
+  return m < 1440 ? Math.round(m / 60) + 'h' : Math.round(m / 1440) + 'd';
+}
 function runnerName(r) {
   const many = (settings.profiles || []).length > 1;
   return r.agent + (r.agent === 'Claude Code' && many ? ' · ' + profileName(r.profile) : '');
@@ -224,6 +230,7 @@ const changes = {
   done: setState('done'),
   allow: decideApproval('accept'),
   decline: decideApproval('decline'),
+  'resume-account': ({ agent, profile }) => goalAction('resume-account', { agent, profile }),
 };
 const questions = {
   cancel: (t) => 'Cancel the task “' + t.title + '”?',
@@ -398,8 +405,85 @@ listen($('inbox'), (b) => {
   return [el, { ...i, n: i.task }];
 });
 
+/* Command: the accounts */
+
+const accountKey = (a) => a.agent + ':' + a.profile;
+function accountMarkup(a) {
+  const reserve = overview.reserve,
+    // A window that ended is full again.
+    windows = a.windows.map((w) => (w.reset * 1000 > Date.now() ? w : { ...w, left: 100, reset: 0 })),
+    spent = windows.filter((w) => w.reset && w.left != null && w.left <= reserve),
+    left = (w) => (w.left == null ? 'Unknown' : Math.round(w.left) + '% left');
+  const back = Math.max(a.hold, ...spent.map((w) => w.reset * 1000));
+  const out = a.hold || spent.some((w) => w.left < 1);
+  const least = windows.filter((w) => w.left != null).sort((x, y) => x.left - y.left)[0];
+  const state = out
+    ? '<span class="pill s4" title="' +
+      esc(a.reason) +
+      '"><span class="wide">Limit reached ·&nbsp;</span>back in ' +
+      ahead(back) +
+      '</span>'
+    : a.usable
+      ? ''
+      : pill('s0', 'Saving the last ' + reserve + '% for you');
+  return (
+    '<article class="account panel' +
+    (state ? ' stuck' : '') +
+    '" tabindex="-1"><div class="accountHead"><strong class="name">' +
+    esc(runnerName(a)) +
+    '</strong><span class="working">' +
+    a.running +
+    ' running</span>' +
+    (state ? '' : '<span class="least">' + (least ? left(least) : 'Limits not known yet') + '</span>') +
+    '</div>' +
+    (state
+      ? '<div class="accountState">' +
+        state +
+        (out && canChange() ? actButton('resume-account', 'Try now') : '') +
+        '</div>'
+      : '') +
+    '<div class="windows">' +
+    (windows.length
+      ? windows
+          .map(
+            (w) =>
+              '<div><div class="spread"><span>' +
+              esc(w.name) +
+              ' <small>' +
+              (w.reset ? 'resets in ' + ahead(w.reset * 1000) : 'has reset') +
+              '</small></span><b>' +
+              left(w) +
+              '</b></div><span class="bar" aria-hidden="true">' +
+              (w.left
+                ? '<span class="' +
+                  (w.left <= reserve ? 'wait' : 'busy') +
+                  '" data-width="' +
+                  Math.min(100, w.left) +
+                  '"></span>'
+                : '') +
+              '</span></div>',
+          )
+          .join('')
+      : '<small>Limits not known yet</small>') +
+    '</div></article>'
+  );
+}
+function renderAccounts() {
+  $('accounts').hidden = !overview.accounts.length;
+  sync(
+    $('accountRows'),
+    overview.accounts.map((a) => [accountKey(a), accountMarkup(a)]),
+  );
+}
+listen($('accountRows'), (b) => {
+  const el = b.closest('.account');
+  return [el, overview.accounts.find((a) => accountKey(a) === el.dataset.key)];
+});
+
 /* Command: the goals */
 
+const waitPill = (g) =>
+  g.waitingUntil ? pill('s3', 'Waiting for limits · ' + ahead(g.waitingUntil)) : '';
 const live = (g) => g.total - g.counts.cancelled;
 function bar(g) {
   const c = g.counts,
@@ -437,6 +521,7 @@ function goalMarkup(g) {
     esc(g.title) +
     '</strong>' +
     goalPill(g) +
+    waitPill(g) +
     '</span>' +
     bar(g) +
     '<span class="stats"><b>' +
@@ -488,6 +573,7 @@ $('doneToggle').onclick = () => {
 function renderCommand() {
   if (!overview || pressing()) return;
   renderInbox();
+  renderAccounts();
   renderGoals();
 }
 document.addEventListener('keydown', (e) => {
@@ -776,6 +862,7 @@ function renderHead() {
       esc(g.title) +
       '</h1><div class="goalActs">' +
       pill(tone, label) +
+      waitPill(g) +
       (canChange()
         ? (g.state === 'active'
             ? actButton('paused', 'Pause')
@@ -836,6 +923,7 @@ const leads = {
   'task.asked': (e) => '#' + e.task + ' asked a question.',
   'task.answered': (e) => '#' + e.task + ' answered.',
   'task.retry': (e) => '#' + e.task + ' will be tried again.',
+  'task.limited': (e) => '#' + e.task + ' paused at a usage limit.',
   'task.failed': (e) => '#' + e.task + ' gave up.',
   'task.cancelled': (e) => '#' + e.task + ' cancelled.',
   note: (e) => 'Note from #' + e.task + ':',

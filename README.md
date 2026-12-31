@@ -71,8 +71,23 @@ your own tasks.
 Agents are read-only unless you allow edits for that goal. Goals are saved in
 `~/.tyrant/tyrant.db`, and running agents carry on if Tyrant restarts.
 
-Each task is a real agent run and uses your plan's limits. Start with a low
-number of agents at once.
+When you answer a question, your decision is shared with every later agent on
+that goal, so you are not asked the same thing twice.
+
+### Limits look after themselves
+
+Each task is a real agent run and uses your plan's limits. Tyrant treats an
+account (Codex, or one Claude Code profile) as a budget:
+
+- Work goes to the account with the most limit left. Accounts that are about
+  equal take turns, so models stay mixed.
+- An agent that hits a limit does not use up one of its task's three attempts.
+  The task moves to another account, or waits until the limit resets. You are
+  not asked about it.
+- The last 10% of every account is kept for your own work. Change it with
+  `--reserve`.
+- Command shows what is left on each account and when it resets. "Try now"
+  puts an account back to work early.
 
 ## Browsing sessions
 
@@ -112,6 +127,7 @@ goals and the output of their agents) live in `~/.tyrant`.
 ```text
 tyrant [serve] [--port 4317] [--data-dir DIR] [--workspace DIR] [--read-only]
               [--rex] [--peer SSH_ALIAS] [--no-live] [--max-agents N]
+              [--reserve PERCENT]
 tyrant check          Count local conversations without printing their contents
 tyrant snapshot       Write local session history to stdout for a trusted SSH peer
 tyrant claude-usage   Read a Claude status-line event on stdin and store just its limits
@@ -122,6 +138,7 @@ tyrant claude-usage   Read a Claude status-line event on stdin and store just it
 | `--workspace DIR` | New sessions may only start in `DIR` or below. Defaults to the current directory |
 | `--port N` | Listen on another port. Default 4317 |
 | `--max-agents N` | How many goal agents may run at once across all goals. 1 to 512, default 8 |
+| `--reserve P` | Goal agents leave this percentage of every account's limit for you. 0 to 90, default 10 |
 | `--read-only` | Disables every agent action. Organization edits still work |
 | `--no-live` | Skips live status and account checks. History scanning stays on |
 | `--data-dir DIR` | Where Tyrant keeps its own files. Defaults to `~/.tyrant` |
@@ -219,7 +236,8 @@ cargo build --release && python3 tests/smoke.py
 
 `tests/smoke.py` runs the release binary against a temporary home directory with
 fake `codex`, `claude`, `rex` and `ssh` executables. It never contacts a real
-agent. The browser check needs Playwright on `NODE_PATH`:
+agent. Its parts run side by side; `python3 tests/smoke.py limits` runs one of
+them. The browser check needs Playwright on `NODE_PATH`:
 
 ```sh
 python3 tests/smoke.py node tests/browser.cjs

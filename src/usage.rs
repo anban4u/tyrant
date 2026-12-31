@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-#[derive(Clone, Default, Serialize, Deserialize, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 pub struct Window {
     pub name: String,
@@ -112,16 +112,22 @@ impl History {
     }
     pub fn claude_event(&mut self, v: &Value) {
         let rate = &v["rate_limit_info"];
-        let name = match rate["rateLimitType"].as_str() {
-            Some("five_hour") => "5 hour",
-            Some("seven_day") => "Weekly",
-            Some("seven_day_opus") => "Weekly Opus",
-            Some("seven_day_sonnet") => "Weekly Sonnet",
-            _ => return,
-        };
-        let left = remaining(rate["utilization"].as_f64().map(|u| u * 100.));
-        let reset = rate["resetsAt"].as_i64();
-        if left.is_some() || reset.is_some() {
+        for (key, name) in [
+            ("five_hour", "5 hour"),
+            ("seven_day", "Weekly"),
+            ("seven_day_opus", "Weekly Opus"),
+            ("seven_day_sonnet", "Weekly Sonnet"),
+        ] {
+            // Older versions report only the window that changed.
+            let window = match &rate["unifiedWindows"] {
+                Value::Null if rate["rateLimitType"] == key => rate,
+                all => &all[key],
+            };
+            let left = remaining(window["utilization"].as_f64().map(|u| u * 100.));
+            let reset = window["resetsAt"].as_i64();
+            if left.is_none() && reset.is_none() {
+                continue;
+            }
             self.windows.retain(|w| w.name != name);
             self.windows.push(Window {
                 name: name.into(),
@@ -153,6 +159,10 @@ impl History {
         }
         "workspace"
     }
+}
+/// The current windows of the Codex account. Empty if the CLI does not tell. Takes seconds.
+pub fn codex_limits() -> Vec<Window> {
+    codex_profile().windows
 }
 fn read_json(p: &Path) -> Option<Value> {
     serde_json::from_reader(fs::File::open(p).ok()?.take(12_000_000)).ok()
@@ -446,6 +456,27 @@ mod tests {
         assert_eq!(w[1].left, Some(0.));
         assert_eq!(w[1].name, "Weekly");
         assert!(codex_windows(&Value::Null).is_empty());
+    }
+    #[test]
+    fn claude_events_name_every_window() {
+        let mut h = History::default();
+        let line = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1799085600,"rateLimitType":"seven_day","unifiedWindows":{"seven_day":{"utilization":0.01,"resetsAt":1799085600,"status":"allowed"}}}}"#;
+        let window = |name: &str, left, reset| Window {
+            name: name.into(),
+            left: Some(left),
+            reset: Some(reset),
+        };
+        h.claude_event(&serde_json::from_str(line).unwrap());
+        assert_eq!(h.windows, [window("Weekly", 99., 1799085600)]);
+        h.claude_event(&json!({"rate_limit_info":{"rateLimitType":"seven_day","unifiedWindows":{
+            "five_hour":{"utilization":0.5,"resetsAt":10},"seven_day":{"utilization":0.25,"resetsAt":20},
+            "other":{"utilization":1,"resetsAt":30}}}}));
+        let both = [window("5 hour", 50., 10), window("Weekly", 75., 20)];
+        assert_eq!(h.windows, both);
+        h.claude_event(
+            &json!({"rate_limit_info":{"rateLimitType":"five_hour","utilization":1,"resetsAt":40}}),
+        );
+        assert_eq!(h.windows, [both[1].clone(), window("5 hour", 0., 40)]);
     }
     #[test]
     fn claude_snapshot_preserves_no_input_text() {

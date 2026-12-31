@@ -1323,6 +1323,64 @@ summary.cap {
 #inboxNote:empty {
   display: none;
 }
+#accounts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+#accountRows {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+.account {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  font-size: 13px;
+}
+.accountHead,
+.accountState {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.accountHead .name {
+  flex: 1;
+}
+.accountState {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.working,
+.least {
+  flex: none;
+  color: var(--mute);
+}
+.least {
+  display: none;
+}
+#command #accountRows button {
+  min-height: var(--hit);
+  padding: 0 10px;
+}
+.windows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.windows b {
+  flex: none;
+  font-weight: 600;
+}
+.windows .bar {
+  height: 4px;
+  margin-top: 4px;
+}
 .card {
   display: flex;
   flex-direction: column;
@@ -1411,11 +1469,12 @@ summary.cap {
 }
 .goalTop {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 4px 10px;
 }
 .goalTop strong {
-  flex: 1;
+  flex: 1 1 140px;
   min-width: 0;
   font-size: 15px;
   font-weight: 700;
@@ -1902,8 +1961,28 @@ dialog .inline > #goalAgents {
   }
 }
 @media (max-width: 767px) {
-  #keys {
+  #keys,
+  .windows,
+  .account .wide,
+  .stuck .working {
     display: none;
+  }
+  /* One line per account. */
+  #accountRows {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .account {
+    flex-direction: row;
+    align-items: center;
+    min-height: var(--hit);
+    padding: 4px 12px;
+  }
+  .accountHead {
+    flex: 1;
+  }
+  .least {
+    display: inline;
   }
 }
 /* One pane at a time. */

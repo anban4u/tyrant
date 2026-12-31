@@ -1,6 +1,7 @@
 use crate::{
     agents, connect,
-    goals::{Outcome, Running, Start, Store, now},
+    goals::{Outcome, Running, Start, Store, now, parse_report},
+    usage::{self, History},
 };
 use serde_json::Value;
 use std::{
@@ -10,7 +11,10 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        mpsc::{Receiver, RecvTimeoutError, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -149,14 +153,14 @@ fn outcome(dir: &Path, code: i32) -> Outcome {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     let out = dir.join("out.jsonl");
+    // Threads and limits are announced first, so a long log has them outside the tail.
+    let first = part(&out, false, 64 * 1024);
     let last = part(&out, true, 2 * 1024 * 1024);
     let mut end = Outcome {
         ok: code == 0,
         ..Default::default()
     };
     if spec["agent"] == "Codex" {
-        // The thread is announced first, so a long log has it outside the tail.
-        let first = part(&out, false, 64 * 1024);
         end.session = values(&first)
             .chain(values(&last))
             .filter_map(|v| v["thread_id"].as_str().map(str::to_owned))
@@ -177,8 +181,21 @@ fn outcome(dir: &Path, code: i32) -> Outcome {
         if end.error.is_empty() {
             end.error = other
         }
+        let error = end.error.to_lowercase();
+        let limited = error.contains("usage limit") || error.contains("rate limit");
+        end.limited = limited.then_some(0);
     } else {
         let (mut result, mut said) = (None, String::new());
+        let mut history = History::default();
+        for v in values(&first).chain(values(&last)) {
+            if v["type"] == "rate_limit_event" {
+                history.claude_event(&v);
+                let rate = &v["rate_limit_info"];
+                end.limited = (rate["status"] == "rejected")
+                    .then(|| rate["resetsAt"].as_i64().unwrap_or(0).saturating_mul(1000))
+            }
+        }
+        end.windows = history.windows;
         for v in values(&last) {
             if v["type"] == "result" {
                 result = v["result"].as_str().map(str::to_owned);
@@ -186,6 +203,9 @@ fn outcome(dir: &Path, code: i32) -> Outcome {
                 end.error = match &result {
                     Some(s) if v["is_error"] == true => s.trim().into(),
                     _ => String::new(),
+                };
+                if v["api_error_status"] == 429 {
+                    end.limited = end.limited.or(Some(0))
                 }
             }
             if v["type"] == "assistant" {
@@ -202,6 +222,9 @@ fn outcome(dir: &Path, code: i32) -> Outcome {
         }
         end.session = spec["session"].as_str().unwrap_or("").into();
         end.text = result.unwrap_or(said)
+    }
+    if end.ok || !parse_report(&end.text, false).unreported {
+        end.limited = None
     }
     if end.error.is_empty() {
         let log = part(&dir.join("err.txt"), true, 4096);
@@ -229,6 +252,31 @@ fn part(path: &Path, end: bool, max: u64) -> String {
     String::from_utf8_lossy(&read().unwrap_or_default()).into()
 }
 
+/// Codex names no limits while it works, so ask for them: when an active goal uses it, and at once
+/// after a run hit one. The answer takes seconds, so this has its own thread.
+pub fn watch_codex(store: &Store, hits: &Receiver<()>) {
+    let mut asked: Option<Instant> = None;
+    loop {
+        match hits.recv_timeout(Duration::from_secs(2)) {
+            // One answer covers every run that hit the limit by now.
+            Ok(()) => while hits.try_recv().is_ok() {},
+            Err(RecvTimeoutError::Disconnected) => return,
+            // An account that does not answer is asked as rarely as one that does.
+            Err(RecvTimeoutError::Timeout)
+                if asked.is_some_and(|t| t.elapsed() < Duration::from_secs(300))
+                    || !store.codex_due().unwrap_or(false) =>
+            {
+                continue;
+            }
+            Err(RecvTimeoutError::Timeout) => (),
+        }
+        asked = Some(Instant::now());
+        if let Err(e) = store.learn("Codex", "", &usage::codex_limits()) {
+            eprintln!("Codex limits: {e}")
+        }
+    }
+}
+
 /// The only coordinator: finishes runs that ended and starts tasks that are ready.
 pub struct Dispatcher {
     store: Arc<Store>,
@@ -239,9 +287,11 @@ pub struct Dispatcher {
     gone: HashMap<String, Instant>,
     /// The goal served last. The next free slot goes to the one after it.
     served: String,
+    /// Told when a Codex run hit a limit.
+    hits: Sender<()>,
 }
 impl Dispatcher {
-    pub fn new(store: Arc<Store>, data_dir: &Path, capacity: usize) -> Self {
+    pub fn new(store: Arc<Store>, data_dir: &Path, capacity: usize, hits: Sender<()>) -> Self {
         Self {
             store,
             runs: data_dir.join("runs"),
@@ -249,6 +299,7 @@ impl Dispatcher {
             children: vec![],
             gone: HashMap::new(),
             served: String::new(),
+            hits,
         }
     }
     pub fn work(mut self) {
@@ -276,7 +327,11 @@ impl Dispatcher {
             match self.ended(&r, found.as_ref()) {
                 Some(code) => {
                     let end = outcome(&self.runs.join(&r.run), code);
-                    self.store.finalize(&r.goal, r.n, &end)?
+                    self.store.finalize(&r.goal, r.n, &end)?;
+                    if r.codex && end.limited.is_some() {
+                        // Nobody listens when live checks are off.
+                        let _ = self.hits.send(());
+                    }
                 }
                 None => left += 1,
             }
@@ -363,6 +418,7 @@ mod tests {
                 ok,
                 session: id.clone(),
                 error: error.into(),
+                ..Default::default()
             };
             assert_eq!(outcome(&dir, code), want)
         };
@@ -398,6 +454,59 @@ mod tests {
         put("out.jsonl", &first);
         put("last.txt", "final");
         check(0, "final", true, "");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn outcome_finds_a_limit() {
+        let dir = std::env::temp_dir().join(format!("tyrant-run-{}", agents::random_id().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        let run = |agent: &str, code, lines: &[Value]| {
+            fs::write(dir.join("spec.json"), json!({"agent":agent}).to_string()).unwrap();
+            let log: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            fs::write(dir.join("out.jsonl"), log).unwrap();
+            outcome(&dir, code)
+        };
+        let event = |status: &str| {
+            json!({"type":"rate_limit_event","rate_limit_info":{"status":status,"resetsAt":50,
+            "rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":1,"resetsAt":50}}}})
+        };
+        let failed = |status: Value| json!({"type":"result","is_error":true,"api_error_status":status,"result":"Limit reached"});
+        let end = run("Claude Code", 1, &[event("rejected"), failed(json!(429))]);
+        assert_eq!(
+            (end.limited, end.error.as_str()),
+            (Some(50_000), "Limit reached")
+        );
+        assert_eq!((end.windows[0].left, end.windows.len()), (Some(0.), 1));
+        let limit = |code, lines: &[Value]| run("Claude Code", code, lines).limited;
+        assert_eq!(limit(1, &[event("rejected")]), Some(50_000));
+        assert_eq!(limit(1, &[event("allowed"), failed(json!(429))]), Some(0));
+        assert_eq!(
+            limit(
+                1,
+                &[event("rejected"), event("allowed"), failed(json!(500))]
+            ),
+            None
+        );
+        // A run that ended well or gave its own report did not end at the limit.
+        assert_eq!(
+            limit(
+                0,
+                &[event("rejected"), json!({"type":"result","result":"x"})]
+            ),
+            None
+        );
+        let report = "```tyrant\n{\"status\":\"failed\"}\n```";
+        let told = json!({"type":"result","is_error":true,"result":report});
+        assert_eq!(limit(1, &[event("rejected"), told]), None);
+        let turn = |m: &str| json!({"type":"turn.failed","error":{"message":m}});
+        let error = |m: &str| json!({"type":"error","message":m});
+        let limit = |code, lines: &[Value]| run("Codex", code, lines).limited;
+        assert_eq!(limit(1, &[turn("You've hit your Usage Limit.")]), Some(0));
+        assert_eq!(limit(1, &[error("Rate limit reached")]), Some(0));
+        // A limit that was waited out is not what ended the run.
+        let other = [error("Rate limit, retrying"), turn("No such model")];
+        assert_eq!(limit(1, &other), None);
+        assert_eq!(limit(0, &[error("rate limit, retrying")]), None);
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]

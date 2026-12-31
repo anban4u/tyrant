@@ -18,6 +18,7 @@ const HELP: &str = "Tyrant · local session dashboard
 
   tyrant [serve] [--port 4317] [--data-dir DIR] [--workspace DIR] [--read-only]
                 [--rex] [--peer SSH_ALIAS] [--no-live] [--max-agents 8]
+                [--reserve 10]
   tyrant claude-usage  Read a Claude status-line event on stdin and store just its limits
   tyrant check       Count local conversations without printing their contents
   tyrant snapshot    Write local session history to stdout for a trusted SSH peer
@@ -27,7 +28,8 @@ directory and its descendants (defaults to the current directory).
 --read-only disables agent control. Organization edits remain local.
 --rex enables the optional terminal picker. --peer may be repeated.
 --no-live disables querying CLI status. The history scan stays active.
---max-agents limits how many goal workers run at the same time (1 to 512).";
+--max-agents limits how many goal workers run at the same time (1 to 512).
+--reserve keeps that percentage of every account's limit for you (0 to 90).";
 fn main() -> Result<(), Error> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("Missing HOME")?);
     let mut dir = home.join(".tyrant");
@@ -38,6 +40,7 @@ fn main() -> Result<(), Error> {
     let mut live = true;
     let mut peers = vec![];
     let mut capacity: usize = 8;
+    let mut reserve: u8 = 10;
     let mut run = PathBuf::new();
     let mut mode = "serve";
     let mut args = std::env::args().skip(1);
@@ -53,6 +56,12 @@ fn main() -> Result<(), Error> {
                 capacity = args.next().ok_or("Missing agent limit")?.parse()?;
                 if !(1..=512).contains(&capacity) {
                     return Err("Use an agent limit from 1 to 512".into());
+                }
+            }
+            "--reserve" => {
+                reserve = args.next().ok_or("Missing reserve")?.parse()?;
+                if reserve > 90 {
+                    return Err("Use a reserve from 0 to 90 percent".into());
                 }
             }
             "--data-dir" => dir = PathBuf::from(args.next().ok_or("Expected data directory")?),
@@ -138,7 +147,7 @@ fn main() -> Result<(), Error> {
         library.peers.insert(peer.clone(), false);
     }
     let shared = Arc::new(RwLock::new(library));
-    let goals = Arc::new(goals::Store::open(&dir)?);
+    let goals = Arc::new(goals::Store::open(&dir, reserve)?);
     let server = Arc::new(tiny_http::Server::http(("127.0.0.1", port))?);
     let host = server
         .server_addr()
@@ -146,8 +155,13 @@ fn main() -> Result<(), Error> {
         .ok_or("Expected local address")?
         .to_string();
     if !read_only {
-        let dispatcher = worker::Dispatcher::new(goals.clone(), &dir, capacity);
+        let (hit, hits) = std::sync::mpsc::channel();
+        let dispatcher = worker::Dispatcher::new(goals.clone(), &dir, capacity, hit);
         thread::spawn(move || dispatcher.work());
+        if live {
+            let store = goals.clone();
+            thread::spawn(move || worker::watch_codex(&store, &hits));
+        }
     }
     let app = Arc::new(web::App {
         host: host.clone(),

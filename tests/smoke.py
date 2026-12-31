@@ -1,7 +1,9 @@
 """Offline end-to-end checks. Only fake agent executables are placed on PATH.
 
-  smoke.py               Run the checks
-  smoke.py COMMAND ...   Run a browser check against a server with fixtures
+  smoke.py               Run all parts of the checks side by side
+  smoke.py PART          Run one part (see PARTS at the end)
+  smoke.py COMMAND ...   Run a browser check at each width side by side, each against its own
+                         server with fixtures. The command gets the address and the width.
   smoke.py demo [PORT]   Serve a populated dashboard (default port 4318) until Ctrl-C
 """
 from contextlib import contextmanager
@@ -82,6 +84,11 @@ elif tool=='claude':
   sys.exit()
  prompt=sys.stdin.read()
  if 'coordinated by Tyrant' in prompt:
+  if '[fake:limit:claude]' in task(prompt)[0]:
+   end=int(time.time())+120
+   send(type='rate_limit_event',rate_limit_info=dict(status='rejected',resetsAt=end,rateLimitType='five_hour',unifiedWindows=dict(five_hour=dict(utilization=1,resetsAt=end,status='rejected'))))
+   send(type='result',is_error=True,api_error_status=429,result="You've hit your limit")
+   sys.exit(1)
   sid=args[args.index('--session-id')+1]
   assert args[:9]==['-p','--output-format','stream-json','--verbose','--permission-mode','acceptEdits' if WRITE in prompt else 'plan','--permission-prompts','none','--session-id'],args
   log=Path(os.environ.get('CLAUDE_CONFIG_DIR',Path.home()/'.claude'))/'projects/goals'/(sid+'.jsonl')
@@ -104,6 +111,9 @@ elif args[0]=='exec':
  prompt=sys.stdin.read()
  assert args==['exec','--json','--skip-git-repo-check','-s','workspace-write' if WRITE in prompt else 'read-only','-C',os.getcwd(),'-o',out,'-'],args
  send(type='thread.started',thread_id=str(uuid.uuid4()))
+ if '[fake:limit:codex]' in task(prompt)[0]:
+  send(type='turn.failed',error=dict(message="You've hit your usage limit."))
+  sys.exit(1)
  if '[fake:error]' in prompt:
   send(type='error',message='Reconnecting')
   send(type='turn.failed',error=dict(message=ERROR))
@@ -151,7 +161,8 @@ else:
 def fixtures(root):
     for name in ('codex','claude','rex','ssh'):
         path = root/name
-        path.write_text('#!'+sys.executable+'\n'+FAKE)
+        # Without site packages a fake agent starts faster.
+        path.write_text('#!'+sys.executable+' -IS\n'+FAKE)
         path.chmod(0o700)
     for id_,title,body in [(A,'Fix duplicate webhook delivery','I added a regression test. The word aubergine occurs only here.'),(B,'Review the offline cache','Two paths refresh stale data.')]:
         file=root/'.codex/sessions'/('rollout-'+id_+'.jsonl')
@@ -178,9 +189,19 @@ def start(root,*extra,live=False):
     global base,token
     env=dict(os.environ,HOME=str(root),CODEX_HOME=str(root/'.codex'),CLAUDE_CONFIG_DIR=str(root/'.claude'),PATH=str(root))
     proc=subprocess.Popen([str(BIN),'--port','0','--workspace',str(root/'workspace'),'--peer','studio','--rex',*([] if live else ['--no-live']),*extra],env=env,stdout=subprocess.PIPE,text=True)
-    base=proc.stdout.readline().strip().split()[-1].rstrip('/')
-    token=re.search('name="tyrant" content="([^"]+)"',urllib.request.urlopen(base,timeout=4).read().decode()).group(1)
+    try:
+        base=proc.stdout.readline().strip().split()[-1].rstrip('/')
+        token=re.search('name="tyrant" content="([^"]+)"',urllib.request.urlopen(base,timeout=4).read().decode()).group(1)
+    except BaseException:
+        stop(proc)
+        raise
     return proc
+
+@contextmanager
+def served(root,*extra,**options):
+    p=start(root,*extra,**options)
+    try:yield
+    finally:stop(p)
 
 def api(name,expected=200,**data):
     headers={'Origin':base,'X-Tyrant':token,'Content-Type':'application/json'}
@@ -232,7 +253,7 @@ def settle(id_,*want,seconds=30):
 def inbox(id_):
     return [i for i in api('overview')['inbox'] if i['goal']==id_]
 
-def scale():
+def thousand():
     """Start 20 goals of 50 tasks each. Returns their ids and a check that all tasks are done."""
     many={create(f'Scale {i}',*['default']*50,maxAgents=16) for i in range(20)}
     def finished():
@@ -243,28 +264,38 @@ def scale():
     finished.top=0
     return many,finished
 
-def board():
-    """Goals for the browser checks. Every width uses up its own set, so only the first is active."""
-    many,finished=scale()
-    sets={}
-    for width in (1360,768,390):
-        ids=dict(ask=create(f'Choose a region {width}','[fake:ask]'),
-            keys=create(f'Choose a second region {width}','[fake:ask]'),
-            plan=create(f'Plan a release {width}',plan=True,brief='[fake:plan]'),
-            failed=create(f'Repair the build {width}','[fake:fail]'),
-            finished=create(f'Tidy the docs {width}','one','two'))
-        for key,want in dict(ask=['asking'],keys=['asking'],plan=['done']+['proposed']*3,failed=['failed'],finished=['done']*2).items():
-            settle(ids[key],*want)
-        # A paused goal keeps a retried task waiting instead of failing it again.
-        goal(action='state',id=ids['failed'],state='paused')
-        if width!=1360:
-            for id_ in ids.values():goal(action='state',id=id_,state='done')
-        sets[width]=ids
+def edit(data,sql,rows=()):
+    """Change the database of a server that runs or not."""
+    db=sqlite3.connect(data/'tyrant.db',timeout=5)
+    with db:db.executemany(sql,rows)
+    db.close()
+def limit(data,agent,profile='',hold=0,reason='',**windows):
+    """Store what is known about an account: {name: (percentage left, hours until the reset)}."""
+    now=time.time()
+    rows=[dict(name=name.replace('_',' '),left=left,reset=int(now+hours*3600)) for name,(left,hours) in windows.items()]
+    edit(data,'INSERT OR REPLACE INTO accounts(agent,profile,windows,at,hold,reason) VALUES(?,?,?,?,?,?)',[(agent,profile,json.dumps(rows),int(now*1000),int((now+hold*3600)*1000) if hold else 0,reason)])
+
+def board(width,data):
+    """Goals for the browser check at one width."""
+    many,finished=thousand()
+    ids=dict(ask=create(f'Choose a region {width}','[fake:ask]'),
+        keys=create(f'Choose a second region {width}','[fake:ask]'),
+        plan=create(f'Plan a release {width}',plan=True,brief='[fake:plan]'),
+        failed=create(f'Repair the build {width}','[fake:fail]'),
+        finished=create(f'Tidy the docs {width}','one','two'))
+    for key,want in dict(ask=['asking'],keys=['asking'],plan=['done']+['proposed']*3,failed=['failed'],finished=['done']*2).items():
+        settle(ids[key],*want)
+    # A paused goal keeps a retried task waiting instead of failing it again.
+    goal(action='state',id=ids['failed'],state='paused')
     show=create('Show every state','plain','[fake:ask]','[fake:fail]','[fake:sleep:900]')
     goal(action='add-task',id=show,title='Wait for the region',brief='Needs the answer first.',after=[2])
     settle(show,'done','asking','failed','running','todo')
+    # Only the second Claude profile is at its limit, so nothing else waits for it.
+    second=api('sessions')['profiles'][1]
+    limit(data,'Claude Code',second,hold=2.2,reason="You've hit your limit",Weekly=(64,90),**{'5_hour':(0,2.2)})
+    waits=create(f'Compare the caches {width}','plain',runners=[dict(CLAUDE,profile=second)])
     until(finished,180)
-    return dict(sets=sets,show=show,scale=sorted(many))
+    return dict(ids=ids,show=show,waits=waits,scale=sorted(many))
 
 def stop(p):
     p.terminate()
@@ -289,183 +320,349 @@ def home():
         try:yield root
         finally:reap(root)
 
-def goals():
-    with home() as root:
-        data=root/'.tyrant'
-        p=start(root,'--max-agents','64')
+def usage(root):
+    """Hand Tyrant one Claude status-line event."""
+    payload=dict(session_id=A,rate_limits={'five_hour':{'used_percentage':38.5,'resets_at':1900777777}})
+    subprocess.run([str(BIN),'claude-usage','--data-dir',str(root/'.tyrant')],input=json.dumps(payload),text=True,check=True)
+
+def indexed():
+    wait(lambda:len(api('sessions')['sessions'])==6)
+
+def sessions(root,data):
+    """History, usage, interactive sessions, the picker, and the read-only and live modes."""
+    usage(root)
+    with served(root,live=True):
+        indexed()
+        local='Local:Codex:'+A
+        default='Local:Claude Code:'+A
+        other='Local:Claude Code:fixture-two'
+        rows={s['id']:s for s in api('sessions')['sessions']}
+        second=rows[other]['profile']
+        assert rows[default]['profile']=='' and second.endswith('.claude-second')
+        assert api('sessions')['profiles']==['',second]
+        kid=rows[default+':agent-one']
+        assert kid['child']==True and kid['parent']==A
+        assert rows[default]['parent']==''
+        used=api('details',id=local)
+        assert used['account']['windows'][0]['left']==75 and used['association']=='matched'
+        assert used['recorded']['windows'][0]['left']==28
+        assert api('details',id='Local:Codex:'+B)['association']=='different'
+        assert not api('details',id='studio:Codex:'+A)['account']['email']
+        assert api('details',id=default)['account']['email']=='default@example.com'
+        assert api('details',id=default)['recorded']['windows'][0]['left']==61.5
+        assert api('sessions',search='aubergine')['sessions'][0]['id']==local
+        assert not api('sessions',search='NEVER_RENDER')['sessions']
+        assert len(api('thread',id=local,limit=1)['messages'])==1
+        assert api('thread',id=local,before=1)['messages'][0]['role']=='user'
+        api('organize',id=local,org=dict(name='Friendly',labels=['urgent','Urgent','API'],group='Release',pinned=True))
+        action('queue',400,id='studio:Codex:'+A,native=A,prompt='remote')
+        action('queue',400,id=local,native=B,prompt='wrong')
+        req=str(uuid.uuid4())
+        action('queue',request=req,id=local,native=A,prompt='some\ntext')
+        action('queue',400,request=req,id=local,native=A,prompt='duplicate')
+        assert json.loads((root/'queued').read_text())==['queue','--thread',A,'--message','some\ntext']
+        action('start',400,cwd=str(root),agent='Codex',prompt='outside')
+        k=action('start',cwd='.',agent='Codex',prompt='try this')['id']
+        assert k=='Local:Codex:'+C
+        ver=state(k,'Running')['version']
+        wait(lambda:api('thread',id=k)['output']=='Live fixture')
+        action('steer',400,id=k,version=ver-1,prompt='stale')
+        action('steer',id=k,version=ver,prompt='current')
+        ver=state(k,'Needs you')['version']
+        v=api('overview')
+        item=v['inbox'][0]
+        assert v['inboxTotal']==1 and item.pop('at')>0
+        assert item==dict(kind='approval',session=k,title='try this',text='cargo test',cwd=str((root/'workspace').resolve()),version=ver)
+        action('accept',id=k,version=ver)
+        action('accept',400,id=k,version=ver)
+        assert not api('overview')['inbox']
+        action('send',id=k,version=state(k,'Ready')['version'],prompt='again')
+        action('interrupt',id=k,version=state(k,'Running')['version'])
+        state(k,'Ready')
+        action('start',400,cwd='.',agent='Claude Code',profile='/nonexistent',prompt='hey')
+        c=action('start',cwd='.',agent='Claude Code',prompt='hey')['id']
+        action('send',id=c,version=state(c,'Ready')['version'],prompt='next')
+        state(c,'Ready')
+        assert api('thread',id=c)['output']=='Claude fixture: next'
+        assert (root/'claude-env').read_text()==''
+        c=action('start',cwd='.',agent='Claude Code',profile=second,prompt='hey')['id']
+        assert state(c,'Ready')['profile']==second
+        assert (root/'claude-env').read_text()==second
+        pane=api('panes')[0]
+        assert 'Test screen' in api('preview',**pane)['screen']
+        pane['program']['pid']=25
+        api('preview',400,**pane)
+        held=create('Held','wait',runners=[CODEX])
+        settle(held,'done')
+        # A goal that uses Codex makes Tyrant ask for its limits.
+        until(lambda:[(a['usable'],[w['left'] for w in a['windows']]) for a in api('overview')['accounts'] if a['agent']=='Codex']==[(True,[75,40])])
+        goal(action='state',id=held,state='paused')
+        goal(action='add-task',id=held,title='Later',brief='')
+        goal(400,action='add-task',id=held,title='Later',brief='',after=[9])
+    edit(data,"UPDATE goals SET state='active' WHERE 1=?",[(1,)])
+    with served(root,'--read-only'):
+        indexed()
+        s=api('sessions',search='Friendly')['sessions'][0]
+        assert s['org']==dict(name='Friendly',group='Release',labels=['urgent','API'],pinned=True)
+        assert not s['queue']
+        action('queue',400,id=local,native=A,prompt='disabled')
+        goal(400,action='state',id=held,state='paused')
+        time.sleep(1.5)
+        assert states(held)==['done','todo'] and len(list((root/'.tyrant/runs').iterdir()))==1
+    with served(root,live=True):
+        indexed()
+        settle(held,'done','done')
+        assert api('details',id=default)['account']['email']=='default@example.com'
+        assert api('details',id=other)['account']['email']=='second@example.com'
+
+def basics(root,data):
+    """Validation, shared goals, questions and plans."""
+    with served(root,'--max-agents','64'):
+        # Validation, and one request ID works once.
+        ok=dict(action='create',title='x',cwd='.',runners=[CODEX])
+        for bad in [dict(title=''),dict(title='x'*161),dict(brief='x'*16001),dict(cwd=str(root)),dict(maxAgents=65),dict(runners=[]),dict(runners=[dict(CODEX,profile='p')]),dict(runners=[dict(CLAUDE,profile='/none')]),dict(runners=[dict(CODEX,model='--flag')]),dict(request='')]:
+            goal(400,**dict(ok,**bad))
+        assert api('goal',400,id='missing')['error']=='Unknown goal'
+        assert api('overview')==dict(goals=[],inbox=[],inboxTotal=0,running=0,capacity=64,revision=0,accounts=[],reserve=10)
+        req=str(uuid.uuid4())
+        g=goal(request=req,**ok)['id']
+        goal(400,request=req,**ok)
+        goal(action='state',id=g,state='done')
+        # Two agents share one goal.
+        before=api('overview')['revision']
+        at=int(time.time()*1000)-1
+        g=create('Trio','one','two','three')
+        settle(g,'done','done','done')
+        v=api('goal',id=g)
+        assert [t['result'] for t in v['tasks']]==[f'Finished: Trio {i}' for i in (1,2,3)]
+        assert sorted(n['text'] for n in v['notes'])==[f'note from Trio {i}' for i in (1,2,3)]
+        assert {t['runner']['agent'] for t in v['tasks']}=={'Codex','Claude Code'}
+        assert all(t['session'].startswith('Local:'+t['runner']['agent']+':') for t in v['tasks'])
+        v2=api('overview',since=at)
+        assert v2['revision']>before and v2['digest']==dict(done=3,failed=0,asked=0,finished=1)
+        row=next(x for x in v2['goals'] if x['id']==g)
+        assert row['finished'] and row['doneHour']==3 and 'digest' not in api('overview')
+        for t in v['tasks']:
+            if t['runner']['agent']=='Claude Code':
+                row=until(lambda:next((s for s in api('sessions')['sessions'] if s['id']==t['session']),None))
+                assert (row['goal'],row['task'])==(g,t['n'])
+        # A question waits for the human.
+        g=create('Ask','[fake:ask]')
+        settle(g,'asking')
+        goal(action='add-task',id=g,title='Deploy',brief='x'*900,after=[1])
+        item,=inbox(g)
+        assert item['waiting']==1 and [t['ready'] for t in tasks(g)]==[False,False]
+        assert len(tasks(g)[1]['brief'])<410 and len(api('task',id=g,n=2)['task']['brief'])==900
+        assert api('task',400,id=g,n=3)['error']=='Unknown task'
+        assert (item['kind'],item['text'],item['options'],item['task'])==('ask','Which region?',['eu','us'],1)
+        goal(400,action='answer',id=g,n=1,answer=' ')
+        goal(action='answer',id=g,n=1,answer='eu-west')
+        goal(400,action='retry',id=g,n=1)
+        settle(g,'done','done')
+        assert 'eu-west' in tasks(g)[0]['result'] and tasks(g)[0]['attempts']==0
+        # The inbox is capped, its total is not.
+        g=create('Crowd',*['[fake:ask]']*60,maxAgents=64)
+        settle(g,*['asking']*60)
+        v=api('overview')
+        assert len(v['inbox'])==50 and v['inboxTotal']>=60
+        for n in range(1,61):goal(action='cancel',id=g,n=n)
+        assert not inbox(g)
+        # A plan is approved, runs in order and finishes the goal.
+        g=create('Plan',plan=True,brief='[fake:plan]')
+        settle(g,'done','proposed','proposed','proposed')
+        item,=inbox(g)
+        assert (item['kind'],item['count'],item['text'])==('plan',3,'Step one; Step two; Step three')
+        goal(action='approve-plan',id=g)
+        settle(g,*['done']*4)
+        ids={(e['kind'],e['task']):e['id'] for e in api('goal',id=g)['events']}
+        assert ids['task.done',2]<ids['task.started',3]<ids['task.done',3]<ids['task.started',4]
+        assert [i['kind'] for i in inbox(g)]==['finished']
+        goal(action='state',id=g,state='done')
+        assert not inbox(g)
+
+def failures(root,data):
+    """Attempts that fail, their reasons and dependencies that are given up."""
+    with served(root,'--max-agents','64'):
+        # Three failures give up. A retry starts over.
+        g=create('Fail','[fake:fail]')
+        settle(g,'failed')
+        assert tasks(g)[0]['attempts']==3 and [i['kind'] for i in inbox(g)]==['failed']
+        # Transcripts of the earlier attempts belong to the goal too.
+        used=[json.loads((data/'runs'/f'{g}-1-{i}'/'spec.json').read_text()) for i in (1,2,3)]
+        used={'Local:Claude Code:'+s['session'] for s in used if s['agent']=='Claude Code'}
+        assert used and until(lambda:used<={s['id'] for s in api('sessions')['sessions'] if s.get('goal')==g})
+        goal(action='state',id=g,state='paused')
+        goal(action='retry',id=g,n=1)
+        assert (states(g),tasks(g)[0]['attempts'],inbox(g))==(['todo'],0,[])
+        # The reason a run failed reaches the human, from either agent.
+        g=create('Error','[fake:error]','[fake:error]')
+        settle(g,'failed','failed')
+        assert {i['text'] for i in inbox(g)}=={"The agent failed: The 'x' model is not supported"}
+        # A goal that is put away needs nothing, whatever its tasks say.
+        goal(action='state',id=g,state='done')
+        row=next(x for x in api('overview')['goals'] if x['id']==g)
+        assert not inbox(g) and row['needs']==0 and row['counts']['failed']==2
+        # A cancelled dependency does not hold up the next task.
+        g=create('Skip','[fake:ask]')
+        goal(action='add-task',id=g,title='Next',brief='',after=[1])
+        settle(g,'asking','todo')
+        goal(action='cancel',id=g,n=1)
+        settle(g,'cancelled','done')
+        assert '(cancelled)' in json.loads((data/'runs'/(g+'-2-1')/'spec.json').read_text())['prompt']
+
+def reviews(root,data):
+    """Work that another agent checks."""
+    with served(root,'--max-agents','64'):
+        # The other agent reviews. A rejected task is done again.
+        g=create('Review','plain',review=True)
+        settle(g,'done','done')
+        work,check=tasks(g)
+        assert check['kind']=='review' and check['target']==1
+        assert work['runner']['agent']!=check['runner']['agent']
+        g=create('Redo','[fake:reviewfail]',review=True)
+        settle(g,'done','done','done')
+        assert tasks(g)[0]['attempts']==1 and tasks(g)[0]['feedback']=='Add a test'
+        # A review that keeps failing lets the work through, so the goal can finish.
+        g=create('Crash','[fake:reviewcrash]',review=True)
+        settle(g,'done','cancelled')
+        assert [i['kind'] for i in inbox(g)]==['finished']
+        assert any(e['text'].endswith('accepted without review') for e in api('goal',id=g)['events'])
+        # Deciding about the work stops its review. Cancelling the review accepts the work.
+        for n,action_ in [(1,'accept'),(2,'cancel')]:
+            g=create('Decide','[fake:reviewsleep]',review=True)
+            settle(g,'checking','running')
+            goal(action=action_,id=g,n=n)
+            assert states(g)==['done','cancelled'] and [i['kind'] for i in inbox(g)]==['finished']
+            assert goal(400,action='retry',id=g,n=2)['error']=='This review is no longer needed.'
+            code=data/'runs'/(g+'-2-1')/'exit'
+            assert until(lambda:code.exists() and code.read_text())=='-1'
+
+def workers(root,data):
+    """Processes that are stopped, vanish or are mistaken for others."""
+    with served(root,'--max-agents','64'):
+        # Cancelling stops the worker's agent and ignores its result.
+        g=create('Cancel','[fake:slow]')
+        settle(g,'running')
+        goal(action='cancel',id=g,n=1)
+        code=data/'runs'/(g+'-1-1')/'exit'
+        assert until(lambda:code.exists() and code.read_text())=='-1'
+        assert states(g)==['cancelled']
+        # A worker that vanishes without a trace counts as a failed attempt.
+        g=create('Vanish','[fake:slow]')
+        pid=data/'runs'/(g+'-1-1')/'pid'
+        until(pid.exists)
+        os.killpg(os.getpgid(int(pid.read_text())),signal.SIGKILL)
+        settle(g,'done')
+        assert tasks(g)[0]['attempts']==1 and not (pid.parent/'exit').exists()
+        # A reused process id is neither mistaken for the worker nor signalled.
+        g=create('Reuse','[fake:slow]','[fake:slow]')
+        dirs=[data/'runs'/f'{g}-{n}-1' for n in (1,2)]
+        until(lambda:all((d/'pid').exists() for d in dirs))
+        other=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'])
         try:
-            # Validation, and one request ID works once.
-            ok=dict(action='create',title='x',cwd='.',runners=[CODEX])
-            for bad in [dict(title=''),dict(title='x'*161),dict(brief='x'*16001),dict(cwd=str(root)),dict(maxAgents=65),dict(runners=[]),dict(runners=[dict(CODEX,profile='p')]),dict(runners=[dict(CLAUDE,profile='/none')]),dict(runners=[dict(CODEX,model='--flag')]),dict(request='')]:
-                goal(400,**dict(ok,**bad))
-            assert api('goal',400,id='missing')['error']=='Unknown goal'
-            assert api('overview')==dict(goals=[],inbox=[],inboxTotal=0,running=0,capacity=64,revision=0)
-            req=str(uuid.uuid4())
-            g=goal(request=req,**ok)['id']
-            goal(400,request=req,**ok)
-            goal(action='state',id=g,state='done')
-            # 1. Two agents share one goal.
-            before=api('overview')['revision']
-            at=int(time.time()*1000)-1
-            g=create('Trio','one','two','three')
-            settle(g,'done','done','done')
-            v=api('goal',id=g)
-            assert [t['result'] for t in v['tasks']]==[f'Finished: Trio {i}' for i in (1,2,3)]
-            assert sorted(n['text'] for n in v['notes'])==[f'note from Trio {i}' for i in (1,2,3)]
-            assert {t['runner']['agent'] for t in v['tasks']}=={'Codex','Claude Code'}
-            assert all(t['session'].startswith('Local:'+t['runner']['agent']+':') for t in v['tasks'])
-            v2=api('overview',since=at)
-            assert v2['revision']>before and v2['digest']==dict(done=3,failed=0,asked=0,finished=1)
-            row=next(x for x in v2['goals'] if x['id']==g)
-            assert row['finished'] and row['doneHour']==3 and 'digest' not in api('overview')
-            for t in v['tasks']:
-                if t['runner']['agent']=='Claude Code':
-                    row=until(lambda:next((s for s in api('sessions')['sessions'] if s['id']==t['session']),None))
-                    assert (row['goal'],row['task'])==(g,t['n'])
-            # 2. A question waits for the human.
-            g=create('Ask','[fake:ask]')
-            settle(g,'asking')
-            goal(action='add-task',id=g,title='Deploy',brief='x'*900,after=[1])
-            item,=inbox(g)
-            assert item['waiting']==1 and [t['ready'] for t in tasks(g)]==[False,False]
-            assert len(tasks(g)[1]['brief'])<410 and len(api('task',id=g,n=2)['task']['brief'])==900
-            assert api('task',400,id=g,n=3)['error']=='Unknown task'
-            assert (item['kind'],item['text'],item['options'],item['task'])==('ask','Which region?',['eu','us'],1)
-            goal(400,action='answer',id=g,n=1,answer=' ')
-            goal(action='answer',id=g,n=1,answer='eu-west')
-            goal(400,action='retry',id=g,n=1)
-            settle(g,'done','done')
-            assert 'eu-west' in tasks(g)[0]['result'] and tasks(g)[0]['attempts']==0
-            # The inbox is capped, its total is not.
-            g=create('Crowd',*['[fake:ask]']*60,maxAgents=64)
-            settle(g,*['asking']*60)
-            v=api('overview')
-            assert len(v['inbox'])==50 and v['inboxTotal']>=60
-            for n in range(1,61):goal(action='cancel',id=g,n=n)
-            assert not inbox(g)
-            # 3. Three failures give up. A retry starts over.
-            g=create('Fail','[fake:fail]')
-            settle(g,'failed')
-            assert tasks(g)[0]['attempts']==3 and [i['kind'] for i in inbox(g)]==['failed']
-            # Transcripts of the earlier attempts belong to the goal too.
-            used=[json.loads((data/'runs'/f'{g}-1-{i}'/'spec.json').read_text()) for i in (1,2,3)]
-            used={'Local:Claude Code:'+s['session'] for s in used if s['agent']=='Claude Code'}
-            assert used and until(lambda:used<={s['id'] for s in api('sessions')['sessions'] if s.get('goal')==g})
-            goal(action='state',id=g,state='paused')
-            goal(action='retry',id=g,n=1)
-            assert (states(g),tasks(g)[0]['attempts'],inbox(g))==(['todo'],0,[])
-            # The reason a run failed reaches the human, from either agent.
-            g=create('Error','[fake:error]','[fake:error]')
-            settle(g,'failed','failed')
-            assert {i['text'] for i in inbox(g)}=={"The agent failed: The 'x' model is not supported"}
-            # A goal that is put away needs nothing, whatever its tasks say.
-            goal(action='state',id=g,state='done')
-            row=next(x for x in api('overview')['goals'] if x['id']==g)
-            assert not inbox(g) and row['needs']==0 and row['counts']['failed']==2
-            # A cancelled dependency does not hold up the next task.
-            g=create('Skip','[fake:ask]')
-            goal(action='add-task',id=g,title='Next',brief='',after=[1])
-            settle(g,'asking','todo')
+            for d in dirs:
+                os.killpg(int((d/'wpid').read_text()),signal.SIGKILL)
+                for name in ('wpid','pid'):(d/name).write_text(str(other.pid))
             goal(action='cancel',id=g,n=1)
             settle(g,'cancelled','done')
-            assert '(cancelled)' in json.loads((data/'runs'/(g+'-2-1')/'spec.json').read_text())['prompt']
-            # 4. A plan is approved, runs in order and finishes the goal.
-            g=create('Plan',plan=True,brief='[fake:plan]')
-            settle(g,'done','proposed','proposed','proposed')
-            item,=inbox(g)
-            assert (item['kind'],item['count'],item['text'])==('plan',3,'Step one; Step two; Step three')
-            goal(action='approve-plan',id=g)
+            assert tasks(g)[1]['attempts']==1 and other.poll() is None
+        finally:
+            other.kill()
+            other.wait()
+        g=create('Settings','plain')
+        settle(g,'done')
+        # Settings change between tasks. Write access reaches both agents.
+        goal(action='update',id=g,title='Renamed',write=True,maxAgents=1)
+        for _ in range(2):goal(action='add-task',id=g,title='Edit',brief='',after=[1])
+        settle(g,'done','done','done')
+        v=api('goal',id=g)['goal']
+        assert (v['title'],v['write'],v['maxAgents'],v['brief'],len(v['runners']))==('Renamed',True,1,'Test goal',2)
+        assert {t['runner']['agent'] for t in tasks(g)[1:]}=={'Codex','Claude Code'}
+
+def restart(root,data):
+    """Workers outlive the server."""
+    with served(root,'--max-agents','64'):
+        g=create('Restart',*['[fake:slow]']*4,maxAgents=2)
+        # Stop only once the launched agents exist: a task is saved as running just before its launch.
+        until(lambda:'running' in states(g) and all((data/'runs'/f'{g}-{t["n"]}-1'/'pid').exists() for t in tasks(g) if t['state']=='running'))
+        assert 'done' not in states(g)
+    with served(root,'--max-agents','64'):
+        settle(g,*['done']*4)
+        assert all(t['attempts']==0 for t in tasks(g))
+
+def limits(root,data):
+    """Accounts at their usage limit, and answers that later tasks know."""
+    def account(agent):
+        return next(a for a in api('overview')['accounts'] if a['agent']==agent)
+    def summary(id_):
+        return next(g for g in api('overview')['goals'] if g['id']==id_)
+    def prompt(id_,n):
+        return json.loads((data/'runs'/f'{id_}-{n}-1'/'spec.json').read_text())['prompt']
+    def count(id_,kind):
+        return sum(e['kind']==kind for e in api('goal',id=id_)['events'])
+    with served(root,'--max-agents','64'):
+        # A goal without another account waits, and asks nobody.
+        g=create('Alone','[fake:limit:claude]',runners=[CLAUDE])
+        until(lambda:summary(g)['waitingUntil'])
+        now=time.time()*1000
+        a=account('Claude Code')
+        assert now+60000<summary(g)['waitingUntil']==api('goal',id=g)['goal']['waitingUntil']==a['hold']<=now+120000
+        assert not a['usable'] and a['windows'][0]['left']==0 and a['reason']=="You've hit your limit"
+        t,=tasks(g)
+        assert (t['state'],t['attempts'])==('todo',0) and 'usage limit' in t['feedback'] and not api('overview')['inbox']
+        time.sleep(1.2)
+        assert count(g,'task.started')==1
+        # The human can try again at any time.
+        goal(action='resume-account',agent='Claude Code',profile='')
+        goal(400,action='resume-account',agent='Claude Code',profile='/none')
+        until(lambda:count(g,'task.limited')==2)
+        assert count(g,'task.started')==2 and tasks(g)[0]['attempts']==0
+        goal(action='cancel',id=g,n=1)
+        goal(action='resume-account',agent='Claude Code',profile='')
+        # Work moves to the account that has room, whichever that is.
+        for name,full,other in [('claude','Claude Code','Codex'),('codex','Codex','Claude Code')]:
+            g=create('Shared '+name,*[f'[fake:limit:{name}]']*4)
             settle(g,*['done']*4)
-            ids={(e['kind'],e['task']):e['id'] for e in api('goal',id=g)['events']}
-            assert ids['task.done',2]<ids['task.started',3]<ids['task.done',3]<ids['task.started',4]
-            assert [i['kind'] for i in inbox(g)]==['finished']
-            goal(action='state',id=g,state='done')
-            assert not inbox(g)
-            # 5. The other agent reviews. A rejected task is done again.
-            g=create('Review','plain',review=True)
-            settle(g,'done','done')
-            work,check=tasks(g)
-            assert check['kind']=='review' and check['target']==1
-            assert work['runner']['agent']!=check['runner']['agent']
-            g=create('Redo','[fake:reviewfail]',review=True)
-            settle(g,'done','done','done')
-            assert tasks(g)[0]['attempts']==1 and tasks(g)[0]['feedback']=='Add a test'
-            # A review that keeps failing lets the work through, so the goal can finish.
-            g=create('Crash','[fake:reviewcrash]',review=True)
-            settle(g,'done','cancelled')
-            assert [i['kind'] for i in inbox(g)]==['finished']
-            assert any(e['text'].endswith('accepted without review') for e in api('goal',id=g)['events'])
-            # Deciding about the work stops its review. Cancelling the review accepts the work.
-            for n,action_ in [(1,'accept'),(2,'cancel')]:
-                g=create('Decide','[fake:reviewsleep]',review=True)
-                settle(g,'checking','running')
-                goal(action=action_,id=g,n=n)
-                assert states(g)==['done','cancelled'] and [i['kind'] for i in inbox(g)]==['finished']
-                assert goal(400,action='retry',id=g,n=2)['error']=='This review is no longer needed.'
-                code=data/'runs'/(g+'-2-1')/'exit'
-                assert until(lambda:code.exists() and code.read_text())=='-1'
-            # Cancelling stops the worker's agent and ignores its result.
-            g=create('Cancel','[fake:slow]')
-            settle(g,'running')
-            goal(action='cancel',id=g,n=1)
-            code=data/'runs'/(g+'-1-1')/'exit'
-            assert until(lambda:code.exists() and code.read_text())=='-1'
-            assert states(g)==['cancelled']
-            # A worker that vanishes without a trace counts as a failed attempt.
-            g=create('Vanish','[fake:slow]')
-            pid=data/'runs'/(g+'-1-1')/'pid'
-            until(pid.exists)
-            os.killpg(os.getpgid(int(pid.read_text())),signal.SIGKILL)
-            settle(g,'done')
-            assert tasks(g)[0]['attempts']==1 and not (pid.parent/'exit').exists()
-            # A reused process id is neither mistaken for the worker nor signalled.
-            g=create('Reuse','[fake:slow]','[fake:slow]')
-            dirs=[data/'runs'/f'{g}-{n}-1' for n in (1,2)]
-            until(lambda:all((d/'pid').exists() for d in dirs))
-            other=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'])
-            try:
-                for d in dirs:
-                    os.killpg(int((d/'wpid').read_text()),signal.SIGKILL)
-                    for name in ('wpid','pid'):(d/name).write_text(str(other.pid))
-                goal(action='cancel',id=g,n=1)
-                settle(g,'cancelled','done')
-                assert tasks(g)[1]['attempts']==1 and other.poll() is None
-            finally:
-                other.kill()
-                other.wait()
-            g=create('Settings','plain')
-            settle(g,'done')
-            # Settings change between tasks. Write access reaches both agents.
-            goal(action='update',id=g,title='Renamed',write=True,maxAgents=1)
-            for _ in range(2):goal(action='add-task',id=g,title='Edit',brief='',after=[1])
-            settle(g,'done','done','done')
-            v=api('goal',id=g)['goal']
-            assert (v['title'],v['write'],v['maxAgents'],v['brief'],len(v['runners']))==('Renamed',True,1,'Test goal',2)
-            assert {t['runner']['agent'] for t in tasks(g)[1:]}=={'Codex','Claude Code'}
-            # 7. Workers outlive the server.
-            g=create('Restart',*['[fake:slow]']*4,maxAgents=2)
-            # Stop only once the launched agents exist: a task is saved as running just before its launch.
-            until(lambda:'running' in states(g) and all((data/'runs'/f'{g}-{t["n"]}-1'/'pid').exists() for t in tasks(g) if t['state']=='running'))
-            assert 'done' not in states(g)
-        finally:stop(p)
-        p=start(root,'--max-agents','64')
-        try:
-            settle(g,*['done']*4)
-            assert all(t['attempts']==0 for t in tasks(g))
-            for row in api('overview')['goals']:goal(action='state',id=row['id'],state='done')
-            # 8. A thousand tasks.
-            begin=time.monotonic()
-            many,finished=scale()
-            until(finished,180)
-            took=time.monotonic()-begin
-            at=time.monotonic()
-            v=api('overview')
-            ms=(time.monotonic()-at)*1000
-            rows=[g for g in v['goals'] if g['id'] in many]
-            assert len(rows)==20 and all(g['total']==50 and g['counts']['done']==50 and sum(g['counts'].values())==50 for g in rows)
-            assert ms<300,ms
-            print(f'Goals: 1,000 tasks in {took:.1f} s, up to {finished.top} at once, overview in {ms:.1f} ms')
-        finally:stop(p)
+            assert {(t['runner']['agent'],t['attempts']) for t in tasks(g)}=={(other,0)}
+            assert account(full)['hold']>time.time()*1000 and account(other)['usable'] and count(g,'task.limited')>0
+            goal(action='resume-account',agent=full,profile='')
+        # Without live checks nobody asks Codex.
+        assert account('Codex')['windows']==[]
+        # An answer is known to every later task of the goal.
+        g=create('Decide','[fake:ask]')
+        goal(action='add-task',id=g,title='Later',brief='',after=[1])
+        settle(g,'asking','todo')
+        goal(action='answer',id=g,n=1,answer='eu-west')
+        settle(g,'done','done')
+        line='Decision: Which region? → eu-west'
+        assert dict(api('goal',id=g)['notes'][0],at=0)==dict(at=0,task=1,text=line)
+        assert '\n- '+line+'\n' in prompt(g,2)
+    # The human's share of an account is left alone.
+    for agent in ('Codex','Claude Code'):limit(data,agent,Weekly=(40 if agent=='Codex' else 60,24))
+    with served(root,'--reserve','50'):
+        assert api('overview')['reserve']==50 and not account('Codex')['usable']
+        g=create('Reserve',*['plain']*4)
+        settle(g,*['done']*4)
+        assert {t['runner']['agent'] for t in tasks(g)}=={'Claude Code'}
+        g=create('Reserved','plain',runners=[CODEX])
+        assert until(lambda:summary(g)['waitingUntil'])>time.time()*1000+23*3600000
+        time.sleep(1.2)
+        assert states(g)==['todo'] and not list((data/'runs').glob(g+'*'))
+
+def scale(root,data):
+    """A thousand tasks, 64 at once."""
+    with served(root,'--max-agents','64'):
+        begin=time.monotonic()
+        many,finished=thousand()
+        until(finished,180)
+        took=time.monotonic()-begin
+        at=time.monotonic()
+        v=api('overview')
+        ms=(time.monotonic()-at)*1000
+        rows=[g for g in v['goals'] if g['id'] in many]
+        assert len(rows)==20 and all(g['total']==50 and g['counts']['done']==50 and sum(g['counts'].values())==50 for g in rows)
+        assert ms<300,ms
+        print(f'Goals: 1,000 tasks in {took:.1f} s, up to {finished.top} at once, overview in {ms:.1f} ms')
 
 def demo(port):
     """Seed goals in every state, then serve until stopped. Nothing here is checked."""
@@ -542,6 +739,11 @@ def demo(port):
             jobs=[job(f'Port the {k} tests of {m}',f'Ported {rng.randint(4,38)} {k} tests of {m}. All pass, {rng.uniform(.4,9):.1f} s in parallel.',f'Move the {k} tests of the {m} module to the parallel runner. Remove shared state.',sleep=0 if i<236 else rng.randint(120,3600)) for i,(m,k) in enumerate((m,k) for m in parts for k in kinds)]
             g=add('Move the test suite to the parallel runner','The suite takes 26 minutes because tests share state. Port every module so its tests run in parallel.',jobs,maxAgents=40)
             reach(g,lambda s:s.count('done')>=236)
+            # One account with room, one at the reserve and one at its limit.
+            data=root/'.tyrant'
+            limit(data,'Claude Code',Weekly=(71,100),**{'5_hour':(58,3.1)})
+            limit(data,'Claude Code',api('sessions')['profiles'][1],Weekly=(9,52),**{'5_hour':(83,4.2)})
+            limit(data,'Codex',hold=2.2,reason="You've hit your usage limit.",Weekly=(34,75),**{'5_hour':(0,2.2)})
             # An interactive session that waits for permission.
             k=action('start',cwd='.',agent='Codex',prompt='Check that the project still builds')['id']
             action('steer',id=k,version=state(k,'Running')['version'],prompt='Run the tests as well')
@@ -550,105 +752,54 @@ def demo(port):
         except KeyboardInterrupt:pass
         finally:stop(p)
 
-def main():
-    if sys.argv[1:2]==['demo']:return demo(int((sys.argv[2:] or [4318])[0]))
+def browser(width,*command):
     with home() as root:
-        payload=dict(session_id=A,rate_limits={'five_hour':{'used_percentage':38.5,'resets_at':1900777777}})
-        subprocess.run([str(BIN),'claude-usage','--data-dir',str(root/'.tyrant')],input=json.dumps(payload),text=True,check=True)
-        browser=len(sys.argv)>1
-        p=start(root,*(['--max-agents','64'] if browser else []),live=True)
-        try:
-            wait(lambda:len(api('sessions')['sessions'])==6)
-            if browser:
-                subprocess.run([*sys.argv[1:],base],check=True,env=dict(os.environ,TYRANT_GOALS=json.dumps(board())))
-                return
-            local='Local:Codex:'+A
-            default='Local:Claude Code:'+A
-            other='Local:Claude Code:fixture-two'
-            rows={s['id']:s for s in api('sessions')['sessions']}
-            second=rows[other]['profile']
-            assert rows[default]['profile']=='' and second.endswith('.claude-second')
-            assert api('sessions')['profiles']==['',second]
-            kid=rows[default+':agent-one']
-            assert kid['child']==True and kid['parent']==A
-            assert rows[default]['parent']==''
-            usage=api('details',id=local)
-            assert usage['account']['windows'][0]['left']==75 and usage['association']=='matched'
-            assert usage['recorded']['windows'][0]['left']==28
-            assert api('details',id='Local:Codex:'+B)['association']=='different'
-            assert not api('details',id='studio:Codex:'+A)['account']['email']
-            assert api('details',id=default)['account']['email']=='default@example.com'
-            assert api('details',id=default)['recorded']['windows'][0]['left']==61.5
-            assert api('sessions',search='aubergine')['sessions'][0]['id']==local
-            assert not api('sessions',search='NEVER_RENDER')['sessions']
-            assert len(api('thread',id=local,limit=1)['messages'])==1
-            assert api('thread',id=local,before=1)['messages'][0]['role']=='user'
-            api('organize',id=local,org=dict(name='Friendly',labels=['urgent','Urgent','API'],group='Release',pinned=True))
-            action('queue',400,id='studio:Codex:'+A,native=A,prompt='remote')
-            action('queue',400,id=local,native=B,prompt='wrong')
-            req=str(uuid.uuid4())
-            action('queue',request=req,id=local,native=A,prompt='some\ntext')
-            action('queue',400,request=req,id=local,native=A,prompt='duplicate')
-            assert json.loads((root/'queued').read_text())==['queue','--thread',A,'--message','some\ntext']
-            action('start',400,cwd=str(root),agent='Codex',prompt='outside')
-            k=action('start',cwd='.',agent='Codex',prompt='try this')['id']
-            assert k=='Local:Codex:'+C
-            ver=state(k,'Running')['version']
-            wait(lambda:api('thread',id=k)['output']=='Live fixture')
-            action('steer',400,id=k,version=ver-1,prompt='stale')
-            action('steer',id=k,version=ver,prompt='current')
-            ver=state(k,'Needs you')['version']
-            v=api('overview')
-            item=v['inbox'][0]
-            assert v['inboxTotal']==1 and item.pop('at')>0
-            assert item==dict(kind='approval',session=k,title='try this',text='cargo test',cwd=str((root/'workspace').resolve()),version=ver)
-            action('accept',id=k,version=ver)
-            action('accept',400,id=k,version=ver)
-            assert not api('overview')['inbox']
-            action('send',id=k,version=state(k,'Ready')['version'],prompt='again')
-            action('interrupt',id=k,version=state(k,'Running')['version'])
-            state(k,'Ready')
-            action('start',400,cwd='.',agent='Claude Code',profile='/nonexistent',prompt='hey')
-            c=action('start',cwd='.',agent='Claude Code',prompt='hey')['id']
-            action('send',id=c,version=state(c,'Ready')['version'],prompt='next')
-            state(c,'Ready')
-            assert api('thread',id=c)['output']=='Claude fixture: next'
-            assert (root/'claude-env').read_text()==''
-            c=action('start',cwd='.',agent='Claude Code',profile=second,prompt='hey')['id']
-            assert state(c,'Ready')['profile']==second
-            assert (root/'claude-env').read_text()==second
-            pane=api('panes')[0]
-            assert 'Test screen' in api('preview',**pane)['screen']
-            pane['program']['pid']=25
-            api('preview',400,**pane)
-            held=create('Held','wait',runners=[CODEX])
-            settle(held,'done')
-            goal(action='state',id=held,state='paused')
-            goal(action='add-task',id=held,title='Later',brief='')
-            goal(400,action='add-task',id=held,title='Later',brief='',after=[9])
-        finally:stop(p)
-        db=sqlite3.connect(root/'.tyrant/tyrant.db')
-        with db:db.execute("UPDATE goals SET state='active'")
-        db.close()
-        p=start(root,'--read-only')
-        try:
-            wait(lambda:len(api('sessions')['sessions'])==6)
-            s=api('sessions',search='Friendly')['sessions'][0]
-            assert s['org']==dict(name='Friendly',group='Release',labels=['urgent','API'],pinned=True)
-            assert not s['queue']
-            action('queue',400,id=local,native=A,prompt='disabled')
-            goal(400,action='state',id=held,state='paused')
-            time.sleep(1.5)
-            assert states(held)==['done','todo'] and len(list((root/'.tyrant/runs').iterdir()))==1
-        finally:stop(p)
-        p=start(root,live=True)
-        try:
-            wait(lambda:len(api('sessions')['sessions'])==6)
-            settle(held,'done','done')
-            assert api('details',id=default)['account']['email']=='default@example.com'
-            assert api('details',id=other)['account']['email']=='second@example.com'
-        finally:stop(p)
-    goals()
-    print('Tyrant smoke checks passed')
+        usage(root)
+        with served(root,'--max-agents','64',live=True):
+            indexed()
+            seeds=json.dumps(board(width,root/'.tyrant'))
+            p=subprocess.Popen([*command,base,width],env=dict(os.environ,TYRANT_GOALS=seeds))
+            try:
+                if p.wait():sys.exit(1)
+            finally:stop(p)
+
+def together(jobs):
+    """Run this script once per {name: arguments}, all at the same time."""
+    begin=time.monotonic()
+    running,failed={},[]
+    try:
+        for name,args in jobs.items():
+            log=tempfile.TemporaryFile('w+')
+            running[name]=subprocess.Popen([sys.executable,__file__,*args],stdout=log,stderr=subprocess.STDOUT,start_new_session=True),log
+        while running:
+            for name,(p,log) in list(running.items()):
+                if p.poll() is None:continue
+                del running[name]
+                if p.returncode:failed.append(name)
+                log.seek(0)
+                print(f'{name}: {"FAILED" if p.returncode else "passed"} after {time.monotonic()-begin:.1f} s',*log.read().splitlines(),sep='\n  ',flush=True)
+            time.sleep(.05)
+    finally:
+        for p,_ in running.values():p.terminate()
+        for p,_ in running.values():p.wait()
+    if failed:sys.exit('Failed: '+', '.join(failed))
+
+def leave(*_):
+    """End through the cleanup code, which a second signal must not cut short."""
+    for s in (signal.SIGINT,signal.SIGTERM):signal.signal(s,signal.SIG_IGN)
+    sys.exit(1)
+
+PARTS=dict(sessions=sessions,basics=basics,failures=failures,reviews=reviews,workers=workers,restart=restart,limits=limits,scale=scale)
+def main():
+    args=sys.argv[1:]
+    if args[:1]==['demo']:return demo(int((args[1:] or [4318])[0]))
+    for s in (signal.SIGINT,signal.SIGTERM):signal.signal(s,leave)
+    if args[:1]==['browser']:browser(*args[1:])
+    elif args and args[0] in PARTS:
+        with home() as root:PARTS[args[0]](root,root/'.tyrant')
+    elif args:together({f'Width {w}':['browser',w,*args] for w in ('1360','768','390')})
+    else:
+        together({name:[name] for name in PARTS})
+        print('Tyrant smoke checks passed')
 
 if __name__=='__main__':main()

@@ -126,6 +126,17 @@ operator manages; sessions are detail underneath it.
   between goals, up to each goal's own limit and the global `--max-agents`.
   Runners (agent, Claude profile, model) are listed per goal. Work alternates
   between them and a retry moves to the next one.
+- **Accounts are budgets.** An account is an agent plus, for Claude Code, a
+  profile. Workers report Claude's limit windows as they run; Codex is asked
+  every five minutes while an active goal uses it. A worker starts only on an
+  account that is not on hold and has more than `--reserve` percent left in
+  every window. The one with the most room wins, and those within ten points of
+  it take turns. A run that ends at a limit returns its task to the queue
+  without counting the attempt and puts the account on hold until the reset. A
+  goal whose accounts are all closed waits; that is shown, never asked.
+- **Decisions are shared.** An answer from the human also becomes a note that
+  starts with "Decision:", which is kept in later prompts ahead of agents'
+  notes. Agents cannot write one.
 - **Cross-model review.** With review on, finished work goes to a review task
   that prefers a different agent than the one that did it. A failed verdict
   sends the task back with the reviewer's feedback.
@@ -187,15 +198,14 @@ Security Policy, no inline script or style, bodies capped at 64 KB.
 
 In rough order:
 
-1. **Quota-aware routing.** Send each task to the account and model with the
-   most remaining limit, and stop using an account that is nearly out.
+1. **Worktrees.** A separate Git worktree and branch per writing task, so
+   parallel workers in one repository cannot collide.
 2. **Remote workers.** The same `tyrant worker` on another machine, started
    through SSH, with the run directory as the durable record on that machine
    and the hub collecting results. No new port.
-3. **Worktrees.** A separate Git worktree and branch per writing task, so
-   parallel workers in one repository cannot collide.
-4. **Account overview.** One view of every account's remaining limits across
-   providers and profiles, and of agent slots per machine.
+3. **Fresher Claude limits.** Learn them from interactive sessions too, through
+   the status-line capture, not only from workers.
+4. **Slots per machine** next to the accounts on Command.
 5. **Notifications** when something lands in the inbox.
 6. **More agents** as workers: Gemini CLI and OpenCode in headless mode.
 7. **Durable interactive sessions.** A journal per managed session so a restart

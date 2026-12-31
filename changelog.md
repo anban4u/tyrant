@@ -4,6 +4,11 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2026-12-31
 
+- 18:29 Usage limits: tasks go to the account with the most limit left; an agent
+  that hits a limit no longer uses up an attempt; `--reserve` keeps 10% of every
+  account for the human; accounts are shown on Command.
+- 18:29 Answers to questions become shared notes for every later agent of the goal.
+- 18:29 Tests run in parallel parts: smoke 63 s to 17 s, browser 63 s to 36 s.
 - 17:58 Goals screens: Command (decision inbox and goal list, now the start page
   once there is a goal), the goal page with its task board, activity and shared
   notes, and dialogs for new goals, settings and tasks (`web/goals.js`). Keyboard
