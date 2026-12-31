@@ -5,6 +5,7 @@ edition = "2024"
 description = "One local dashboard for all your AI coding agents"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/anban4u/tyrant"
 
 [dependencies]
 rusqlite = "0.44.0"

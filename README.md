@@ -17,7 +17,7 @@ You need a recent stable [Rust](https://rustup.rs) (1.88 at minimum; developed
 on 1.101) and at least one of the agents above already used on this machine.
 
 ```sh
-git clone <this repository's URL> tyrant
+git clone https://github.com/anban4u/tyrant.git
 cd tyrant
 cargo build --release
 ./target/release/tyrant serve --workspace ~/code
