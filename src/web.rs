@@ -1,7 +1,7 @@
 use crate::{
     agents::{self, Jobs},
-    connect,
-    goals::{self, Decided, Edit, Goal, NewTask, Runner, Which},
+    connect, files,
+    goals::{self, Decided, Each, Edit, Goal, NewTask, Runner, View, Which},
     library::{self, Library, Organization, Session},
     tree::Stat,
 };
@@ -38,6 +38,10 @@ pub struct Changes {
     tip: String,
     stat: Stat,
 }
+
+/// How much one request may say. An action may bring thousands of items.
+const LEAST: u64 = 64 * 1024;
+const MOST: u64 = 12 * 1024 * 1024;
 
 fn respond(req: Request, status: u16, mime: &str, data: impl Into<Vec<u8>>) {
     let mut response = Response::from_data(data).with_status_code(status);
@@ -84,6 +88,23 @@ fn title(v: &Value) -> Result<String, String> {
 }
 fn brief(v: &Value) -> Result<String, String> {
     text(v, 0, 16000, "Use a brief of up to 16,000 characters")
+}
+fn rule(v: &Value) -> Result<String, String> {
+    text(v, 1, 500, "Enter a rule of 1–500 characters")
+}
+/// The instruction for each item.
+fn instruction(v: &Value) -> Result<String, String> {
+    text(
+        v,
+        1,
+        16000,
+        "Enter the task for each item, of up to 16,000 characters",
+    )
+}
+fn each(v: &Value) -> Result<Each, String> {
+    let items: Vec<String> =
+        serde_json::from_value(v["items"].clone()).map_err(|_| "Invalid items")?;
+    Each::new(&instruction(&v["task"])?, &items, flag(&v["tryFirst"])?).map_err(|e| e.to_string())
 }
 fn flag(v: &Value) -> Result<Option<bool>, String> {
     if v.is_null() || v.is_boolean() {
@@ -215,7 +236,12 @@ impl App {
             return respond(req, 403, "text/plain", "Access denied");
         }
         let mut buf = vec![];
-        if req.as_reader().take(65537).read_to_end(&mut buf).is_err() || buf.len() > 65536 {
+        let most = match req.url() {
+            "/api/goal-action" => MOST,
+            _ => LEAST,
+        };
+        let read = req.as_reader().take(most + 1).read_to_end(&mut buf);
+        if read.is_err() || buf.len() as u64 > most {
             return respond(req, 413, "text/plain", "Request too large");
         }
         let Ok(body) = serde_json::from_slice::<Value>(&buf) else {
@@ -354,18 +380,46 @@ impl App {
                 let found = self.folder(&b).ok().and_then(|f| crate::tree::probe(&f));
                 Ok(json!({"repository":found.is_some()}))
             }
+            // Items for a goal with a task for each of them.
+            "/api/files" => {
+                let pattern = text(
+                    &b["pattern"],
+                    1,
+                    500,
+                    "Enter a pattern, for example src/**/*.py",
+                )?;
+                let (files, more) = files::find(&self.folder(&b)?, &pattern);
+                Ok(json!({"files":files,"more":more}))
+            }
+            "/api/rules" => {
+                let rules = self.goals.rules().map_err(|e| e.to_string())?;
+                Ok(json!({"rules":rules}))
+            }
+            "/api/scores" => {
+                let days = b["days"].as_i64().unwrap_or(30).clamp(1, 3650);
+                let scores = self.goals.scores(days).map_err(|e| e.to_string())?;
+                Ok(json!({"scores":scores,"days":days}))
+            }
             "/api/folders" => Ok(json!({"folders":self.folders()?})),
             // What `tyrant goal` needs to know before it can ask for anything.
             "/api/settings" => {
                 Ok(json!({"root":self.root,"profiles":self.profiles,"readOnly":self.read_only}))
             }
             "/api/goal" => {
-                let mut v = self.goals.detail(id).map_err(|e| e.to_string())?;
+                let view = View {
+                    filter: string(&b, "filter"),
+                    state: string(&b, "state"),
+                    offset: b["offset"].as_i64().unwrap_or(0).max(0),
+                    n: b["n"].as_i64().unwrap_or(0),
+                };
+                let mut v = self.goals.board(id, &view).map_err(|e| e.to_string())?;
                 for t in v["tasks"].as_array_mut().into_iter().flatten() {
                     self.transcript(t);
                     self.silence(t)
                 }
-                if let Some(changes) = self.changes(id) {
+                if view.state.is_empty()
+                    && let Some(changes) = self.changes(id)
+                {
                     v["changes"] = changes
                 }
                 Ok(v)
@@ -529,6 +583,16 @@ impl App {
         }
         Ok(cwd)
     }
+    /// Where a rule holds. Empty is everywhere.
+    fn scope(&self, v: &Value) -> Result<String, String> {
+        match v.as_str().map(str::trim) {
+            None | Some("") => Ok(String::new()),
+            Some(cwd) => {
+                let folder = self.folder(&json!({"cwd":cwd}))?;
+                Ok(folder.to_string_lossy().into())
+            }
+        }
+    }
     /// Where the human worked lately inside the workspace, newest first.
     fn folders(&self) -> Result<Vec<PathBuf>, String> {
         let workers = self.goals.sessions().map_err(|e| e.to_string())?;
@@ -664,8 +728,10 @@ impl App {
                         .collect::<Result<_, _>>()?,
                 };
                 let plan = flag(&b["plan"])?.unwrap_or(false);
+                let each = Some(&b["each"]).filter(|v| !v.is_null()).map(each);
+                let each = each.transpose()?;
                 return store
-                    .create(&goal, e.isolate, plan, &tasks)
+                    .create_with(&goal, e.isolate, plan, &tasks, each.as_ref())
                     .map(|id| json!({"id":id}))
                     .map_err(|e| e.to_string());
             }
@@ -703,9 +769,12 @@ impl App {
                     Which::One(number()?)
                 };
                 let one = matches!(which, Which::One(_));
-                let mut out = store
-                    .decide(id, which, action, &answer)
-                    .map_err(|e| e.to_string())?;
+                let out = if action == "answer" && b["remember"] == true {
+                    store.answer(id, which, &answer, &self.root)
+                } else {
+                    store.decide(id, which, action, &answer)
+                };
+                let mut out = out.map_err(|e| e.to_string())?;
                 for run in out.runs.drain(..) {
                     crate::worker::stop(self.data_dir.join("runs").join(run))
                 }
@@ -729,6 +798,25 @@ impl App {
                 store.plan(id, ns.as_deref(), true)
             }
             "reject-plan" => store.plan(id, None, false),
+            "continue" => {
+                let task = Some(&b["task"]).filter(|v| !v.is_null()).map(instruction);
+                store.go_on(id, task.transpose()?.as_deref())
+            }
+            "stop-each" => store.stop_each(id),
+            "add-rule" => {
+                return store
+                    .add_rule(&rule(&b["text"])?, &self.scope(&b["folder"])?)
+                    .map(|n| json!({"rule":n}))
+                    .map_err(|e| e.to_string());
+            }
+            "update-rule" => {
+                let some = |key: &str| Some(&b[key]).filter(|v| !v.is_null());
+                let words = some("text").map(rule).transpose()?;
+                let folder = some("folder").map(|v| self.scope(v)).transpose()?;
+                let n = b["rule"].as_i64().ok_or("Unknown rule")?;
+                store.update_rule(n, words.as_deref(), folder.as_deref(), flag(&b["enabled"])?)
+            }
+            "remove-rule" => store.remove_rule(b["rule"].as_i64().ok_or("Unknown rule")?),
             "merge" => store.merge(id),
             "resume-account" => {
                 let [machine, agent, profile] =

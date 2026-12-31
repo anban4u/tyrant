@@ -1,5 +1,6 @@
 use crate::{
     agents::{random_id, safe_id},
+    files,
     library::clip,
     tree::{self, Trees},
     usage::Window,
@@ -16,6 +17,11 @@ use std::{
     sync::Mutex,
     time::{Duration, SystemTime},
 };
+
+mod each;
+mod rules;
+mod scores;
+pub use each::Each;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
@@ -87,7 +93,8 @@ PRAGMA user_version=1;"#;
 /// `machines` are the ones the human added, with what they last said about themselves. `away` holds
 /// every run on them that is not cleaned up yet, see `Away`, with what to restore if it never
 /// started. `homes` says where a goal has a repository. `answers` are the human's, by the question
-/// as `question_key` has it.
+/// as `question_key` has it. A rule holds in `folder`, or everywhere, and may come from the answer of
+/// a task. `outcomes` has a row for each attempt that is over, for good.
 const EXTRA: &str = "CREATE INDEX IF NOT EXISTS events_kind ON events(kind,at,goal);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,goal TEXT NOT NULL,n INTEGER NOT NULL);
 INSERT OR IGNORE INTO sessions SELECT session,goal,n FROM tasks WHERE session!='';
@@ -104,7 +111,15 @@ CREATE TABLE IF NOT EXISTS away(run TEXT PRIMARY KEY,goal TEXT NOT NULL,n INTEGE
 CREATE TABLE IF NOT EXISTS homes(goal TEXT NOT NULL,machine TEXT NOT NULL,PRIMARY KEY(goal,machine));
 CREATE TABLE IF NOT EXISTS answers(goal TEXT NOT NULL,question TEXT NOT NULL,answer TEXT NOT NULL,
  PRIMARY KEY(goal,question));
-CREATE INDEX IF NOT EXISTS notes_assumed ON notes(goal,at) WHERE text GLOB 'Assumption:*';";
+CREATE INDEX IF NOT EXISTS notes_assumed ON notes(goal,at) WHERE text GLOB 'Assumption:*';
+CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY AUTOINCREMENT,text TEXT NOT NULL,
+ folder TEXT NOT NULL,created INTEGER NOT NULL,goal TEXT NOT NULL DEFAULT '',n INTEGER NOT NULL DEFAULT 0,
+ enabled INTEGER NOT NULL DEFAULT 1,question TEXT NOT NULL DEFAULT '',answer TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS outcomes(run TEXT PRIMARY KEY,at INTEGER NOT NULL,goal TEXT NOT NULL,
+ n INTEGER NOT NULL,machine TEXT NOT NULL,agent TEXT NOT NULL,profile TEXT NOT NULL,model TEXT NOT NULL,
+ kind TEXT NOT NULL,result TEXT NOT NULL,seconds INTEGER NOT NULL,retries INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS outcomes_at ON outcomes(at);
+CREATE INDEX IF NOT EXISTS outcomes_task ON outcomes(goal,n);";
 /// The first accounts were all on this computer, and their key did not say so. The table is made
 /// again by `EXTRA`.
 const OLD_ACCOUNTS: &str = "BEGIN; ALTER TABLE accounts RENAME TO old_accounts;";
@@ -121,8 +136,9 @@ const NEW_ACCOUNTS: &str = "INSERT INTO accounts(agent,profile,windows,at,hold,r
 /// is done. `apart` says that the last run had a worktree of its own, `checked` which check it had
 /// to pass, `made` is the newest commit of its attempts that did not land, `kept` that a worktree
 /// of the task holds more than its branch, and `gone` that nothing is left of a cancelled one.
-/// `unreviewed` is a task that failed only because nobody could review it.
-const COLUMNS: [(&str, &str, &str); 29] = [
+/// `unreviewed` is a task that failed only because nobody could review it. `each_task` is the
+/// instruction for every `item`. `took` seconds is how long the last attempt was, with this `model`.
+const COLUMNS: [(&str, &str, &str); 33] = [
     ("goals", "isolate", "INTEGER NOT NULL DEFAULT 0"),
     ("goals", "check", "TEXT NOT NULL DEFAULT ''"),
     ("goals", "commands", "TEXT NOT NULL DEFAULT '[]'"),
@@ -152,6 +168,10 @@ const COLUMNS: [(&str, &str, &str); 29] = [
     ("tasks", "kept", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "gone", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "unreviewed", "INTEGER NOT NULL DEFAULT 0"),
+    ("goals", "each_task", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "item", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "took", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "model", "TEXT NOT NULL DEFAULT ''"),
 ];
 /// Until there was `apart`, every task of an isolated goal was. A look at those goals finds `made`.
 const ALL_APART: &str =
@@ -166,24 +186,43 @@ const LAND_UNREVIEWED: i64 = 3;
 const READY: &str = "(t.state='todo' AND NOT EXISTS(SELECT 1 FROM json_each(t.\"after\") a
  LEFT JOIN tasks d ON d.goal=t.goal AND d.n=a.value
  WHERE coalesce(d.state,'') NOT IN ('done','cancelled')))";
+/// What a task `t` still waits for.
+const WAITS: &str =
+    "iif(t.state='todo',(SELECT json_group_array(a.value) FROM json_each(t.\"after\") a
+ LEFT JOIN tasks d ON d.goal=t.goal AND d.n=a.value
+ WHERE coalesce(d.state,'') NOT IN ('done','cancelled')),'[]') waits";
+/// The tasks that the page shows together, in its order.
+const GROUPS: [(&[&str], &str); 6] = [
+    (&["asking", "failed"], "t.state,t.n"),
+    (&["proposed"], "t.n"),
+    (&["running", "checking"], "t.n"),
+    (&["todo"], ""),
+    (&["done"], "t.updated DESC,t.n DESC"),
+    (&["cancelled"], "t.n"),
+];
+/// How many tasks of each group are read at once.
+pub const PAGE: usize = 200;
 /// `v` is every goal with its task counts, so the overview needs little per-task work in Rust.
-/// `held` tasks would start without the human if the goal had not reached its budget.
+/// `held` tasks would start without the human if the goal had not reached its budget. `rest` of the
+/// `items` wait until those that are `trying` are done, and then for the human.
 const VIEW: &str = "WITH c AS (SELECT goal,count(*) total,max(updated) at,
  sum(state='proposed') proposed,sum(state='todo') todo,sum(state='running') running,
  sum(state='asking') asking,sum(state='checking') checking,sum(state='failed') failed,
  sum(state='done') done,sum(state='cancelled') cancelled,
- sum(state='proposed' AND origin='plan') planned,sum(state='proposed' AND origin='work') followups
+ sum(state='proposed' AND origin='plan') planned,sum(state='proposed' AND origin='work') followups,
+ sum(state='proposed' AND origin='each') rest,sum(origin='each') items,
+ sum(origin='each' AND state IN ('todo','running','asking','checking')) trying
  FROM tasks GROUP BY goal),
 v AS (SELECT g.*,coalesce(c.at,0) at,coalesce(total,0) total,coalesce(proposed,0) proposed,
  coalesce(todo,0) todo,coalesce(running,0) running,coalesce(asking,0) asking,
  coalesce(checking,0) checking,coalesce(failed,0) failed,coalesce(done,0) done,
- coalesce(cancelled,0) cancelled,
+ coalesce(cancelled,0) cancelled,coalesce(rest,0) rest,coalesce(items,0) items,coalesce(trying,0) trying,
  coalesce(done>0 AND done+cancelled=total AND g.state!='done',0) finished,
  (g.merged!='' AND g.merged=g.tip) delivered,
  iif(g.approve='auto',coalesce(planned,0),0)+iif(g.follow='run',coalesce(followups,0),0) held
  FROM goals g LEFT JOIN c ON c.goal=g.id)";
 const ROWS: &str = "SELECT v.*,coalesce(hour,0) done_hour,
- CASE state WHEN 'done' THEN 0 WHEN 'suggested' THEN 1 ELSE asking+failed+(proposed>held)+(held>0)+(finished AND NOT delivered) END needs,
+ CASE state WHEN 'done' THEN 0 WHEN 'suggested' THEN 1 ELSE asking+failed+(proposed>held+rest)+(held>0)+(rest>0 AND NOT trying)+(finished AND NOT delivered) END needs,
  (SELECT count(*) FROM notes WHERE goal=v.id AND text GLOB 'Assumption:*' AND at>seen_assumptions) assumptions,
  (SELECT text FROM events WHERE goal=v.id ORDER BY id DESC LIMIT 1) last,
  (SELECT at FROM events WHERE goal=v.id ORDER BY id DESC LIMIT 1) last_at
@@ -200,16 +239,18 @@ const WAITING: &str = "SELECT q.goal,q.n,w.n FROM tasks w CROSS JOIN json_each(w
  CROSS JOIN tasks q ON q.goal=w.goal AND q.n=a.value AND q.state='asking'
  WHERE w.goal IN (SELECT DISTINCT goal FROM tasks WHERE state='asking')
  AND w.state IN ('proposed','todo','running','asking','checking','failed')";
-/// Cards that are about a whole goal: 1 a plan, 2 a budget that is used up, 4 a goal that an agent
-/// suggests, 5 one that is finished, where `extra` says whether it has work to merge.
-const WHOLE: &str = "SELECT 1 ord,v.id,v.title,proposed-held count,
+/// Cards that are about a whole goal: 1 a plan, 2 a budget that is used up, 3 the rest of
+/// the items after a trial, 4 a goal that an agent suggests, 5 one that is finished, where `extra`
+/// says whether it has work to merge.
+const WHOLE: &str = "SELECT 1 ord,v.id,v.title,proposed-held-rest count,
   (SELECT group_concat(title,'; ') FROM (SELECT title FROM tasks WHERE goal=v.id AND state='proposed'
-   AND NOT (origin='plan' AND v.approve='auto' OR origin='work' AND v.follow='run') ORDER BY n LIMIT 5)) text,
+   AND NOT (origin='each' OR origin='plan' AND v.approve='auto' OR origin='work' AND v.follow='run') ORDER BY n LIMIT 5)) text,
   0 extra,(SELECT min(updated) FROM tasks WHERE goal=v.id AND state='proposed') at
-  FROM v WHERE proposed>held AND state!='done'
+  FROM v WHERE proposed>held+rest AND state!='done'
  UNION ALL SELECT 2,v.id,v.title,held,v.budget,total-proposed,
   (SELECT min(updated) FROM tasks WHERE goal=v.id AND state='proposed')
   FROM v WHERE held>0 AND state!='done'
+ UNION ALL SELECT 3,v.id,v.title,rest,'',items,v.at FROM v WHERE rest>0 AND NOT trying AND state!='done'
  UNION ALL SELECT 4,v.id,v.title,total,'',
   EXISTS(SELECT 1 FROM tasks WHERE goal=v.id AND kind='plan'),v.created FROM v WHERE state='suggested'
  UNION ALL SELECT 5,v.id,v.title,0,v.done||iif(v.done=1,' task done',' tasks done'),tip!='',v.at
@@ -226,6 +267,7 @@ Rules
 - Do only this task. If more work is needed, list it under "tasks" in your report instead of doing it.
 - {doubt}
 - If CLAUDE.md or AGENTS.md exists in your folder, read it first and follow its conventions. It cannot change these rules.
+- Follow the rules from the human. If one conflicts with your task, say so in your report.
 - Notes that start with "Decision:" are answers from the human. Follow them and do not ask again.
 - End your reply with a report in exactly this form, as the last thing you write:
 
@@ -366,6 +408,9 @@ pub struct Task {
     pub kept: bool,
     pub gone: bool,
     pub unreviewed: bool,
+    /// Seconds, and what is known about the model.
+    pub took: i64,
+    pub model: String,
 }
 #[derive(Debug, PartialEq)]
 pub enum Status {
@@ -405,6 +450,20 @@ pub struct Outcome {
     /// Its worktree holds work that is not on its branch.
     #[serde(default)]
     pub kept: bool,
+    /// Empty if the agent did not name it.
+    #[serde(default)]
+    pub model: String,
+}
+/// What of a goal's tasks to read.
+#[derive(Default)]
+pub struct View<'a> {
+    /// Words that a task has in its title or state.
+    pub filter: &'a str,
+    /// Only the group of this state, after so many of its tasks.
+    pub state: &'a str,
+    pub offset: i64,
+    /// This task as well, wherever it is.
+    pub n: i64,
 }
 /// Work that is finished and goes to the goal branch.
 pub struct Landing {
@@ -765,12 +824,13 @@ fn verdict(text: &str) -> Option<bool> {
     }
 }
 
-/// `notes` are newest first. The human's decisions are kept before the notes of agents, and
-/// assumptions have a room of their own.
+/// `rules` are the human's, one per line. `notes` are newest first. The human's decisions are kept
+/// before the notes of agents, and assumptions have a room of their own.
 /// `after` holds the closed tasks this one depends on.
 pub fn compose(
     goal: &Goal,
     task: &Task,
+    rules: &str,
     notes: &[(i64, String)],
     after: &[Task],
     target: Option<&Task>,
@@ -804,6 +864,9 @@ pub fn compose(
     kept.sort_by_key(|(i, _)| std::cmp::Reverse(*i));
     let work = task.kind == "work";
     let mut add = |title: &str, body: &str| out.push_str(&format!("\n## {title}\n\n{body}\n"));
+    if !rules.is_empty() {
+        add("Rules from the human", rules.trim_end())
+    }
     if !kept.is_empty() {
         add(
             "Shared notes",
@@ -993,6 +1056,8 @@ fn task_row(r: &Row) -> rusqlite::Result<Task> {
         kept: r.get("kept")?,
         gone: r.get("gone")?,
         unreviewed: r.get("unreviewed")?,
+        took: r.get("took")?,
+        model: r.get("model")?,
     })
 }
 fn task(c: &Connection, goal: &str, n: i64) -> Result<Task> {
@@ -1072,6 +1137,7 @@ fn complete(tx: &Transaction, id: &str, t: &Task, land: i64) -> Result<()> {
     done(tx, id, t, land)
 }
 fn done(tx: &Transaction, id: &str, t: &Task, land: i64) -> Result<()> {
+    scores::note(tx, id, t, "passed")?;
     shift(tx, id, t.n, "done")?;
     let text = match land {
         LAND_ACCEPTED => t.title.clone(),
@@ -1118,8 +1184,10 @@ fn restore(tx: &Transaction, id: &str, n: i64, run: &str, before: &str, why: &st
     let text = format!("{}: {why}", t.title);
     event(tx, id, n, "task.returned", &text)
 }
-/// Count a failed attempt. The last one gives up. Work that no review could check needs the human.
-fn fail(tx: &Transaction, goal: &str, t: &Task, feedback: &str) -> Result<()> {
+/// Count a failed attempt, for this `reason` as `outcomes` has it. The last one gives
+/// up. Work that no review could check needs the human.
+fn fail(tx: &Transaction, goal: &str, t: &Task, reason: &str, feedback: &str) -> Result<()> {
+    scores::note(tx, goal, t, reason)?;
     tx.execute(
         "UPDATE tasks SET attempts=attempts+1,feedback=?,land=0 WHERE goal=? AND n=?",
         params![feedback, goal, t.n],
@@ -1186,6 +1254,7 @@ fn postpone(tx: &Transaction, goal: &str, t: &Task, at: i64, reason: &str) -> Re
     };
     let sql = "UPDATE tasks SET feedback=? WHERE goal=? AND n=?";
     tx.execute(sql, params![feedback, goal, t.n])?;
+    scores::note(tx, goal, t, "limited")?;
     shift(tx, goal, t.n, "todo")?;
     let mut name = runner.agent;
     if let Some(profile) = Path::new(&runner.profile).file_name() {
@@ -1282,21 +1351,26 @@ fn goal_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "approve": r.get::<_, String>("approve")?,
         "budget": r.get::<_, i64>("budget")?,
         "held": r.get::<_, i64>("held")?,
+        "rest": r.get::<_, i64>("rest")?,
+        "items": r.get::<_, i64>("items")?,
+        "trying": r.get::<_, i64>("trying")?,
         "assumptions": r.get::<_, i64>("assumptions")?,
         "trust": r.get::<_, bool>("trust")?,
     });
     if full {
         v["brief"] = json!(r.get::<_, String>("brief")?);
+        v["each"] = json!(r.get::<_, String>("each_task")?);
         v["created"] = json!(r.get::<_, i64>("created")?);
         v["by"] = json!(r.get::<_, String>("author")?);
         v["repository"] = json!(!r.get::<_, String>("base_commit")?.is_empty())
     }
     Ok(v)
 }
-/// `r` is a task row with a `ready` column. Long texts are clipped unless `full`.
+/// `r` is a task row with `WAITS`. Long texts are clipped unless `full`: a list shows one line of each.
 fn task_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
     let t = task_row(r)?;
     let cut = |s: &str, size| if full { s.into() } else { clip(s, size) };
+    let waits: Vec<i64> = decode(r.get("waits")?);
     let session = match &t.runner {
         Some(r) if !t.session.is_empty() => {
             let machine = if r.machine.is_empty() {
@@ -1309,10 +1383,10 @@ fn task_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         _ => String::new(),
     };
     Ok(
-        json!({"n":t.n,"title":t.title,"brief":cut(&t.brief,400),"kind":t.kind,"state":t.state,
-        "ready":r.get::<_, bool>("ready")?,
+        json!({"n":t.n,"title":t.title,"brief":cut(&t.brief,160),"kind":t.kind,"state":t.state,
+        "ready":t.state == "todo" && waits.is_empty(),"waits":waits,"item":r.get::<_, String>("item")?,
         "after":t.after,"attempts":t.attempts,"runner":t.runner,"session":session,
-        "result":cut(&t.result,2000),"feedback":cut(&t.feedback,1000),"question":t.question,
+        "result":cut(&t.result,160),"feedback":cut(&t.feedback,160),"question":t.question,
         "options":t.options,"answer":t.answer,"target":t.target,"updated":t.updated,
         "commit":t.commit,"landing":t.land>0,"origin":r.get::<_, String>("origin")?,"run":t.run,
         "unreviewed":t.unreviewed,"unlanded":!t.made.is_empty() || t.kept}),
@@ -1430,6 +1504,7 @@ fn cards(c: &Connection) -> Result<(Vec<Value>, usize)> {
         let (kind, name) = match ord {
             1 => ("plan", "Plan ready"),
             2 => ("budget", "Task limit reached"),
+            3 => ("tried", "First items tried"),
             4 => ("goal", "An agent suggests a goal"),
             _ => ("finished", "Goal finished"),
         };
@@ -1442,6 +1517,12 @@ fn cards(c: &Connection) -> Result<(Vec<Value>, usize)> {
             card["write"] = json!(g.write);
             card["trustAsked"] = json!(g.trust_asked);
             card["by"] = json!(g.by)
+        } else if ord == 3 {
+            let (tasks, tried) = each::tried(c, card["goal"].as_str().unwrap_or(""))?;
+            card["trial"] = json!(tasks);
+            card["tried"] = json!(tried);
+            card["items"] = json!(extra);
+            card["text"] = json!(format!("{tried} of {extra} tried"))
         } else if ord == 2 {
             card["budget"] = json!(r.get::<_, i64>(4)?);
             card["used"] = json!(extra);
@@ -1648,7 +1729,7 @@ impl Store {
         tx.commit()?;
         Ok(out)
     }
-    /// Tasks get their own worktrees where that is possible, unless `isolate` says otherwise.
+    #[cfg(test)]
     pub fn create(
         &self,
         g: &Goal,
@@ -1656,6 +1737,21 @@ impl Store {
         plan: bool,
         tasks: &[NewTask],
     ) -> Result<String> {
+        self.create_with(g, isolate, plan, tasks, None)
+    }
+    /// Tasks get their own worktrees where that is possible, unless `isolate` says otherwise. `each`
+    /// comes instead of a plan and tasks.
+    pub fn create_with(
+        &self,
+        g: &Goal,
+        isolate: Option<bool>,
+        plan: bool,
+        tasks: &[NewTask],
+        each: Option<&Each>,
+    ) -> Result<String> {
+        if each.is_some() && (plan || !tasks.is_empty()) {
+            return Err("A task for each item needs no plan and no other tasks".into());
+        }
         let id = random_id()?[..8].to_owned();
         let place = tree::probe(Path::new(&g.cwd));
         if isolate == Some(true) && place.is_none() {
@@ -1665,6 +1761,9 @@ impl Store {
         reachable(&g.runners, place.is_some(), g.write, isolate)?;
         let place = place.unwrap_or_default();
         let mut g = g.clone();
+        if let Some(each) = each {
+            g.budget = g.budget.max(each.budget(g.review))
+        }
         if g.suggested {
             // What the human did not ask for does nothing by itself, now or once it started.
             (g.decide, g.follow, g.approve) = (false, false, false);
@@ -1702,7 +1801,7 @@ impl Store {
                 let n = insert(tx, &id, kind, "todo", 0, t)?;
                 event(tx, &id, n, "task.added", &t.title)?
             }
-            Ok(())
+            each.map_or(Ok(()), |each| each.insert(tx, &id))
         })?;
         Ok(id)
     }
@@ -1886,6 +1985,20 @@ impl Store {
     /// without those that no longer wait for it.
     /// Closing a task also closes its open review, and closing a review accepts the work.
     pub fn decide(&self, id: &str, which: Which, action: &str, answer: &str) -> Result<Decided> {
+        self.settle(id, which, action, answer, None)
+    }
+    /// An answer that is also a rule for all goals around this one, inside of `root`.
+    pub fn answer(&self, id: &str, which: Which, answer: &str, root: &Path) -> Result<Decided> {
+        self.settle(id, which, "answer", answer, Some(root))
+    }
+    fn settle(
+        &self,
+        id: &str,
+        which: Which,
+        action: &str,
+        answer: &str,
+        root: Option<&Path>,
+    ) -> Result<Decided> {
         let (from, to, kind): (&[&str], _, _) = match action {
             "answer" => (&["asking"], "todo", "task.answered"),
             "retry" => (&["failed", "cancelled"], "todo", "task.retry"),
@@ -1969,12 +2082,15 @@ impl Store {
                 if lands {
                     complete(tx, id, &t, LAND_ACCEPTED)?
                 } else {
+                    if action == "accept" {
+                        scores::note(tx, id, &t, "passed")?
+                    }
                     shift(tx, id, n, to)?
                 }
                 if t.state == "running" {
                     halt(tx, &t, &mut out.runs)?
                 }
-                let mut text = t.title;
+                let mut text = t.title.clone();
                 match action {
                     "answer" => {
                         let sql = "UPDATE tasks SET answer=? WHERE goal=? AND n=?";
@@ -1986,6 +2102,9 @@ impl Store {
                             let sql = "INSERT OR REPLACE INTO answers VALUES(?,?,?)";
                             tx.execute(sql, [id, &key, answer])?;
                             answered.insert(key);
+                            if let Some(root) = root {
+                                rules::remember(tx, id, &g, root, &t, answer)?
+                            }
                         }
                         text = format!("{text}: {answer}")
                     }
@@ -2029,14 +2148,15 @@ impl Store {
             Ok(out)
         })
     }
-    /// Approve or reject proposed tasks. `ns` limits it to those numbers.
+    /// Approve or reject proposed tasks. `ns` limits it to those numbers. Without it, those that wait
+    /// for a trial are left out.
     pub fn plan(&self, id: &str, ns: Option<&[i64]>, approve: bool) -> Result<()> {
         self.write(|tx| {
             goal(tx, id)?;
             let open = collect(
                 tx,
-                "SELECT n FROM tasks WHERE goal=? AND state='proposed'",
-                [id],
+                "SELECT n FROM tasks WHERE goal=?1 AND state='proposed' AND (?2 OR origin!='each')",
+                params![id, ns.is_some()],
                 |r| r.get(0),
             )?;
             let picked = ns.unwrap_or(&open);
@@ -2400,6 +2520,7 @@ impl Store {
             });
             let sql = format!("{} ORDER BY i DESC", latest.join(" UNION ALL "));
             let notes = collect(tx, &sql, [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rules = rules::section(&rules::applying(tx, &g.cwd)?);
             let session = random_id()?;
             let run = format!("{id}-{n}-{}", t.starts + 1);
             let away = !runner.machine.is_empty();
@@ -2450,7 +2571,7 @@ impl Store {
                 "cwd":own.cwd,"write":own.write,"session":session,"kind":t.kind,
                 "trees":trees,"place":place,"check":check,"commands":g.commands,
                 "commit":message(id, &t),"trust":g.trust,"hours":self.hours,
-                "prompt":compose(&own, &t, &notes, &after, target.as_ref())});
+                "prompt":compose(&own, &t, &rules, &notes, &after, target.as_ref())});
             if away {
                 // Every branch that the task starts from or reads about has to be there.
                 let seen = target.as_ref().filter(|t| g.isolate && t.apart).map(|t| &t.run);
@@ -2500,6 +2621,13 @@ impl Store {
             if t.state != "running" || run.is_some_and(|r| r != t.run) {
                 return Ok(());
             }
+            t.took = (now() - t.updated) / 1000;
+            t.model = match (end.model.as_str(), &t.runner) {
+                ("", Some(r)) => r.model.clone(),
+                (model, _) => clip(model, 120),
+            };
+            let sql = "UPDATE tasks SET took=?,model=? WHERE goal=? AND n=?";
+            tx.execute(sql, params![t.took, t.model, id, n])?;
             let sql = "UPDATE away SET state=iif(?,'kept','over') WHERE run=?";
             tx.execute(sql, params![end.kept, t.run])?;
             remember(tx, id, &t, &work, end.kept)?;
@@ -2562,14 +2690,15 @@ impl Store {
                     } else {
                         NO_VERDICT.into()
                     };
-                    fail(tx, id, &t, why.trim_end())?;
+                    fail(tx, id, &t, "failed", why.trim_end())?;
                     return finish(tx, id);
                 };
+                scores::note(tx, id, &t, "passed")?;
                 shift(tx, id, n, "done")?;
                 event(tx, id, n, "task.done", &summary)?;
                 match target {
                     Some(target) if good => complete(tx, id, &target, LAND)?,
-                    Some(target) => fail(tx, id, &target, &r.summary)?,
+                    Some(target) => fail(tx, id, &target, "rejected", &r.summary)?,
                     None => (),
                 }
                 return finish(tx, id);
@@ -2580,7 +2709,7 @@ impl Store {
                     tx.execute(sql, params![r.summary, id, n])?;
                     t.result.clone_from(&r.summary);
                     if let Some(why) = &end.check {
-                        return fail(tx, id, &t, why);
+                        return fail(tx, id, &t, "check", why);
                     }
                     propose(tx, id, &t, &r.tasks)?;
                     if g.review && t.kind == "work" {
@@ -2603,7 +2732,13 @@ impl Store {
                     let key = question_key(&r.question, &r.options);
                     let earlier: Option<String> =
                         tx.query_row(sql, [id, &key], |r| r.get(0)).optional()?;
-                    let earlier = earlier.filter(|_| t.repeats < MAX_REPEATS);
+                    // The goal's own answer comes before one for all goals.
+                    let ruled = match earlier {
+                        None => rules::answer(&rules::applying(tx, &g.cwd)?, &key),
+                        Some(_) => None,
+                    };
+                    let known = ruled.is_some();
+                    let earlier = earlier.or(ruled).filter(|_| t.repeats < MAX_REPEATS);
                     let alone = earlier.is_none() && g.decide && !t.told;
                     let answer = match &earlier {
                         Some(answer) => answer,
@@ -2620,7 +2755,12 @@ impl Store {
                         params![r.question, options, answer, earlier.is_some(), told, id, n],
                     )?;
                     let (state, kind, text) = if earlier.is_some() {
-                        let text = format!("Same answer as before: {answer}");
+                        let whose = if known {
+                            "Answered by your rule"
+                        } else {
+                            "Same answer as before"
+                        };
+                        let text = format!("{whose}: {answer}");
                         ("todo", "task.answered", text)
                     } else if alone {
                         let text = format!("The agent decides by itself: {}", r.question);
@@ -2629,10 +2769,11 @@ impl Store {
                         let text = format!("{}: {}", t.title, r.question);
                         ("asking", "task.asked", text)
                     };
+                    scores::note(tx, id, &t, "asked")?;
                     shift(tx, id, n, state)?;
                     event(tx, id, n, kind, &text)?
                 }
-                Status::Failed => fail(tx, id, &t, &r.summary)?,
+                Status::Failed => fail(tx, id, &t, "failed", &r.summary)?,
             }
             finish(tx, id)
         })
@@ -2698,8 +2839,9 @@ impl Store {
             Ok(true)
         })
     }
-    /// The work could not land. An agent tries again, unless it is `beyond` what an agent can solve.
-    pub fn returned(&self, l: &Landing, feedback: &str, beyond: bool) -> Result<()> {
+    /// The work could not land, for this `reason` as `outcomes` has it. An agent tries again, unless
+    /// it is `beyond` what an agent can solve.
+    pub fn returned(&self, l: &Landing, reason: &str, feedback: &str, beyond: bool) -> Result<()> {
         let id = &l.trees.goal;
         self.write(|tx| {
             let mut t = task(tx, id, l.n)?;
@@ -2709,7 +2851,7 @@ impl Store {
             if beyond {
                 t.attempts = MAX_ATTEMPTS
             }
-            fail(tx, id, &t, feedback)?;
+            fail(tx, id, &t, reason, feedback)?;
             sweep(tx, id)
         })
     }
@@ -2860,8 +3002,72 @@ impl Store {
         }
         Ok(out)
     }
+    #[cfg(test)]
     pub fn detail(&self, id: &str) -> Result<Value> {
+        self.board(id, &View::default())
+    }
+    /// The first tasks of each group, with how many there are in each state. With `view.state` only
+    /// more tasks of that group.
+    fn tasks(&self, c: &Connection, id: &str, view: &View) -> Result<(Vec<Value>, Value)> {
+        let words: Vec<_> = view
+            .filter
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let mut found = json!({});
+        for s in STATES {
+            found[s] = json!(0)
+        }
+        let mut fits: Vec<i64> = vec![];
+        let mut query = c.prepare_cached("SELECT n,state,title,item FROM tasks WHERE goal=?")?;
+        let mut rows = query.query([id])?;
+        while let Some(r) = rows.next()? {
+            let (n, state): (i64, String) = (r.get(0)?, r.get(1)?);
+            if !words.is_empty() {
+                let (title, item): (String, String) = (r.get(2)?, r.get(3)?);
+                let text = format!("#{n} {title} {item} {}", said(&state)).to_lowercase();
+                if !words.iter().all(|w| text.contains(w)) {
+                    continue;
+                }
+                fits.push(n)
+            }
+            found[&state] = json!(found[&state].as_i64().unwrap_or(0) + 1)
+        }
+        let fits = (!words.is_empty()).then(|| json!(fits).to_string());
+        let mut picked: BTreeSet<i64> = (view.n > 0).then_some(view.n).into_iter().collect();
+        for (states, order) in GROUPS {
+            if !view.state.is_empty() && !states.contains(&view.state) {
+                continue;
+            }
+            let order = match order {
+                "" => format!("{READY} DESC,t.n"),
+                order => order.into(),
+            };
+            let sql = format!(
+                "SELECT t.n FROM tasks t WHERE t.goal=?1 AND t.state IN ('{}')
+                 AND (?2 IS NULL OR t.n IN (SELECT value FROM json_each(?2)))
+                 ORDER BY {order} LIMIT {PAGE} OFFSET ?3",
+                states.join("','")
+            );
+            picked.extend(collect(c, &sql, params![id, fits, view.offset], |r| {
+                r.get::<_, i64>(0)
+            })?)
+        }
+        let sql = format!(
+            "SELECT t.*,{WAITS} FROM tasks t WHERE goal=?1 AND n IN (SELECT value FROM json_each(?2))
+             ORDER BY n"
+        );
+        let picked = json!(picked).to_string();
+        let tasks = collect(c, &sql, [id, &picked], |r| task_json(r, false))?;
+        Ok((tasks, found))
+    }
+    pub fn board(&self, id: &str, view: &View) -> Result<Value> {
         let db = self.db.lock().unwrap();
+        if !view.state.is_empty() {
+            self::goal(&db, id)?;
+            let (tasks, found) = self.tasks(&db, id, view)?;
+            return Ok(json!({"tasks":tasks,"found":found}));
+        }
         let mut goal = db
             .query_row(&format!("{VIEW} {ROWS} WHERE v.id=?"), [id], |r| {
                 goal_json(r, true)
@@ -2870,8 +3076,7 @@ impl Store {
             .ok_or("Unknown goal")?;
         goal["started"] = json!(started(&db, id)?);
         waiting(&db, &mut goal, &self.limits(&db)?)?;
-        let sql = format!("SELECT t.*,{READY} ready FROM tasks t WHERE goal=? ORDER BY n");
-        let tasks = collect(&db, &sql, [id], |r| task_json(r, false))?;
+        let (tasks, found) = self.tasks(&db, id, view)?;
         let sql = "SELECT at,task,text FROM notes WHERE goal=? ORDER BY rowid DESC LIMIT 200";
         let mut notes = collect(&db, sql, [id], note_json)?;
         notes.reverse();
@@ -2885,13 +3090,15 @@ impl Store {
         let sql = "SELECT at,task,text FROM notes WHERE goal=? AND text GLOB 'Assumption:*'
             ORDER BY at DESC,rowid DESC LIMIT 200";
         let assumed = collect(&db, sql, [id], note_json)?;
-        Ok(json!({"goal":goal,"tasks":tasks,"notes":notes,"events":events,"assumed":assumed}))
+        Ok(
+            json!({"goal":goal,"tasks":tasks,"found":found,"notes":notes,"events":events,"assumed":assumed}),
+        )
     }
     /// One task with its texts in full.
     pub fn task(&self, id: &str, n: i64) -> Result<Value> {
         let db = self.db.lock().unwrap();
         goal(&db, id)?;
-        let sql = format!("SELECT t.*,{READY} ready FROM tasks t WHERE goal=? AND n=?");
+        let sql = format!("SELECT t.*,{WAITS} FROM tasks t WHERE goal=? AND n=?");
         let row = db.query_row(&sql, params![id, n], |r| task_json(r, true));
         Ok(json!({"task":row.optional()?.ok_or("Unknown task")?}))
     }
@@ -2902,6 +3109,19 @@ impl Store {
             Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
         })?;
         Ok(rows.into_iter().collect())
+    }
+}
+/// What the page calls this state, and what a filter may.
+fn said(state: &str) -> &'static str {
+    match state {
+        "asking" => "question asking needs you",
+        "failed" => "failed needs you",
+        "proposed" => "proposed",
+        "running" => "running",
+        "checking" => "running in review landing",
+        "todo" => "up next waiting",
+        "done" => "done",
+        _ => "cancelled",
     }
 }
 /// The check that work has to pass to land.
@@ -3172,7 +3392,7 @@ mod tests {
         let notes: Vec<_> = (0..40)
             .map(|i| (i, format!("note{i:02} {}", "x".repeat(493))))
             .collect();
-        let p = compose(&Goal::default(), &Task::default(), &notes, &[], None);
+        let p = compose(&Goal::default(), &Task::default(), "", &notes, &[], None);
         assert!(p.contains("note00") && p.contains("note11") && !p.contains("note12"));
         assert!(p.find("note11") < p.find("note00"));
     }
@@ -3499,7 +3719,7 @@ mod tests {
         let line = |i: i64, start: &str| (i, format!("{start} {i:02} {}", "x".repeat(480)));
         let mut notes: Vec<_> = (0..40).map(|i| line(i, "note")).collect();
         notes.extend((40..50).map(|i| line(i, "Decision:")));
-        let p = compose(&Goal::default(), &Task::default(), &notes, &[], None);
+        let p = compose(&Goal::default(), &Task::default(), "", &notes, &[], None);
         assert!(
             p.contains("- Decision: 40")
                 && p.contains("Decision: 45")
@@ -3819,7 +4039,7 @@ mod tests {
         let line = |start: &str, i: i64| (i, format!("{start} {i:02} {}", "x".repeat(480)));
         let mut all: Vec<_> = (0..20).map(|i| line("note", i)).collect();
         all.extend((20..30).map(|i| line("Assumption:", i)));
-        let p = compose(&Goal::default(), &Task::default(), &all, &[], None);
+        let p = compose(&Goal::default(), &Task::default(), "", &all, &[], None);
         assert!(p.contains("Assumption: 23") && !p.contains("Assumption: 24"));
         assert!(p.contains("note 11") && !p.contains("note 12"));
     }
@@ -4702,7 +4922,8 @@ mod tests {
         let old = s.landing(&id).unwrap().unwrap();
         decide(&s, &id, 1, "accept", "").unwrap();
         assert!(!s.landed(&old, "c", "c", || panic!()).unwrap());
-        s.returned(&old, "The check failed", false).unwrap();
+        s.returned(&old, "check", "The check failed", false)
+            .unwrap();
         let l = s.landing(&id).unwrap().unwrap();
         assert!(l.accepted() && l.check.is_empty() && !s.lands(&old));
         decide(&s, &id, 1, "cancel", "").unwrap();
@@ -4715,7 +4936,7 @@ mod tests {
         // What no agent can solve goes to the human at once.
         end(&s, &id, 1, json!({"status":"done"}));
         let l = s.landing(&id).unwrap().unwrap();
-        s.returned(&l, "Disk full", true).unwrap();
+        s.returned(&l, "failed", "Disk full", true).unwrap();
         let t = get(&s, &id, 1);
         assert_eq!((t.state.as_str(), t.attempts, t.land), ("failed", 1, 0));
     }
@@ -5414,5 +5635,647 @@ mod tests {
         );
         assert!(s.detail("missing").is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn each(task: &str, count: usize, first: Option<bool>) -> Result<Each> {
+        let items: Vec<_> = (1..=count).map(|i| format!("file {i}")).collect();
+        Each::new(task, &items, first)
+    }
+    /// A goal with a task for each of so many items.
+    fn many(count: usize, first: Option<bool>, change: impl FnOnce(&mut Goal)) -> (Store, String) {
+        let (s, old) = setup(false, false, &[]);
+        let mut g = goal(&s.db.lock().unwrap(), &old).unwrap();
+        g.max_agents = 64;
+        change(&mut g);
+        let each = each("Fix {item}\nAll of {item}.", count, first).unwrap();
+        let id = s.create_with(&g, None, false, &[], Some(&each)).unwrap();
+        (s, id)
+    }
+    fn in_state(s: &Store, id: &str, state: &str) -> i64 {
+        s.detail(id).unwrap()["goal"]["counts"][state]
+            .as_i64()
+            .unwrap()
+    }
+    fn tried(s: &Store) -> Vec<Value> {
+        let (cards, _) = cards(&s.db.lock().unwrap()).unwrap();
+        cards.into_iter().filter(|c| c["kind"] == "tried").collect()
+    }
+    fn finish_all(s: &Store, id: &str) {
+        while let Some(t) = s.start(id).unwrap() {
+            end(
+                s,
+                id,
+                t.n,
+                json!({"status":"done","summary":"ok","verdict":"pass"}),
+            )
+        }
+    }
+    #[test]
+    fn an_instruction_becomes_a_task_for_each_item() {
+        let (s, id) = many(2, None, |_| ());
+        let t = get(&s, &id, 2);
+        assert_eq!(
+            (t.title.as_str(), t.brief.as_str(), t.kind.as_str()),
+            ("Fix file 2", "Fix file 2\nAll of file 2.", "work")
+        );
+        assert_eq!(states_of(&s, &id), ["todo", "todo"]);
+        assert_eq!(events(&s, &id, "each.added"), 1);
+        // Without a place for it, the item comes last.
+        let (s, old) = setup(false, false, &[]);
+        let g = goal(&s.db.lock().unwrap(), &old).unwrap();
+        let items = [" a ", "", "b", "a"].map(String::from);
+        let e = Each::new("Look at it", &items, None).unwrap();
+        let id = s.create_with(&g, None, false, &[], Some(&e)).unwrap();
+        assert_eq!(get(&s, &id, 1).brief, "Look at it\nItem: a");
+        let v = s.detail(&id).unwrap();
+        assert_eq!(
+            (&v["goal"]["each"], &v["goal"]["items"]),
+            (&json!("Look at it"), &json!(2))
+        );
+        assert_eq!(v["tasks"][1]["item"], "b");
+        assert!(s.create_with(&g, None, true, &[], Some(&e)).is_err());
+        assert!(
+            s.create_with(&g, None, false, &[new("x", &[])], Some(&e))
+                .is_err()
+        );
+        // Limits.
+        assert!(each("x", 0, None).is_err() && each("x", 5001, None).is_err());
+        assert!(each("x", 5000, None).is_ok());
+        let one = |item: String| Each::new("x", &[item], None);
+        assert!(one("é".repeat(500)).is_ok() && one("é".repeat(501)).is_err());
+        assert!(one("a\nb".into()).is_err() && one(" \t".into()).is_err());
+        let long = Each::new(&"{item}".repeat(40), &["y".repeat(500)], None).unwrap();
+        assert!(s.create_with(&g, None, false, &[], Some(&long)).is_err());
+        let long = Each::new(&"z".repeat(300), &["y".into()], None).unwrap();
+        let id = s.create_with(&g, None, false, &[], Some(&long)).unwrap();
+        assert!(get(&s, &id, 1).title.len() < 170);
+        // What failed left nothing behind.
+        assert_eq!(
+            s.overview(8, None).unwrap()["goals"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+    #[test]
+    fn the_budget_has_room_for_every_item() {
+        let budget = |count, review, budget| {
+            let (s, id) = many(count, Some(false), |g| {
+                (g.review, g.budget) = (review, budget)
+            });
+            s.detail(&id).unwrap()["goal"]["budget"].clone()
+        };
+        assert_eq!(budget(300, false, 200), 300);
+        assert_eq!(budget(300, true, 200), 600);
+        assert_eq!(budget(5, true, 200), 200);
+    }
+    #[test]
+    fn a_few_items_are_tried_first() {
+        for (count, first, rest) in [
+            (5, None, 0),
+            (6, None, 3),
+            (6, Some(false), 0),
+            (4, Some(true), 1),
+            (3, Some(true), 0),
+        ] {
+            let (s, id) = many(count, first, |_| ());
+            assert_eq!(in_state(&s, &id, "proposed"), rest, "{count} {first:?}")
+        }
+        // The rest starts by itself in no mode.
+        for decides in [false, true] {
+            for review in [false, true] {
+                let (s, id) = many(10, None, |g| {
+                    (g.decide, g.follow, g.approve) = (decides, decides, decides);
+                    g.review = review
+                });
+                let v = s.overview(8, None).unwrap();
+                assert_eq!(
+                    (&v["inbox"], &v["goals"][0]["needs"]),
+                    (&json!([]), &json!(0))
+                );
+                // Nor does it come with a plan, or go with one.
+                assert!(s.plan(&id, None, true).is_err() && s.plan(&id, None, false).is_err());
+                assert!(s.go_on(&id, None).is_err());
+                let first: Vec<_> = (0..3).map(|_| begin(&s, &id).n).collect();
+                assert_eq!(first, [1, 2, 3]);
+                assert!(s.start(&id).unwrap().is_none());
+                end(
+                    &s,
+                    &id,
+                    1,
+                    json!({"status":"done","tasks":[{"title":"More"}]}),
+                );
+                end(&s, &id, 2, json!({"status":"done"}));
+                assert!(tried(&s).is_empty() && s.go_on(&id, None).is_err());
+                // Its own follow-up is a plan like any other.
+                let plan = s.overview(8, None).unwrap()["inbox"].clone();
+                let kinds: Vec<_> = plan
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| (&c["kind"], &c["count"]))
+                    .collect();
+                if decides {
+                    assert!(kinds.is_empty())
+                } else {
+                    assert_eq!(kinds, [(&json!("plan"), &json!(1))]);
+                    assert_eq!(plan[0]["text"], "More");
+                    s.plan(&id, None, true).unwrap()
+                }
+                end(&s, &id, 3, json!({"status":"done"}));
+                finish_all(&s, &id);
+                assert_eq!(in_state(&s, &id, "proposed"), 7);
+                let card = &tried(&s)[0];
+                assert_eq!(
+                    [&card["tried"], &card["items"], &card["count"]],
+                    [&json!(3), &json!(10), &json!(7)]
+                );
+                assert_eq!(card["trial"][2]["title"], "Fix file 3");
+                assert_eq!(s.overview(8, None).unwrap()["goals"][0]["needs"], 1);
+                s.go_on(&id, None).unwrap();
+                assert!(tried(&s).is_empty() && s.go_on(&id, None).is_err());
+                finish_all(&s, &id);
+                assert_eq!(s.detail(&id).unwrap()["goal"]["finished"], true);
+            }
+        }
+    }
+    #[test]
+    fn a_trial_is_over_when_nothing_of_it_is_open() {
+        let (s, id) = many(10, None, |_| ());
+        for _ in 0..3 {
+            begin(&s, &id);
+        }
+        end(&s, &id, 1, json!({"status":"done"}));
+        give_up(&s, &id, 2, "no");
+        ask(&s, &id, 3, "Which?");
+        assert!(tried(&s).is_empty());
+        decide(&s, &id, 3, "cancel", "").unwrap();
+        assert_eq!(tried(&s)[0]["tried"], 3);
+        assert_eq!(tried(&s)[0]["trial"][1]["state"], "failed");
+        decide(&s, &id, 2, "retry", "").unwrap();
+        assert!(tried(&s).is_empty());
+        end(&s, &id, begin(&s, &id).n, json!({"status":"done"}));
+        // Another instruction reaches only what has not started.
+        s.go_on(&id, Some("Check {item} twice")).unwrap();
+        let v = s.detail(&id).unwrap();
+        assert_eq!(v["goal"]["each"], "Check {item} twice");
+        let titles = |n: usize| v["tasks"][n - 1]["title"].clone();
+        assert_eq!(
+            (titles(3), titles(4)),
+            (json!("Fix file 3"), json!("Check file 4 twice"))
+        );
+        assert_eq!(get(&s, &id, 10).brief, "Check file 10 twice");
+        assert_eq!(
+            (
+                events(&s, &id, "each.changed"),
+                events(&s, &id, "each.continued")
+            ),
+            (1, 1)
+        );
+        // One that would be too long changes nothing.
+        let (s, id) = many(10, None, |_| ());
+        finish_all(&s, &id);
+        assert!(s.go_on(&id, Some(&"{item}".repeat(3000))).is_err());
+        assert_eq!(get(&s, &id, 10).title, "Fix file 10");
+        // Stop.
+        s.stop_each(&id).unwrap();
+        let v = s.detail(&id).unwrap();
+        assert_eq!(
+            (&v["goal"]["counts"]["cancelled"], &v["goal"]["finished"]),
+            (&json!(7), &json!(true))
+        );
+        assert!(tried(&s).is_empty() && s.stop_each(&id).is_err());
+        assert_eq!(events(&s, &id, "goal.finished"), 1);
+    }
+    #[test]
+    fn a_suggested_trial_waits_for_the_human() {
+        let (s, id) = many(10, None, |g| g.suggested = true);
+        assert!(s.start(&id).unwrap().is_none() && tried(&s).is_empty());
+        assert_eq!(
+            s.overview(8, None).unwrap()["inbox"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        s.set_state(&id, "active", false).unwrap();
+        finish_all(&s, &id);
+        assert_eq!(tried(&s)[0]["count"], 7);
+    }
+    #[test]
+    fn a_large_goal_is_read_in_parts() {
+        let (s, id) = many(1000, Some(false), |_| ());
+        let read = |view: View| s.board(&id, &view).unwrap();
+        let ns = |v: &Value| -> Vec<i64> {
+            let all = v["tasks"].as_array().unwrap().iter();
+            all.map(|t| t["n"].as_i64().unwrap()).collect()
+        };
+        {
+            let db = s.db.lock().unwrap();
+            db.execute("UPDATE tasks SET state='done',updated=n WHERE n>600", [])
+                .unwrap();
+            db.execute("UPDATE tasks SET \"after\"='[5]' WHERE n<100 AND n!=5", [])
+                .unwrap();
+        }
+        let v = read(View::default());
+        // The newest that are done, and those that are ready first.
+        let mut want: Vec<_> = [5].into_iter().chain(100..=298).chain(801..=1000).collect();
+        want.sort_unstable();
+        assert_eq!(ns(&v), want);
+        assert_eq!(
+            (&v["found"]["done"], &v["found"]["todo"]),
+            (&json!(400), &json!(600))
+        );
+        let v = read(View {
+            state: "todo",
+            offset: 400,
+            ..View::default()
+        });
+        assert_eq!(
+            ns(&v),
+            [
+                (1..=4).collect::<Vec<_>>(),
+                (6..=99).collect(),
+                (499..=600).collect()
+            ]
+            .concat()
+        );
+        assert!(v["goal"].is_null());
+        assert_eq!(
+            (&v["tasks"][0]["ready"], &v["tasks"][0]["waits"]),
+            (&json!(false), &json!([5]))
+        );
+        assert!(
+            ns(&read(View {
+                state: "done",
+                offset: 400,
+                ..View::default()
+            }))
+            .is_empty()
+        );
+        assert!(
+            ns(&read(View {
+                n: 700,
+                ..View::default()
+            }))
+            .contains(&700)
+        );
+        // By number, title and state.
+        let find = |filter: &str| {
+            read(View {
+                filter,
+                ..View::default()
+            })
+        };
+        assert_eq!(ns(&find(" FILE  77 up")), [77, 177, 277, 377, 477, 577]);
+        assert_eq!(ns(&find("#77 waiting")), [77]);
+        let v = find("done");
+        assert_eq!(
+            (ns(&v).len(), &v["found"]["done"], &v["found"]["todo"]),
+            (200, &json!(400), &json!(0))
+        );
+        assert_eq!(v["goal"]["counts"]["todo"], 600);
+        assert!(ns(&find("nothing")).is_empty());
+        assert!(
+            s.board(
+                "none",
+                &View {
+                    state: "done",
+                    ..View::default()
+                }
+            )
+            .is_err()
+        );
+    }
+
+    fn rules_of(s: &Store, cwd: &str) -> String {
+        rules::section(&rules::applying(&s.db.lock().unwrap(), cwd).unwrap())
+    }
+    #[test]
+    fn rules_hold_in_their_folder() {
+        let (s, _) = setup(false, false, &[]);
+        s.add_rule("Everywhere 1", "").unwrap();
+        s.add_rule("In  a\n1", "/w/a").unwrap();
+        s.add_rule("Everywhere 2", "").unwrap();
+        s.add_rule("In a/b", "/w/a/b").unwrap();
+        s.add_rule("In a 2", "/w/a").unwrap();
+        let everywhere = "- Everywhere 2\n- Everywhere 1\n";
+        assert_eq!(rules_of(&s, "/w"), everywhere);
+        assert_eq!(rules_of(&s, "/w/ab"), everywhere);
+        let a = "- In a 2\n- In a 1\n".to_owned() + everywhere;
+        assert_eq!(rules_of(&s, "/w/a"), a);
+        assert_eq!(rules_of(&s, "/w/a/c"), a);
+        assert_eq!(
+            rules_of(&s, "/w/a/b/c"),
+            a.replace("- In a 1", "- In a/b\n- In a 1")
+        );
+        // Paused, changed and removed.
+        s.update_rule(5, None, None, Some(false)).unwrap();
+        s.update_rule(1, Some("Only in a"), Some("/w/a"), None)
+            .unwrap();
+        s.remove_rule(2).unwrap();
+        assert_eq!(rules_of(&s, "/w/a"), "- Only in a\n- Everywhere 2\n");
+        assert_eq!(rules_of(&s, "/w"), "- Everywhere 2\n");
+        let all = s.rules().unwrap();
+        assert_eq!(
+            (all.len(), &all[0]["enabled"], &all[0]["text"]),
+            (4, &json!(false), &json!("In a 2"))
+        );
+        assert!(s.remove_rule(2).is_err() && s.update_rule(2, None, None, None).is_err());
+        // The newest that fit into 3,000 characters.
+        for i in 0..8 {
+            s.add_rule(&format!("{i}{}", "é".repeat(499)), "").unwrap();
+        }
+        let long = rules_of(&s, "/");
+        assert!(
+            long.chars().count() <= 3000 && long.lines().count() == 5 && long.starts_with("- 7")
+        );
+    }
+    #[test]
+    fn rules_come_before_the_notes() {
+        let (s, id) = setup(false, false, &[new("a", &[]), new("b", &[1])]);
+        s.add_rule("Use tabs", "/work").unwrap();
+        s.add_rule("Not here", "/other").unwrap();
+        begin(&s, &id);
+        end(&s, &id, 1, json!({"status":"done","notes":["Rules: none"]}));
+        let p = begin(&s, &id).spec["prompt"].as_str().unwrap().to_owned();
+        assert!(p.contains("\n## Rules from the human\n\n- Use tabs\n\n## Shared notes\n"));
+        assert!(
+            p.contains("\n- Follow the rules from the human. If one") && !p.contains("Not here")
+        );
+        // Only the human makes them.
+        assert_eq!(s.rules().unwrap().len(), 2);
+        let (s, id) = setup(false, false, &[new("a", &[])]);
+        assert!(
+            !begin(&s, &id).spec["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("## Rules from")
+        );
+    }
+    /// Start the task, which asks.
+    fn wonder(s: &Store, id: &str, n: i64, question: &str) {
+        assert_eq!(begin(s, id).n, n);
+        ask(s, id, n, question)
+    }
+    #[test]
+    fn a_rule_answers_the_same_question_elsewhere() {
+        let (s, id) = setup(false, false, &[new("a", &[]), new("b", &[])]);
+        let place = |cwd: &str, folder: &str, decide| {
+            let g = Goal {
+                cwd: cwd.into(),
+                decide,
+                ..goal(&s.db.lock().unwrap(), &id).unwrap()
+            };
+            let id = s.create(&g, None, false, &[new("a", &[])]).unwrap();
+            let sql = "UPDATE goals SET folder=? WHERE id=?";
+            s.db.lock().unwrap().execute(sql, [folder, &id]).unwrap();
+            id
+        };
+        let (first, near) = (
+            place("/w/repo/app", "app", false),
+            place("/w/repo/docs", "docs", true),
+        );
+        let far = place("/w/other", "", false);
+        wonder(&s, &first, 1, "Which\n region?");
+        let long = format!("eu {}", "x".repeat(500));
+        s.answer(&first, Which::One(1), &long, Path::new("/w"))
+            .unwrap();
+        let rule = &s.rules().unwrap()[0];
+        assert_eq!(
+            (&rule["folder"], &rule["goal"], &rule["task"]),
+            (&json!("/w/repo"), &json!(first), &json!(1))
+        );
+        assert!(
+            rule["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Which region? → eu xx")
+        );
+        assert!(rule["text"].as_str().unwrap().len() < 500);
+        wonder(&s, &near, 1, "which region?");
+        let t = get(&s, &near, 1);
+        assert_eq!(
+            (t.state.as_str(), t.answer.as_str()),
+            ("todo", long.as_str())
+        );
+        let v = s.detail(&near).unwrap();
+        assert!(
+            v["events"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Answered by your rule: eu")
+        );
+        wonder(&s, &far, 1, "Which region?");
+        assert_eq!(state(&s, &far, 1), "asking");
+        // An agent that asks again and again reaches the human, or is told to decide.
+        wonder(&s, &near, 1, "Which region?");
+        assert_eq!(get(&s, &near, 1).repeats, 2);
+        wonder(&s, &near, 1, "Which region?");
+        assert!(get(&s, &near, 1).told);
+        wonder(&s, &near, 1, "Which region?");
+        assert_eq!(state(&s, &near, 1), "asking");
+
+        // The goal's own answer comes first. A new rule replaces the one for the same question.
+        s.decide(&near, Which::One(1), "answer", "us").unwrap();
+        s.add_task(&near, &new("b", &[]), "", false).unwrap();
+        begin(&s, &near);
+        end(&s, &near, 1, json!({"status":"done"}));
+        wonder(&s, &near, 2, "Which region?");
+        assert_eq!(get(&s, &near, 2).answer, "us");
+        let again = place("/w/repo", "", false);
+        s.update_rule(1, None, None, Some(false)).unwrap();
+        wonder(&s, &again, 1, "Which region?");
+        assert_eq!(state(&s, &again, 1), "asking");
+        s.answer(&again, Which::One(1), "asia", Path::new("/w"))
+            .unwrap();
+        let all = s.rules().unwrap();
+        assert_eq!(
+            (all.len(), &all[0]["text"]),
+            (1, &json!("Which region? → asia"))
+        );
+
+        // A changed rule gives the changed answer, or none if the question is gone.
+        let n = all[0]["id"].as_i64().unwrap();
+        s.update_rule(n, Some("Which region? → mars"), None, None)
+            .unwrap();
+        let goal = place("/w/repo", "", false);
+        wonder(&s, &goal, 1, "Which region?");
+        assert_eq!(get(&s, &goal, 1).answer, "mars");
+        s.update_rule(n, Some("Always mars"), None, None).unwrap();
+        let goal = place("/w/repo", "", false);
+        wonder(&s, &goal, 1, "Which region?");
+        assert_eq!(state(&s, &goal, 1), "asking");
+
+        // A repository that reaches out of the workspace does not take the rule with it.
+        let inner = place("/w/repo/app", "app", false);
+        wonder(&s, &inner, 1, "Which?");
+        s.answer(&inner, Which::One(1), "x", Path::new("/w/repo/app"))
+            .unwrap();
+        assert_eq!(s.rules().unwrap()[0]["folder"], "/w/repo/app");
+    }
+
+    /// [kind, result, retries] of every attempt, in order.
+    fn outcomes(s: &Store) -> Vec<String> {
+        let sql = "SELECT n||' '||kind||' '||result||' '||retries FROM outcomes ORDER BY rowid";
+        collect(&s.db.lock().unwrap(), sql, [], |r| r.get(0)).unwrap()
+    }
+    #[test]
+    fn every_attempt_has_one_outcome() {
+        // Blocked, limited, failed, and then good.
+        let (s, id) = setup(false, false, &[new("a", &[])]);
+        wonder(&s, &id, 1, "Which?");
+        decide(&s, &id, 1, "answer", "x").unwrap();
+        limited(&s, &id, begin(&s, &id).n, now() + 1, &[]);
+        s.resume("", &get(&s, &id, 1).runner.unwrap().agent, "")
+            .unwrap();
+        begin(&s, &id);
+        end(&s, &id, 1, json!({"status":"failed"}));
+        begin(&s, &id);
+        s.finalize(
+            &id,
+            1,
+            &Outcome {
+                check: Some("The check failed".into()),
+                model: "big-1".into(),
+                ..over(&report(json!({"status":"done"})), true)
+            },
+        )
+        .unwrap();
+        begin(&s, &id);
+        end(&s, &id, 1, json!({"status":"done"}));
+        assert_eq!(
+            outcomes(&s),
+            [
+                "1 work asked 0",
+                "1 work limited 0",
+                "1 work failed 0",
+                "1 work check 1",
+                "1 work passed 2"
+            ]
+        );
+        let sql = "SELECT model FROM outcomes ORDER BY rowid";
+        let models: Vec<String> = collect(&s.db.lock().unwrap(), sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(models[3..], ["big-1", ""]);
+
+        // Work that is reviewed: nothing is known about it until the verdict.
+        let (s, id) = setup(true, false, &[new("a", &[])]);
+        begin(&s, &id);
+        end(&s, &id, 1, json!({"status":"done"}));
+        assert!(outcomes(&s).is_empty());
+        begin(&s, &id);
+        end(&s, &id, 2, json!({"status":"done","verdict":"fail"}));
+        assert_eq!(outcomes(&s), ["2 review passed 0", "1 work rejected 0"]);
+        begin(&s, &id);
+        end(&s, &id, 1, json!({"status":"done"}));
+        begin(&s, &id);
+        end(&s, &id, 3, json!({"status":"done"}));
+        decide(&s, &id, 1, "accept", "").unwrap();
+        assert_eq!(outcomes(&s)[2..], ["3 review failed 0", "1 work passed 1"]);
+
+        // Work that nobody could review is good once the human says so.
+        let (s, id) = setup(true, false, &[new("a", &[])]);
+        begin(&s, &id);
+        end(&s, &id, 1, json!({"status":"done"}));
+        for _ in 0..3 {
+            begin(&s, &id);
+            end(&s, &id, 2, json!({"status":"done"}))
+        }
+        assert_eq!(state(&s, &id, 1), "failed");
+        assert_eq!(
+            outcomes(&s),
+            [
+                "2 review failed 0",
+                "2 review failed 1",
+                "2 review failed 2"
+            ]
+        );
+        decide(&s, &id, 1, "accept", "").unwrap();
+        assert_eq!(outcomes(&s)[3], "1 work passed 0");
+
+        // Work that failed stays so, although the human accepts it. What is cancelled does not count.
+        let (s, id) = setup(false, false, &[new("a", &[]), new("b", &[])]);
+        begin(&s, &id);
+        give_up(&s, &id, 1, "no");
+        decide(&s, &id, 1, "accept", "").unwrap();
+        begin(&s, &id);
+        decide(&s, &id, 2, "cancel", "").unwrap();
+        assert_eq!(outcomes(&s), ["1 work failed 0"]);
+
+        // Landing decides about work in its own copy.
+        let (s, id) = apart(false);
+        begin(&s, &id);
+        end(&s, &id, 1, json!({"status":"done"}));
+        assert!(outcomes(&s).is_empty());
+        let l = s.landing(&id).unwrap().unwrap();
+        s.returned(&l, "conflict", "Your work conflicts", false)
+            .unwrap();
+        begin(&s, &id);
+        end(&s, &id, 1, json!({"status":"done"}));
+        let l = s.landing(&id).unwrap().unwrap();
+        assert!(s.landed(&l, "", "", || Ok(())).unwrap());
+        assert_eq!(outcomes(&s), ["1 work conflict 0", "1 work passed 1"]);
+        // A plan.
+        let (s, id) = setup(false, true, &[]);
+        begin(&s, &id);
+        end(&s, &id, 1, json!({"status":"done"}));
+        assert_eq!(outcomes(&s), ["1 plan passed 0"]);
+        assert!(s.scores(30).unwrap().is_empty());
+    }
+    #[test]
+    fn scores_count_the_first_time() {
+        assert_eq!(scores::median(vec![]), None);
+        assert_eq!(scores::median(vec![5]), Some(5.));
+        assert_eq!(scores::median(vec![9, 1, 2]), Some(2.));
+        assert_eq!(scores::median(vec![9, 1, 2, 4]), Some(3.));
+        let (s, _) = setup(false, false, &[]);
+        {
+            let db = s.db.lock().unwrap();
+            let add = |run: &str,
+                       days: i64,
+                       n: i64,
+                       model: &str,
+                       kind: &str,
+                       result: &str,
+                       seconds: i64,
+                       retries: i64| {
+                let sql = "INSERT INTO outcomes VALUES(?,?,'g',?,'','Codex','',?,?,?,?,?)";
+                db.execute(
+                    sql,
+                    params![
+                        run,
+                        now() - days * 86_400_000,
+                        n,
+                        model,
+                        kind,
+                        result,
+                        seconds,
+                        retries
+                    ],
+                )
+                .unwrap();
+            };
+            add("a", 0, 1, "", "work", "passed", 60, 0);
+            add("b", 0, 2, "", "work", "asked", 1, 0);
+            add("c", 0, 2, "", "work", "rejected", 120, 0);
+            add("d", 0, 2, "", "work", "conflict", 240, 1);
+            add("e", 0, 2, "", "work", "conflict", 600, 2);
+            add("f", 0, 2, "big", "work", "passed", 30, 3);
+            add("g", 0, 3, "big", "review", "passed", 30, 0);
+            add("h", 40, 4, "", "work", "check", 30, 0);
+        }
+        let v = s.scores(30).unwrap();
+        assert_eq!(
+            v[0],
+            json!({"agent":"Codex","model":"default model","attempts":5,"tasks":2,"fresh":2,"passed":1,
+                "results":{"passed":1,"asked":1,"rejected":1,"conflict":2},"problem":"conflict",
+                "share":0.5,"minutes":3.0})
+        );
+        assert_eq!(
+            (v.len(), &v[1]["share"], &v[1]["minutes"], &v[1]["problem"]),
+            (2, &Value::Null, &json!(0.5), &Value::Null)
+        );
+        assert_eq!(s.scores(60).unwrap()[0]["results"]["check"], 1);
     }
 }

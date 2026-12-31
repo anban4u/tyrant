@@ -1,6 +1,7 @@
 mod agents;
 mod cli;
 mod connect;
+mod files;
 mod goals;
 mod host;
 mod library;

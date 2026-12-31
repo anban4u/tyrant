@@ -92,6 +92,8 @@
                 hidden
               ></button>
               <button class="quiet" id="addMachine" hidden>Add machine</button>
+              <button class="quiet" id="openRules">Rules</button>
+              <button class="quiet" id="openScores">Scorecard</button>
             </div>
             <div id="accountRows" hidden></div>
           </section>
@@ -100,7 +102,7 @@
             <span id="goalsCount"></span>
             <small id="slots"></small>
           </div>
-          <div id="goalFind" hidden>
+          <div id="goalFind" class="find" hidden>
             <input id="goalFilter" type="search" aria-label="Filter goals" placeholder="Filter goals" autocomplete="off" />
             <small id="goalShown" role="status"></small>
           </div>
@@ -131,7 +133,13 @@
       <div id="goalBody" hidden>
         <div id="goalHead" class="panel"></div>
         <div class="columns">
-          <div id="taskGroups"></div>
+          <div id="tasks">
+            <div id="taskFind" class="find" hidden>
+              <input id="taskFilter" type="search" aria-label="Filter tasks" placeholder="Filter tasks" autocomplete="off" />
+              <small id="taskShown" role="status"></small>
+            </div>
+            <div id="taskGroups"></div>
+          </div>
           <aside id="goalSide" class="panel" aria-label="Activity and notes">
             <div role="tablist" aria-label="Activity and notes">
               <button role="tab" id="activityTab" aria-controls="sidePanel">Activity</button>
@@ -299,7 +307,39 @@
           <label class="check"
             ><input type="radio" name="startWith" id="startTasks" /> My own tasks</label
           >
+          <label class="check"
+            ><input type="radio" name="startWith" id="startEach" /> The same task for many items</label
+          >
           <label id="ownTasks" hidden>One task per line<textarea id="goalTasks" rows="4"></textarea></label>
+          <div id="eachFields" hidden>
+            <label
+              >Task for each item<textarea
+                id="goalEach"
+                rows="3"
+                maxlength="16000"
+                placeholder="e.g. Add type hints to {item}. Change nothing else."
+                aria-describedby="eachHelp"
+              ></textarea>
+            </label>
+            <p class="sub" id="eachHelp">{item} stands for the item.</p>
+            <label>Items, one per line<textarea id="goalItems" rows="5" spellcheck="false"></textarea></label>
+            <button type="button" id="fillFiles">Fill in files…</button>
+            <div id="filesRow" hidden>
+              <input
+                id="filesPattern"
+                aria-label="Files in the working directory"
+                placeholder="e.g. src/**/*.py"
+                maxlength="500"
+                autocapitalize="off"
+                autocomplete="off"
+                spellcheck="false"
+              /><button type="button" id="addFiles">Add</button>
+              <small id="filesNote" role="status"></small>
+            </div>
+            <label class="check" id="tryField"
+              ><input type="checkbox" id="tryFirst" /> Try a few first</label
+            >
+          </div>
         </fieldset>
         <details id="moreOptions">
           <summary>
@@ -350,6 +390,7 @@
         </details>
         <p class="error" id="goalError" role="alert"></p>
         <div class="row actions">
+          <p id="eachLine" role="status" hidden></p>
           <button type="button" data-close>Cancel</button><button class="primary" id="saveGoal"></button>
         </div>
       </form>
@@ -413,6 +454,65 @@
           <button type="button" data-close>Cancel</button><button class="primary" id="saveMachine"></button>
         </div>
       </form>
+    </dialog>
+    <dialog id="eachDialog" aria-labelledby="eachTitle">
+      <form id="eachForm">
+        <h1 id="eachTitle">Change the instruction</h1>
+        <label
+          >Task for each item<textarea
+            id="eachTask"
+            rows="6"
+            required
+            maxlength="16000"
+            aria-describedby="eachScope"
+          ></textarea>
+        </label>
+        <p class="sub" id="eachScope"></p>
+        <p class="error" id="eachError" role="alert"></p>
+        <div class="row actions">
+          <button type="button" data-close>Cancel</button><button class="primary" id="saveEach">Save and continue</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="rulesDialog" aria-labelledby="rulesTitle">
+      <div class="spread">
+        <h1 id="rulesTitle">Rules</h1>
+        <button type="button" data-close>Close</button>
+      </div>
+      <p class="sub">Every agent is told the rules for the folder it works in.</p>
+      <ul id="ruleRows"></ul>
+      <p id="noRules" hidden>No rules yet.</p>
+      <form id="ruleForm">
+        <label><span id="ruleName"></span><input id="ruleText" required maxlength="500" autocomplete="off" /></label>
+        <label
+          >Folder<input id="ruleFolder" list="folders" placeholder="Everywhere" autocomplete="off" spellcheck="false"
+        /></label>
+        <p class="error" id="ruleError" role="alert"></p>
+        <div class="row actions">
+          <button type="button" id="cancelRule">Cancel</button><button class="primary" id="saveRule"></button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="scoresDialog" aria-labelledby="scoresTitle">
+      <div class="spread">
+        <h1 id="scoresTitle">Scorecard</h1>
+        <button type="button" data-close>Close</button>
+      </div>
+      <p class="sub">Work of the last 30 days, without plans and reviews.</p>
+      <table id="scores">
+        <thead>
+          <tr>
+            <th>Agent and model</th>
+            <th>Tasks</th>
+            <th>Passed first time</th>
+            <th>Median time</th>
+            <th>Most common problem</th>
+          </tr>
+        </thead>
+        <tbody id="scoreRows"></tbody>
+      </table>
+      <p id="noScores" hidden>No task has finished yet.</p>
+      <p class="sub">Tasks differ, so compare with care.</p>
     </dialog>
     <dialog id="organizer" aria-labelledby="organizeTitle">
       <form id="organizeForm">

@@ -1264,7 +1264,7 @@ summary.cap {
   font-weight: 600;
   color: var(--text);
 }
-:is(#command, #goalView) .quiet {
+:is(#command, #goalView, #ruleRows) .quiet {
   min-height: var(--hit);
   padding: 0 6px;
   border-color: transparent;
@@ -1272,7 +1272,7 @@ summary.cap {
   color: var(--blue);
   font-size: 13px;
 }
-:is(#command, #goalView) .quiet:hover {
+:is(#command, #goalView, #ruleRows) .quiet:hover {
   text-decoration: underline;
 }
 
@@ -1380,19 +1380,25 @@ summary.cap {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* One can be read in full, or nearly. */
+#hostsTrouble .pill:first-child:not(:only-child) {
+  flex-shrink: 0;
+  max-width: 60%;
+}
 .hosts button {
   flex: none;
   padding: 0 6px;
 }
-#goalFind {
+.find {
   display: flex;
   align-items: center;
   gap: 10px;
 }
-#goalFilter {
+.find input {
   flex: 1;
+  min-width: 0;
 }
-#goalShown:empty {
+:is(#goalShown, #taskShown, #filesNote):empty {
   display: none;
 }
 #moreGoals {
@@ -1608,6 +1614,31 @@ summary.cap {
 .ended .assumed {
   color: var(--blue);
 }
+/* The results of the first items, one below the other. */
+.trial li {
+  display: block;
+}
+.trial a {
+  min-height: 0;
+  display: inline;
+  padding: calc((var(--hit) - 14px) / 2) 0;
+  line-height: 1.6;
+}
+.trial small {
+  overflow-wrap: anywhere;
+}
+.remember {
+  flex-basis: 100%;
+  min-height: var(--hit);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--soft);
+}
+.remember input {
+  flex: none;
+}
 .calm {
   padding: 40px 16px;
   border: 1px dashed var(--edge);
@@ -1776,8 +1807,26 @@ summary.cap {
   font-weight: 500;
   text-decoration: underline;
 }
-#taskGroups {
+#tasks {
   flex: 7 1 520px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  color: var(--mute);
+}
+.pager:empty {
+  display: none;
 }
 #goalSide {
   flex: 3 1 300px;
@@ -2100,6 +2149,90 @@ dialog .inline > :is(#goalAgents, #goalBudget, #machineSlots) {
 #goalRoot {
   margin-top: -8px;
 }
+#eachHelp {
+  margin: -8px 0 8px;
+}
+#fillFiles {
+  margin-top: -6px;
+}
+#filesRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+#filesPattern {
+  flex: 1;
+  min-width: 0;
+}
+#filesNote {
+  flex-basis: 100%;
+}
+#eachLine {
+  flex-basis: 100%;
+  font-weight: 600;
+}
+#goalDialog .actions {
+  flex-wrap: wrap;
+}
+#rulesDialog {
+  width: min(620px, calc(100vw - 24px));
+}
+#ruleRows {
+  margin: 12px 0;
+  padding: 0;
+  list-style: none;
+}
+#ruleRows li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+.ruleText {
+  flex: 1 1 280px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ruleText small {
+  display: block;
+}
+.paused .ruleText > span {
+  color: var(--mute);
+}
+#noRules,
+#noScores {
+  margin: 16px 0;
+}
+#scoresDialog {
+  width: min(760px, calc(100vw - 24px));
+}
+#scores {
+  width: 100%;
+  margin: 14px 0;
+  border-collapse: collapse;
+}
+#scores :is(th, td) {
+  padding: 8px 12px 8px 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+#scores th {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mute);
+}
+#scores td:last-child {
+  white-space: nowrap;
+}
+#scores td:first-child {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
 :is(#writeHelp, #isolateHelp) {
   margin: 0 0 8px 24px;
 }
@@ -2110,7 +2243,7 @@ dialog .inline > :is(#goalAgents, #goalBudget, #machineSlots) {
   margin: 4px 0;
   overflow-wrap: anywhere;
 }
-:is(#goalDialog, #taskDialog, #machineDialog) .actions {
+:is(#goalDialog, #taskDialog, #machineDialog, #eachDialog, #rulesDialog) .actions {
   margin-top: 20px;
   justify-content: flex-end;
   gap: 8px;
@@ -2359,7 +2492,7 @@ dialog .inline > :is(#goalAgents, #goalBudget, #machineSlots) {
     flex-wrap: wrap;
   }
   #hostsText {
-    flex: 1;
+    flex-basis: 100%;
   }
   #hostsTrouble {
     order: 1;
@@ -2490,6 +2623,28 @@ dialog .inline > :is(#goalAgents, #goalBudget, #machineSlots) {
   }
   .taskBody {
     padding-left: 14px;
+  }
+  /* A row of the table becomes a list with names. */
+  #scores thead {
+    display: none;
+  }
+  #scores tr {
+    display: block;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  #scores td,
+  #scores td:last-child {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 2px 0;
+    border: 0;
+    white-space: normal;
+  }
+  #scores td:not(:first-child)::before {
+    content: attr(data-name);
+    color: var(--mute);
   }
   .diffBody {
     grid-template-columns: minmax(0, 1fr);

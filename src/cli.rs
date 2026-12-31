@@ -26,23 +26,31 @@ const HELP: &str = "Tyrant goals · work for many agents, from a terminal
   tyrant goal wait ID [--timeout SECONDS]
                                    Exits with 0 finished, 2 needs you, 3 timeout, 1 error
   tyrant goal diff ID [N]          What the goal or one of its tasks changed
+  tyrant goal rules                Your rules for all goals, or for those in one folder
   tyrant goal help-agent           Text for CLAUDE.md or AGENTS.md, so that agents know all this
 
 Only you, not agents:
   tyrant goal answer ID N TEXT     Answer task N and all others with the same question
-  tyrant goal approve ID           Approve the proposed tasks
+  tyrant goal approve ID           Approve the proposed tasks, or go on after the first items were tried
   tyrant goal retry ID [N]         Try task N again, or every task that failed
   tyrant goal cancel ID N          Cancel a task
   tyrant goal pause ID             Start no new agents
   tyrant goal resume ID            Go on, or start a goal that an agent suggested
   tyrant goal done ID [--discard]  Put the goal away. --discard deletes work that did not land
   tyrant goal merge ID [--yes]     Merge the work into your branch
+  tyrant goal rules add TEXT [--folder DIR]
+  tyrant goal rules remove ID
 
 Options of new:
   --brief TEXT|-      What done looks like. - reads it from stdin
   --cwd DIR           Where the work is. Defaults to the current directory
   --task TEXT         A task: its first line is the title. Repeatable. Without any, a plan is made
   --plan              Make a plan as well
+  --each TEXT         The same task for many items. {item} stands for the item
+  --items FILE|-      The items, one per line
+  --files PATTERN     Files of DIR as items, for example 'src/**/*.py'
+  --try-first         Start with 3 items and wait for you. Default with more than 5
+  --all-at-once
   --edit              Let agents edit files, in a copy per task where DIR is in a Git repository
   --check CMD         Must pass before work counts
   --allow CMD         What Claude Code may run without asking. Repeatable
@@ -73,6 +81,7 @@ Suggest a goal, with one --task for each independent part:
       --brief \"What done looks like, what not to touch, and which files matter.\" \\
       --task \"Port the parser tests\" --task \"Port the network tests\"
 
+For one instruction and many items: --each \"Fix {item}\" --files 'src/**/*.py' (or --items FILE).
 Leave out --task to have an agent plan the work. --brief - reads a long brief from stdin.
 --edit lets agents change files. The command prints the ID of the goal.
 
@@ -88,6 +97,7 @@ needs the human. Tell them what it says and stop waiting. Do not decide for them
 approving and merging are refused for agents.";
 const NOT_RUNNING: &str = "Tyrant is not running. Start it with: tyrant serve";
 const HUMAN: &str = "Only the human can do this. It is waiting in Tyrant's inbox.";
+const RULES: &str = "Only the human can change the rules.";
 const WORKER: &str = "Put more work under \"tasks\" in your report instead.";
 
 type Result<T> = std::result::Result<T, String>;
@@ -239,10 +249,11 @@ const fn kind(name: &'static str, usage: &'static str, least: usize, most: usize
         flags: &[],
     }
 }
-const KINDS: [Kind; 18] = [
+const KINDS: [Kind; 19] = [
     Kind {
         values: &[
-            "brief", "cwd", "task", "check", "allow", "agents", "with", "mode", "limit",
+            "brief", "cwd", "task", "check", "allow", "agents", "with", "mode", "limit", "each",
+            "items", "files",
         ],
         flags: &[
             "plan",
@@ -251,6 +262,8 @@ const KINDS: [Kind; 18] = [
             "no-review",
             "wait",
             "trust-project",
+            "try-first",
+            "all-at-once",
         ],
         ..kind("new", "TITLE [options]", 1, 1)
     },
@@ -284,6 +297,10 @@ const KINDS: [Kind; 18] = [
     Kind {
         flags: &["yes"],
         ..kind("merge", "ID [--yes]", 1, 1)
+    },
+    Kind {
+        values: &["folder"],
+        ..kind("rules", "[add TEXT [--folder DIR] | remove ID]", 0, 2)
     },
     kind("help", "", 0, 0),
 ];
@@ -531,15 +548,49 @@ fn new_goal(
         }
     };
     let tasks: Vec<_> = a.all("task").into_iter().map(new_task).collect();
+    let plan = a.has("plan") || tasks.is_empty() && !a.has("each");
     let review = a.has("review") || runners.len() > 1 && !a.has("no-review");
     Ok(
         json!({"title":a.words[0],"brief":brief,"cwd":cwd,"write":a.has("edit"),"review":review,
         "maxAgents":a.count("agents")?.unwrap_or(4),"runners":runners,"check":a.get("check").unwrap_or(""),
         "commands":a.all("allow"),"decide":decide,"follow":follow,"approve":approve,
-        "budget":a.count("limit")?.unwrap_or(200),"plan":a.has("plan") || tasks.is_empty(),
+        "budget":a.count("limit")?.unwrap_or(200),"plan":plan,
         "trust":a.has("trust-project"),
         "tasks":tasks}),
     )
+}
+
+/// The items of `--each`, as the server wants them. `items` are lines, and `files` it found itself.
+fn new_each(a: &Args, items: &str, files: &Value) -> Result<Value> {
+    if a.has("try-first") && a.has("all-at-once") {
+        return Err("Use either --try-first or --all-at-once.".into());
+    }
+    let Some(task) = a.get("each") else {
+        let lost = ["items", "files", "try-first", "all-at-once"];
+        return match lost.iter().find(|name| a.has(name)) {
+            Some(name) => Err(format!("--{name} needs --each.")),
+            None => Ok(Value::Null),
+        };
+    };
+    if !a.has("items") && !a.has("files") {
+        return Err("Name the items with --items or --files.".into());
+    }
+    if files["more"] == true {
+        return Err("More than 5,000 files match. Use a narrower pattern.".into());
+    }
+    let all = items.lines().map(str::trim).filter(|i| !i.is_empty());
+    let all: Vec<_> = all
+        .chain(list(&files["files"]).filter_map(Value::as_str))
+        .collect();
+    if all.is_empty() {
+        return Err("There are no items.".into());
+    }
+    let first = match (a.has("try-first"), a.has("all-at-once")) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    };
+    Ok(json!({"task":task,"items":all,"tryFirst":first}))
 }
 
 /* Text */
@@ -632,6 +683,10 @@ fn table(rows: &[Vec<String>]) -> String {
     }
     out
 }
+/// Whether the first items are still at work.
+fn tries(g: &Value) -> bool {
+    int(g, "rest") > 0 && int(g, "trying") > 0
+}
 fn live(g: &Value) -> i64 {
     int(g, "total") - int(&g["counts"], "cancelled")
 }
@@ -646,10 +701,16 @@ fn doing(g: &Value) -> String {
         state => all.push(state.unwrap_or("").to_owned()),
     }
     if g["state"] != "done" {
-        for (key, text) in [("asking", "question"), ("proposed", "proposed task")] {
-            if int(c, key) > 0 {
-                all.push(plural(int(c, key), text))
+        let planned = int(c, "proposed") - int(g, "rest");
+        for (n, text) in [(int(c, "asking"), "question"), (planned, "proposed task")] {
+            if n > 0 {
+                all.push(plural(n, text))
             }
+        }
+        if int(g, "rest") > 0 {
+            let tried = int(g, "items") - int(g, "rest");
+            let verb = if tries(g) { "tries" } else { "tried" };
+            all.push(format!("{verb} {tried} of {} first", int(g, "items")))
         }
         if int(c, "failed") > 0 {
             all.push(format!("{} failed", int(c, "failed")))
@@ -736,6 +797,11 @@ fn show_goal(v: &Value, url: &str, look: Look) -> String {
         Some(("An agent suggests this goal. It has not started.", "resume"))
     } else if g["state"] == "done" {
         None
+    } else if int(g, "rest") > 0 && !tries(g) {
+        Some((
+            "The first items were tried. Look at them, then go on with the others.",
+            "approve",
+        ))
     } else if int(g, "held") > 0 {
         Some((
             "The task limit is reached. Raise it in the settings of the goal.",
@@ -786,12 +852,14 @@ fn show_goal(v: &Value, url: &str, look: Look) -> String {
         if rows.is_empty() {
             continue;
         }
-        let left = rows.len().saturating_sub(ROWS);
+        // The server sends only the first of many.
+        let all: i64 = states.iter().map(|(s, _)| int(&v["found"], s)).sum();
+        let left = all - rows.len().min(ROWS) as i64;
         let title = match name {
             "Asks you" if look.agent => "Asks the human",
             name => name,
         };
-        let title = format!("{title} ({})", rows.len());
+        let title = format!("{title} ({all})");
         rows.truncate(ROWS);
         let _ = writeln!(
             out,
@@ -805,7 +873,7 @@ fn show_goal(v: &Value, url: &str, look: Look) -> String {
         match name {
             "Asks you" => look.advice(&mut out, &format!("answer {id} N TEXT")),
             "Failed" => look.advice(&mut out, &format!("retry {id} [N]")),
-            "Proposed" => look.advice(&mut out, &format!("approve {id}")),
+            "Proposed" if int(g, "rest") == 0 => look.advice(&mut out, &format!("approve {id}")),
             _ => (),
         }
     }
@@ -913,6 +981,20 @@ fn show_inbox(v: &Value, look: Look) -> String {
                 let gap = if brief.is_empty() { "" } else { "\n" };
                 (brief + gap + &facts.join(" · "), format!("resume {id}"))
             }
+            "tried" => {
+                head("Tried", &place(""));
+                let row = |t: &Value| {
+                    format!(
+                        "\n#{} {}: {}",
+                        int(t, "n"),
+                        s(t, "title"),
+                        short(&s(t, "text"), 160)
+                    )
+                };
+                let rows: String = list(&i["trial"]).map(row).collect();
+                let text = format!("{}. Continue with the other {count}?{rows}", s(i, "text"));
+                (text, format!("approve {id}"))
+            }
             "budget" => {
                 head("Task limit", &place(""));
                 (s(i, "text"), String::new())
@@ -976,9 +1058,8 @@ fn verdict(g: &Value) -> Option<(i32, &'static str)> {
         Some((0, "Finished."))
     } else if g["state"] == "suggested" {
         Some((2, "The human has not started this goal yet."))
-    } else if ["asking", "failed", "proposed"]
-        .iter()
-        .any(|k| int(c, k) > 0)
+    } else if ["asking", "failed"].iter().any(|k| int(c, k) > 0)
+        || int(c, "proposed") > if tries(g) { int(g, "rest") } else { 0 }
     {
         Some((2, "The human is needed."))
     } else if !busy && g["state"] == "paused" {
@@ -1023,6 +1104,58 @@ fn wait(dir: &Path, id: &str, limit: Option<Duration>) -> Result<(i32, String)> 
         pause = pause.mul_f64(1.3).min(Duration::from_secs(5))
     }
 }
+/// What `tyrant goal rules` does, with what it says.
+fn change_rules(a: &Args, server: &Server) -> Result<(Value, String)> {
+    let words: Vec<_> = a.words.iter().map(String::as_str).collect();
+    if a.has("folder") && words.first() != Some(&"add") {
+        return Err("--folder needs `rules add`.".into());
+    }
+    match words[..] {
+        [] => {
+            let v = server.ask("rules", json!({}))?;
+            let text = show_rules(&v);
+            Ok((v, text))
+        }
+        ["add", text] => {
+            let folder = a.get("folder").map(|dir| {
+                let path = Path::new(dir).canonicalize();
+                path.map_err(|_| format!("There is no folder {dir}."))
+            });
+            let data = json!({"text":text,"folder":folder.transpose()?});
+            let v = server.act("add-rule", "", data)?;
+            let text = format!("Added rule {}.\n", int(&v, "rule"));
+            Ok((v, text))
+        }
+        ["remove", id] => {
+            let id: i64 = id
+                .parse()
+                .map_err(|_| format!("“{id}” is not the ID of a rule."))?;
+            let v = server.act("remove-rule", "", json!({"rule":id}))?;
+            Ok((v, "Removed.\n".into()))
+        }
+        _ => Err("Usage: tyrant goal rules [add TEXT [--folder DIR] | remove ID]".into()),
+    }
+}
+fn show_rules(v: &Value) -> String {
+    let row = |r: &Value| {
+        let folder = match s(r, "folder") {
+            f if f.is_empty() => "everywhere".into(),
+            f => f,
+        };
+        let text = s(r, "text")
+            + if r["enabled"] == true {
+                ""
+            } else {
+                " (paused)"
+            };
+        vec![int(r, "id").to_string(), folder, text]
+    };
+    let rows: Vec<_> = list(&v["rules"]).map(row).collect();
+    if rows.is_empty() {
+        return "No rules.\n".into();
+    }
+    table(&rows)
+}
 fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
     let colour = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let look = Look {
@@ -1038,6 +1171,7 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             put(&format!("{AGENTS}\n"));
             return Ok(0);
         }
+        "rules" if agent.is_some() && !a.words.is_empty() => return Err(RULES.into()),
         name if agent.is_some() && HUMAN_ONLY.contains(&name) => return Err(HUMAN.into()),
         "new" | "add" if std::env::var_os("TYRANT_RUN").is_some() => return Err(WORKER.into()),
         _ => (),
@@ -1056,6 +1190,16 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             read.map_err(|e| format!("The brief could not be read: {e}"))?;
         }
         Ok(text)
+    };
+    let items = || match a.get("items") {
+        None => Ok(String::new()),
+        Some("-") if a.get("brief") == Some("-") => {
+            Err("Only one of --brief and --items can be read from stdin.".to_owned())
+        }
+        Some("-") => {
+            io::read_to_string(io::stdin()).map_err(|e| format!("The items could not be read: {e}"))
+        }
+        Some(file) => fs::read_to_string(file).map_err(|e| format!("{file}: {e}")),
     };
     let waited = |id: &str, limit| -> Result<i32> {
         let (code, text) = wait(dir, id, limit)?;
@@ -1079,6 +1223,14 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
                 false => Value::Null,
             };
             let mut data = new_goal(a, &brief()?, &cwd, &settings, &machines)?;
+            let files = match a.get("files") {
+                Some(p) => server.ask("files", json!({"cwd":cwd,"pattern":p}))?,
+                None => Value::Null,
+            };
+            let each = new_each(a, &items()?, &files)?;
+            if !each.is_null() {
+                data["each"] = each
+            }
             if let Some(by) = &agent {
                 data["suggested"] = json!(true);
                 data["by"] = json!(by)
@@ -1109,6 +1261,11 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
                 "list" => show_list(&v, a.has("all"), look),
                 _ => show_inbox(&v, look),
             });
+            return Ok(0);
+        }
+        "rules" => {
+            let (v, text) = change_rules(a, &server)?;
+            say(&v, &|| text.clone());
             return Ok(0);
         }
         _ => (),
@@ -1167,14 +1324,38 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             let text = format!("Answered {}.", plural(int(&v, "done"), "task"));
             (v, text)
         }
-        "approve" => (act("approve-plan", json!({}))?, "Approved.".into()),
+        "approve" => {
+            let v = detail()?;
+            let g = &v["goal"];
+            let rest = int(g, "rest");
+            // Follow-ups of the first items come before the other items.
+            if rest > 0 && rest == int(&g["counts"], "proposed") {
+                if tries(g) {
+                    return Err("The first items are not finished yet.".into());
+                }
+                (
+                    act("continue", json!({}))?,
+                    format!("Started the other {rest}."),
+                )
+            } else {
+                (act("approve-plan", json!({}))?, "Approved.".into())
+            }
+        }
         "retry" => {
             let ns = match a.words.get(1) {
                 Some(_) => vec![a.n(1)?],
                 None => {
-                    let v = detail()?;
-                    let failed = list(&v["tasks"]).filter(|t| t["state"] == "failed");
-                    failed.map(|t| int(t, "n")).collect()
+                    let mut ns = vec![];
+                    for offset in (0..).step_by(goals::PAGE) {
+                        let more = json!({"id":id,"state":"failed","offset":offset});
+                        let v = server.ask("goal", more)?;
+                        let failed = list(&v["tasks"]).filter(|t| t["state"] == "failed");
+                        ns.extend(failed.map(|t| int(t, "n")));
+                        if list(&v["tasks"]).count() < goals::PAGE {
+                            break;
+                        }
+                    }
+                    ns
                 }
             };
             if ns.is_empty() {
@@ -1461,6 +1642,47 @@ mod tests {
         }
     }
     #[test]
+    fn items_come_from_lines_and_files() {
+        let make = |line: &[&str], items: &str, files: Value| {
+            let line: Vec<_> = ["new", "Ship"].iter().chain(line).copied().collect();
+            new_each(&args(&line).unwrap(), items, &files)
+        };
+        assert_eq!(
+            make(&["--task", "x"], "", Value::Null).unwrap(),
+            Value::Null
+        );
+        let each = ["--each", "Fix {item}", "--items", "-", "--files", "*"];
+        assert_eq!(
+            make(&each, " a \n\nb\n", json!({"files":["c"],"more":false})).unwrap(),
+            json!({"task":"Fix {item}","items":["a","b","c"],"tryFirst":null})
+        );
+        for (flag, first) in [("--try-first", true), ("--all-at-once", false)] {
+            let line = [&each[..], &[flag]].concat();
+            assert_eq!(make(&line, "a", Value::Null).unwrap()["tryFirst"], first)
+        }
+        assert!(make(&each, "\n", json!({"files":[]})).is_err());
+        assert!(make(&each, "a", json!({"files":[],"more":true})).is_err());
+        assert!(make(&each[..2], "", Value::Null).is_err());
+        assert!(make(&["--items", "-"], "a", Value::Null).is_err());
+        assert!(
+            make(
+                &[&each[..], &["--try-first", "--all-at-once"]].concat(),
+                "a",
+                Value::Null
+            )
+            .is_err()
+        );
+        let line: Vec<_> = ["new", "Ship"].iter().chain(&each).copied().collect();
+        let v = new_goal(
+            &args(&line).unwrap(),
+            "",
+            Path::new("/w"),
+            &Value::Null,
+            &Value::Null,
+        );
+        assert_eq!(v.unwrap()["plan"], false);
+    }
+    #[test]
     fn an_id_may_be_short() {
         let find =
             |start: &str| full_id(start, ["abc1", "abd2", "ab"].iter().map(|s| s.to_string()));
@@ -1485,6 +1707,12 @@ mod tests {
                 "{key}"
             )
         }
+        let trial = |trying| {
+            let g = json!({"state":"active","finished":false,"rest":7,"trying":trying,
+                "counts":{"proposed":7,"running":trying,"done":3-trying}});
+            verdict(&g).map(|(code, _)| code)
+        };
+        assert_eq!((trial(1), trial(0)), (None, Some(2)));
         assert_eq!(end("active", false, json!({"todo":1})), None);
         assert_eq!(end("active", false, json!({"checking":1})), None);
         assert_eq!(end("paused", false, json!({"todo":1,"running":1})), None);

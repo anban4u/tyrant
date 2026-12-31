@@ -108,18 +108,40 @@ without asking", such as `cargo test`. Codex follows its own sandbox.
 Agents are read-only unless you allow edits for that goal. Goals are saved in
 `~/.tyrant/tyrant.db`, and running agents carry on if Tyrant restarts.
 
+### One instruction, hundreds of items
+
+Choose **The same task for many items** to run one instruction on every file,
+folder or line of a list, up to 5,000. Write `{item}` where the item belongs, and
+let "Fill in files…" list files by a pattern such as `src/**/*.py`.
+
+**Try a few first** runs three items and then waits. Look at the results, change
+the instruction if you need to, and only then let the rest go.
+
+![Three of 61 items were tried; the rest wait for your decision (test data)](docs/each.png)
+
+```sh
+tyrant goal new "Type hints" --edit --check "mypy src" \
+  --each "Add type hints to {item}. Change nothing else." --files "src/**/*.py"
+```
+
 ### Built so that you are not the bottleneck
 
 - **One card per matter.** If 40 agents ask the same question or fail for the same
   reason, you see one card and answer once.
 - **Never twice.** Your answer is shared with every later agent on that goal, and
   the same question is answered for you if it comes up again.
+- **Standing rules.** Tick "Remember for all goals in this folder" when you
+  answer, and the answer holds for every goal there. Add your own under
+  **Rules**. Agents see the rules that apply in every task; they cannot create
+  them.
 - **While you are away.** For each goal, choose whether Tyrant asks you about
   everything, starts plans and follow-up tasks by itself, or also decides open
   questions. In the last mode agents take the option that is easiest to undo and
   list it under **Assumptions**, where you can correct it later. A limit on the
   number of tasks keeps this in bounds.
 - **Always yours:** merging into your branch and raising that limit.
+- **Scorecard.** See how often each agent and model passes the first time, how
+  long it takes and what goes wrong, to decide whom to trust with what.
 - **Notifications.** Press the bell to be told about new decisions while the
   Tyrant page is open in the background.
 
@@ -357,7 +379,8 @@ python3 tests/smoke.py node tests/browser.cjs
 | `src/agents.rs` | Launch and control managed Codex and Claude Code sessions |
 | `src/connect.rs` | Live status, SSH peers, optional Rex integration |
 | `src/usage.rs` | Accounts, limit windows, Claude status-line capture |
-| `src/goals.rs` | Goals, tasks, notes and events; prompts and reports |
+| `src/goals.rs`, `src/goals/` | Goals, tasks, notes and events; prompts and reports; many items, rules, scorecard |
+| `src/files.rs` | File patterns |
 | `src/worker.rs` | Runs goal agents and decides what starts next |
 | `src/machine.rs`, `src/host.rs` | Agents on other machines: this side and the far side |
 | `src/tree.rs` | Git worktrees, landing and merging |

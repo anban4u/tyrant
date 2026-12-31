@@ -526,6 +526,9 @@ fn outcome(dir: &Path, code: i32) -> Outcome {
         let (mut result, mut said) = (None, String::new());
         let mut history = History::default();
         for v in values(&first).chain(values(&last)) {
+            if v["type"] == "system" && v["subtype"] == "init" {
+                end.model = v["model"].as_str().unwrap_or("").into()
+            }
             if v["type"] == "rate_limit_event" {
                 history.claude_event(&v);
                 let rate = &v["rate_limit_info"];
@@ -681,7 +684,12 @@ fn keep(store: &Store, runs: &Path, id: &str) -> Result<()> {
 fn land(store: &Store, runs: &Path, l: &Landing) -> Result<()> {
     let result = try_land(store, runs, l);
     if let Err(e) = result {
-        store.returned(l, &format!("The work could not be landed. {e}"), true)?
+        store.returned(
+            l,
+            "failed",
+            &format!("The work could not be landed. {e}"),
+            true,
+        )?
     }
     Ok(())
 }
@@ -693,7 +701,7 @@ fn try_land(store: &Store, runs: &Path, l: &Landing) -> Result<()> {
     if !l.accepted()
         && let Some(why) = fault(&runs.join(&l.run))
     {
-        return store.returned(l, &why, false);
+        return store.returned(l, "failed", &why, false);
     }
     // The human accepts whatever there is, also from an attempt before the last one.
     let run = match l.accepted() {
@@ -702,7 +710,7 @@ fn try_land(store: &Store, runs: &Path, l: &Landing) -> Result<()> {
     };
     let run = run.as_ref().unwrap_or(&l.run);
     if trees.tip(run).is_none() && !l.made.is_empty() && !trees.holds(&l.made) {
-        return store.returned(l, GONE, true);
+        return store.returned(l, "failed", GONE, true);
     }
     match trees.merge(run, &format!("{} (#{})", l.title, l.n))? {
         Merge::Landed(commit) => {
@@ -714,7 +722,7 @@ fn try_land(store: &Store, runs: &Path, l: &Landing) -> Result<()> {
             let text = format!(
                 "Your work conflicts with work that landed meanwhile, in: {files}. The earlier attempt is on branch {branch}; bring it over to the current state and resolve the conflict."
             );
-            store.returned(l, &text, false)?
+            store.returned(l, "conflict", &text, false)?
         }
         Merge::Made {
             before,
@@ -739,7 +747,7 @@ fn try_land(store: &Store, runs: &Path, l: &Landing) -> Result<()> {
                         "The check failed{place} (exit {code}): {}",
                         tail(&log, 1500)
                     );
-                    return store.returned(l, &text, false);
+                    return store.returned(l, "check", &text, false);
                 }
             }
             let commit = trees.short(&after)?;
@@ -1197,6 +1205,10 @@ mod tests {
         check(0, "said", true, "");
         put("err.txt", &format!("{}é\n", "e".repeat(400)));
         check(1, "said", false, &format!("{}é", "e".repeat(299)));
+        assert_eq!(outcome(&dir, 0).model, "");
+        let init = r#"{"type":"system","subtype":"init","model":"claude-x-1"}"#;
+        put("out.jsonl", &format!("{init}\n{said}\n"));
+        assert_eq!(outcome(&dir, 0).model, "claude-x-1");
         let failed = json!({"type":"result","result":"Login expired","is_error":true});
         put("out.jsonl", &format!("{said}\n{failed}\n"));
         check(0, "Login expired", false, "Login expired");

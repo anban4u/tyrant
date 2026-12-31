@@ -168,6 +168,14 @@ operator manages; sessions are detail underneath it.
   one card and one action. An answer returns the tasks to the queue; the next
   worker sees the question and the answer. The same question later in the goal
   gets the same answer, at most twice per task.
+- **Many items, tried first.** One template and up to 5,000 items make one task
+  each. With a trial, three start and the others stay `proposed` in every mode
+  until the human continues, changes the template or stops.
+- **Rules belong to the human.** A rule holds everywhere or in one folder, is part
+  of every prompt there, and answers the exact question it came from. Only the
+  human can create one.
+- **Outcomes are recorded.** The fate of every attempt at a work task is one row
+  with agent, model and duration. The scorecard reads them; routing does not.
 - **Agents may suggest, the human starts.** `tyrant goal` talks to the running
   server, the only writer, through its HTTP API and `server.json` (mode 0600). A
   caller with an agent's environment variables counts as an agent: its goals are
@@ -254,20 +262,14 @@ Security Policy, no inline script or style, bodies capped at 64 KB.
 
 In rough order:
 
-1. **One instruction, many items.** A task per file, folder or line, from one
-   template.
-2. **Standing rules.** A decision that holds for every goal, or for every goal in
-   one folder.
-3. **A scorecard** of agents and models: how often their work passes the first
-   time.
-4. **More agents** as workers. Both candidates need work before they can keep the
+1. **More agents** as workers. Both candidates need work before they can keep the
    promises above. OpenCode (tried: 1.17.8) runs plugins and MCP servers of the
    repository unless `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `--pure` stop it,
    which is not verified, and two runs at the same time can fail with "database
    is locked". Gemini CLI (0.7.0) has no switch to ignore a project's settings.
-5. **Durable interactive sessions.** A journal per managed session so a restart
+2. **Durable interactive sessions.** A journal per managed session so a restart
    can reattach to it.
-6. **Rex bindings.** Join a pane to a session only through a trusted runtime
+3. **Rex bindings.** Join a pane to a session only through a trusted runtime
    signal or an explicit user binding, re-verified on reconnect.
 
 ## Acceptance checks for the planned work

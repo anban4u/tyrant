@@ -51,7 +51,7 @@ def work(prompt):
   if 'The check failed' in own:name='good.txt'
   file=Path(name)
   # Someone else's line is kept once Tyrant told about it.
-  old=file.read_text() if 'conflicts' in own and file.exists() else ''
+  old=file.read_text() if 'Your work conflicts' in own and file.exists() else ''
   file.parent.mkdir(parents=True,exist_ok=True)
   file.write_text(old+text+'\n')
  for name in re.findall(r'\[fake:read:([^\]]+)\]',own):done['summary']+=': '+Path(name).read_text().strip()
@@ -144,6 +144,7 @@ elif tool=='claude':
   sid=args[args.index('--session-id')+1]
   assert args[:9]==['-p','--output-format','stream-json','--verbose','--permission-mode','acceptEdits' if WRITE in prompt else 'plan','--permission-prompts','none','--session-id'],args
   with (Path.home()/'argv').open('a') as f:f.write(json.dumps(dict(cwd=os.getcwd(),args=args[10:],run=os.environ.get('TYRANT_RUN')))+'\n')
+  send(type='system',subtype='init',session_id=sid,model=args[args.index('--model')+1] if '--model' in args else 'claude-opus-5')
   # Claude Code runs what a project says, unless it is told to use the settings of the user only.
   hooks=Path('.claude/settings.json')
   if '--setting-sources' not in args and hooks.exists():
@@ -335,7 +336,7 @@ CLAUDE=dict(agent='Claude Code',profile='',model='')
 OWN=['--setting-sources','user','--strict-mcp-config']
 def create(title,*briefs,**data):
     data=dict(dict(action='create',title=title,brief='Test goal',cwd='.',write=False,maxAgents=8,review=False,plan=False,runners=[CODEX,CLAUDE]),**data)
-    return goal(tasks=[dict(title=f'{title} {i}',brief=b) for i,b in enumerate(briefs,1)],**data)['id']
+    return goal(**dict(dict(tasks=[dict(title=f'{title} {i}',brief=b) for i,b in enumerate(briefs,1)]),**data))['id']
 
 def tasks(id_):
     return api('goal',id=id_)['tasks']
@@ -486,6 +487,27 @@ def matters(width):
     ended=[create(f'Small fix {i}','plain') for i in range(6)]
     for g in ended:settle(g,'done')
     return dict(ids=dict(ask=ask,failed=failed,alone=alone),ended=ended)
+
+def outcomes(data,*rows):
+    """Fill the scorecard: (agent, model, passed at once, minutes, {problem: count})."""
+    all_,at=[],int(time.time()*1000)
+    for agent,model,passed,minutes,bad in rows:
+        ends=['passed']*passed+[k for k,n in bad.items() for _ in range(n)]
+        for i,end in enumerate(ends):
+            n=len(all_)
+            all_.append((f'old-{n}-1',at-n*60000,'old',n,agent,model,end,int(60*minutes*(.5+i/len(ends)))))
+    edit(data,"INSERT INTO outcomes VALUES(?,?,?,?,'',?,'',?,'work',?,?,0)",all_)
+def lists(width,root):
+    """Files for a goal with a task for each, a goal of 450 tasks, a question, and a scorecard."""
+    data=root/'.tyrant'
+    repository(root,'shop',**{f'src/{"deep/"*(i%2)}part_{i:02}.py':'' for i in range(60)})
+    long=every('Read every page','Read {item}',[f'page {i}' for i in range(1,451)],suggested=True)
+    edit(data,"UPDATE tasks SET state='done',result='Read.',updated=n WHERE goal=?",[(long,)])
+    edit(data,"UPDATE goals SET state='paused' WHERE id=?",[(long,)])
+    outcomes(data,('Claude Code','claude-opus-5',88,9,dict(rejected=7,check=4)),('Codex','',41,14,dict(check=12,conflict=5)),('Codex','a-model-with-a-very-long-name-2026-12-01',4,31,dict(failed=2)))
+    ask=[create(f'{t} {width}','[fake:ask:Which currency should the prices have?]',cwd='shop') for t in ('Show the prices','Print the receipts')]
+    for g in ask:settle(g,'asking')
+    return dict(ids=dict(long=long,first=ask[0],second=ask[1]))
 
 def stop(p):
     p.terminate()
@@ -1417,6 +1439,29 @@ def cli(root,data):
         assert tyrant('cancel',g,'3')=='Cancelled.' and tyrant('retry',g,code=1)=='No task failed.'
         assert tyrant('retry',g,'3')=='1 task will be tried again.' and tyrant('cancel',g,'3')=='Cancelled.'
         tyrant('wait',g,'--timeout','30')
+        # The same task for many items, from a file, from stdin and by a pattern.
+        out=tyrant('new','Items','--each','Read {item}','--items','-','--files','app/*','--with','codex',cwd=top,stdin='one\n\ntwo\none\nthree\nfour\nfive\n')
+        g=out.split()[0]
+        assert tyrant('wait',g,code=2).startswith('The human is needed.') and len(tasks(g))==6
+        assert 'The first items were tried.' in tyrant('show',g) and 'tried 3 of 6 first' in tyrant('list')
+        assert '3 of 6 tried. Continue with the other 3?' in tyrant('inbox') and '#1 Read one: Finished: Read one' in tyrant('inbox') and f'approve {g}' in tyrant('inbox')
+        assert tyrant('approve',g,CLAUDECODE='1',code=1)==human
+        assert tyrant('approve',g)=='Started the other 3.'
+        assert 'Finished.' in tyrant('wait',g) and tasks(g)[5]['title']=='Read app/line.txt'
+        (root/'items').write_text('a\nb\n')
+        g=tyrant('new','Few','--each','Read it','--items',str(root/'items'),'--all-at-once','--with','codex','--wait').split()[0]
+        assert [t['item'] for t in tasks(g)]==['a','b']
+        g=tyrant('new','Idea','--each','Read {item}','--items',str(root/'items'),CLAUDECODE='1').split()[0]
+        assert card(g,'goal')['count']==2
+        goal(action='discard',id=g)
+        for args in (['--each','x'],['--items','-'],['--each','x','--files','none/*'],['--each','x','--items','/none'],['--each','x','--items',str(root/'items'),'--task','y']):tyrant('new','x',*args,code=1,cwd=top)
+        # Rules are the human's. Agents may read them.
+        assert tyrant('rules')=='No rules.' and tyrant('rules','add','Use  tabs')=='Added rule 1.'
+        assert tyrant('rules','add','Only here','--folder','.',cwd=top)=='Added rule 2.'
+        for args in (['add','x'],['remove','1']):assert tyrant('rules',*args,code=1,CLAUDECODE='1')=='Only the human can change the rules.'
+        assert tyrant('rules',CLAUDECODE='1').splitlines()==[f'2  {top.resolve()}  Only here','1  everywhere'.ljust(len(f'2  {top.resolve()}'))+'  Use tabs']
+        for n in '12':assert tyrant('rules','remove',n)=='Removed.'
+        assert tyrant('rules','remove','1',code=1)=='Unknown rule' and tyrant('rules','drop',code=1).startswith('Usage: ')
         # A plan, and time that runs out.
         g=tyrant('new','Plan','--brief','[fake:plan]','--cwd','..','--cwd','site').split()[0]
         tyrant('wait',g,code=2)
@@ -1468,6 +1513,124 @@ def cli(root,data):
         p.send_signal(signal.SIGINT)
         assert p.wait(timeout=5)==-signal.SIGINT and tyrant('list',code=1)==down
     finally:stop(p)
+
+def counts(id_):
+    return {k:n for k,n in api('goal',id=id_)['goal']['counts'].items() if n}
+def every(title,task,items,**data):
+    """A goal with the same task for many items."""
+    return create(title,**dict(dict(tasks=None,each=dict(task=task,items=items),maxAgents=64),**data))
+def each(root,data):
+    """One instruction for many items, rules that hold for a folder, and the scorecard."""
+    top=repository(root,'shop',**{f'src/{n}.py':'' for n in ('a','b','deep/c')},**{'docs/index.md':''})
+    (top/'src/new.py').touch()
+    loose=root/'workspace/loose'
+    for f in ('x.py','sub/y.py','.hidden/z.py','node_modules/m.py'):
+        (loose/f).parent.mkdir(parents=True,exist_ok=True)
+        (loose/f).touch()
+    (loose/'out').symlink_to(root)
+    with served(root,'--max-agents','64'):
+        found=lambda cwd,pattern:api('files',cwd=cwd,pattern=pattern)
+        assert found('shop','src/**/*.py')==dict(files=['src/a.py','src/b.py','src/deep/c.py'],more=False)
+        assert found('shop/src','*.py')['files']==['a.py','b.py']
+        assert found('loose','**/*.py')['files']==['sub/y.py','x.py'] and found('loose','out/**')['files']==[]
+        for bad in (dict(cwd='..',pattern='*'),dict(cwd='shop',pattern=' ')):api('files',400,**bad)
+        for bad in (dict(items=[]),dict(items=['x'*501]),dict(items=[str(i) for i in range(5001)]),dict(items=['a'],task=' '),dict(items='a')):
+            goal(400,action='create',title='x',cwd='.',runners=[CODEX],each=dict(dict(task='Do {item}'),**bad))
+        # Three are tried, and nothing else starts until the human has seen them, in any mode.
+        names=[f'page {i}' for i in range(1,301)]
+        g=every('Pages','Look at {item}',names+['page 7',' '],decide='decide',follow='run',approve='auto')
+        assert api('goal',id=g)['goal']['budget']==300 and not inbox(g)
+        until(lambda:inbox(g))
+        i=card(g,'tried')
+        assert (i['count'],i['tried'],i['items'],[t['text'] for t in i['trial']])==(297,3,300,[f'Finished: Look at page {n}' for n in (1,2,3)])
+        assert goal(400,action='approve-plan',id=g)['error']==goal(400,action='reject-plan',id=g)['error']=='Task changed. Reload the goal.'
+        time.sleep(1.2)
+        assert counts(g)==dict(done=3,proposed=297) and len(inbox(g))==1
+        goal(400,action='continue',id=g,task='')
+        begin=time.monotonic()
+        goal(action='continue',id=g,task='Check twice')
+        assert goal(400,action='continue',id=g)['error']=='Task changed. Reload the goal.'
+        until(lambda:counts(g)==dict(done=300),60)
+        took=time.monotonic()-begin
+        last=api('task',id=g,n=300)['task']
+        assert (last['title'],last['brief'],last['result'])==('Check twice','Check twice\nItem: page 300','Finished: Check twice')
+        assert api('task',id=g,n=3)['task']['brief']=='Look at page 3' and inbox(g)[0]['kind']=='finished'
+        v=api('goal',id=g,filter='page 299')
+        assert [t['n'] for t in v['tasks']]==[299] and v['found']['done']==1
+        # Stop after the trial.
+        g=every('Stop','Try {item}',names[:10])
+        until(lambda:inbox(g))
+        goal(action='stop-each',id=g)
+        assert counts(g)==dict(done=3,cancelled=7) and inbox(g)[0]['kind']=='finished'
+        # Five thousand items: in every state, with long texts.
+        names=[f'app/module{i%40}/component_{i}.py' for i in range(5000)]
+        at=time.monotonic()
+        g=every('Everything','Add type hints to {item}\n'+'Change nothing else. '*40,names,suggested=True)
+        made=time.monotonic()-at
+        edit(data,"""UPDATE tasks SET state=CASE n%10 WHEN 0 THEN 'todo' WHEN 1 THEN 'failed' WHEN 2 THEN 'proposed' WHEN 3 THEN 'cancelled' ELSE 'done' END,
+            result=?,feedback=?,updated=n WHERE goal=?""",[('Added the hints. '*120,'Could not import it. '*40,g)])
+        edit(data,"UPDATE goals SET state='paused' WHERE id=?",[(g,)])
+        def best(**ask):
+            took=[]
+            for _ in range(7):
+                at=time.monotonic()
+                v=api('goal',id=g,**ask)
+                took.append((time.monotonic()-at)*1000)
+            return min(took),len(json.dumps(v,ensure_ascii=False,separators=(',',':')).encode()),v
+        ms,size,v=best()
+        assert len(v['tasks'])==1000 and v['found']==v['goal']['counts'] and v['found']['done']==3000
+        assert ms<100 and size<1e6,(ms,size)
+        page=api('goal',id=g,state='done',offset=2900)
+        assert len(page['tasks'])==100 and set(page)=={'tasks','found'}
+        slow,_,v=best(filter='component_4711.py')
+        assert [t['n'] for t in v['tasks']]==[4712] and slow<100,slow
+        assert 4712 in [t['n'] for t in api('goal',id=g,n=4712)['tasks']]
+        print(f'Items: 297 tasks in {took:.1f} s. A goal of 5,000: made in {made*1000:.0f} ms, read in {ms:.1f} ms with {size/1000:.0f} KB, filtered in {slow:.1f} ms')
+        goal(action='state',id=g,state='done')
+
+        # A rule answers the same question in the same repository, and nowhere else.
+        ask='[fake:ask:Which currency?]'
+        first,near,far=[create(t,ask,cwd=c) for t,c in (('First','shop/app'),('Far','loose'),('Near','loose'))]
+        until(lambda:all(inbox(x) for x in (first,near,far)))
+        goal(action='answer',id=first,n=1,answer='euro',remember=True)
+        rule,=api('rules')['rules']
+        assert (rule['text'],rule['folder'],rule['goal'],rule['enabled'])==('Which currency? → euro',str(top.resolve()),first,True)
+        g=create('Docs',ask,cwd='shop/docs')
+        settle(g,'done')
+        v=api('goal',id=g)
+        assert v['tasks'][0]['answer']=='euro' and any(e['text']=='Answered by your rule: euro' for e in v['events'])
+        assert '\n## Rules from the human\n\n- Which currency? → euro\n' in json.loads((data/'runs'/(g+'-1-1')/'spec.json').read_text())['prompt']
+        g=create('Loose',ask,cwd='loose')
+        until(lambda:inbox(g))
+        assert states(g)==['asking']
+        for bad in (dict(text=''),dict(text='x'*501),dict(text='x',folder=str(root)),dict(text='x',folder='none')):goal(400,action='add-rule',**bad)
+        n=goal(action='add-rule',text='Write plain words',folder='loose')['rule']
+        goal(action='update-rule',rule=n,text='Write short words',folder='',enabled=False)
+        assert [(r['text'],r['folder'],r['enabled']) for r in api('rules')['rules']]==[('Write short words','',False),('Which currency? → euro',str(top.resolve()),True)]
+        goal(action='remove-rule',rule=n)
+        goal(400,action='remove-rule',rule=n)
+
+        # The scorecard after a known mix.
+        mix=dict(CLAUDE,model='mix-1')
+        a=create('Mix',*['plain']*8,'[fake:fail]','[fake:fail]','[fake:ask]',runners=[mix],maxAgents=16)
+        b=isolated('shop','Checked','[fake:write:bad.txt:x]',check='test -f good.txt',runners=[mix])
+        c=isolated('shop','Clash',*[f'[fake:sleep:1][fake:write:app/line.txt:{x}]' for x in 'xy'],runners=[mix])
+        d=create('Reviewed','[fake:reviewfail]','plain',runners=[mix],review=True)
+        until(lambda:states(a)[8:]==['failed','failed','asking'])
+        goal(action='answer',id=a,n=11,answer='eu')
+        settle(a,*['done']*8,'failed','failed','done')
+        settle(b,'done')
+        settle(c,'done','done')
+        until(lambda:states(d)[:2]==['done']*2)
+        score,=[x for x in api('scores',days=30)['scores'] if x['model']=='mix-1']
+        assert score['results']==dict(passed=14,failed=6,asked=1,check=1,conflict=1,rejected=1),score
+        # Of 16 tasks, 11 passed the first time: 8 and the one that asked, one of those that clashed, one of the reviewed.
+        assert [score[k] for k in ('attempts','tasks','fresh','passed','problem')]==[24,16,16,11,'failed'],score
+        assert score['share']==11/16 and 0<=score['minutes']<1
+        named={(x['agent'],x['model']) for x in api('scores')['scores']}
+        assert named=={('Claude Code','mix-1'),('Claude Code','claude-opus-5'),('Codex','default model')},named
+    with served(root,'--read-only'):
+        assert api('rules')['rules'] and api('scores')['scores'] and goal(400,action='add-rule',text='x')['error']=='Action unavailable'
 
 def scale(root,data):
     """A thousand tasks, 64 at once."""
@@ -1579,7 +1742,18 @@ def demo(port):
             kinds='unit integration permission migration rendering keyboard error-handling pagination time-zone concurrency'.split()
             jobs=[job(f'Port the {k} tests of {m}',f'Ported {rng.randint(4,38)} {k} tests of {m}. All pass, {rng.uniform(.4,9):.1f} s in parallel.',f'Move the {k} tests of the {m} module to the parallel runner. Remove shared state.',sleep=0 if i<236 else rng.randint(120,3600)) for i,(m,k) in enumerate((m,k) for m in parts for k in kinds)]
             g=add('Move the test suite to the parallel runner','The suite takes 26 minutes because tests share state. Port every module so its tests run in parallel.',jobs,maxAgents=40)
-            reach(g,lambda s:s.count('done')>=236)
+            until(lambda:counts(g).get('done',0)>=236,90)
+            # The same task for many files, after the first three, and rules for all goals.
+            pages=[f'src/{m}/{f}.py' for m in 'billing catalog checkout profile search shipping'.split() for f in 'api forms models queries signals tasks views'.split()]
+            script['Add type hints to src/billing/api.py']=dict(summary='Typed 14 functions. The type checker finds nothing.')
+            script['Add type hints to src/billing/forms.py']=dict(summary='Typed 6 classes. One field may be None, which the old code did not say.')
+            script['Add type hints to src/billing/models.py']=dict(summary='Typed 9 models. Two return types are Any, because the library has no types.')
+            g=add('Type the whole shop','Every module has type hints that the type checker accepts.',None,each=dict(task='Add type hints to {item}\nChange nothing else. Run the type checker on the file.',items=pages))
+            reach(g,lambda s:s.count('done')==3)
+            goal(action='add-rule',text='Write every text that users see in plain English, without exclamation marks.')
+            (root/'workspace/shop').mkdir()
+            goal(action='add-rule',text='Which currency do prices have? → Euro, with two decimals',folder='shop')
+            outcomes(root/'.tyrant',('Claude Code','claude-opus-5',212,11,dict(rejected=14,check=9,conflict=6)),('Claude Code','claude-haiku-5',64,4,dict(check=17,rejected=12)),('Codex','',131,8,dict(conflict=11,check=8)),('Codex','fast',5,3,dict(failed=2)))
             # Two more machines. One of them is out of reach while it works.
             for name in ('build-box','attic'):machine(root,name)
             meet(**{'build-box':8,'attic':4})
@@ -1617,7 +1791,7 @@ def browser(width,part,*command):
                 # A folder for the suggestions of the dialog.
                 (root/'workspace/lately').mkdir()
                 (root/'.codex/sessions'/f'rollout-{B[:-1]}3.jsonl').write_text(json.dumps(dict(type='session_meta',timestamp='2020-01-01T10:00:00Z',payload=dict(id=B[:-1]+'3',cwd=str(root/'workspace/lately'))))+'\n'+json.dumps(dict(type='response_item',timestamp='2020-01-01T10:00:00Z',payload=dict(type='message',role='user',content='Look at the invoices')))+'\n')
-            seeds=json.dumps(dict(root=str(root)) if part=='machines' else matters(width) if part=='attention' else board(width,root/'.tyrant'))
+            seeds=json.dumps(dict(root=str(root)) if part=='machines' else matters(width) if part=='attention' else lists(width,root) if part=='each' else board(width,root/'.tyrant'))
             p=subprocess.Popen([*command,base,width,part],env=dict(os.environ,TYRANT_GOALS=seeds))
             try:
                 if p.wait():sys.exit(1)
@@ -1655,7 +1829,7 @@ def leave(*_):
     sys.exit(1)
 
 # The longest first, so that none of them is left to run alone at the end.
-PARTS=dict(cli=cli,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
+PARTS=dict(cli=cli,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
 def main():
     args=sys.argv[1:]
     if args[:1]==['demo']:return demo(int((args[1:] or [4318])[0]))
@@ -1663,7 +1837,7 @@ def main():
     if args[:1]==['browser']:browser(*args[1:])
     elif args and args[0] in PARTS:
         with home() as root:PARTS[args[0]](root,root/'.tyrant')
-    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Attention at','attention'),('Width','all'),('Machines at','machines')) for w in ('1360','768','390')})
+    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Attention at','attention'),('Width','all'),('Machines at','machines'),('Items at','each')) for w in ('1360','768','390')})
     else:
         together({name:[name] for name in PARTS})
         print('Tyrant smoke checks passed')

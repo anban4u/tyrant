@@ -1,5 +1,5 @@
 /* Run with python3 tests/smoke.py node tests/browser.cjs, with Playwright on NODE_PATH.
-   Arguments: the address, the width and the part: all, machines or attention. */
+   Arguments: the address, the width and the part: all, machines, attention or each. */
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -550,8 +550,176 @@ const width = Number(process.argv[3]);
       await gone(many);
       await page.waitForSelector('#doneToggle:text("Done goals")');
     }
+    // One instruction for many items, long lists of tasks, rules and the scorecard.
+    async function each() {
+      await page.goto(process.argv[2] + '/#/command');
+      await click('#openScores');
+      const scores = page.locator('#scoreRows tr');
+      await scores.first().waitFor();
+      assert.deepEqual(
+        await scores.first().locator('td').allInnerTexts(),
+        ['Claude Code · claude-opus-5', '99', '89%', '9 min', 'Rejected in review (7)'],
+      );
+      assert.match(await scores.last().innerText(), /too few/);
+      await fitsIn('#scoresDialog');
+      await targets('#scoresDialog');
+      await shot('scores');
+      await click('#scoresDialog [data-close]');
+
+      // From a pattern to three agents.
+      await click('#newGoal');
+      assert.ok(!(await page.locator('#eachFields').isVisible()) && !(await page.locator('#eachLine').isVisible()));
+      await page.fill('#goalName', 'Type the shop ' + width);
+      await page.fill('#goalFolder', 'shop');
+      await page.uncheck('#goalReview');
+      await page.check('#startEach');
+      await page.fill('#goalEach', 'Add type hints to {item}\nChange nothing else.');
+      await page.fill('#goalItems', 'README\n README \n\nsrc/part_00.py');
+      assert.equal(await page.innerText('#eachLine'), '2 tasks, 4 agents at once');
+      assert.ok(!(await page.locator('#tryField').isVisible()));
+      await click('#fillFiles');
+      await page.fill('#filesPattern', 'lib/*');
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('#filesNote:text-is("No file matches")');
+      await page.fill('#filesPattern', 'src/**/*.py');
+      await click('#addFiles');
+      await page.waitForSelector('#filesNote:text-is("59 files added")');
+      assert.ok(await page.isChecked('#tryFirst'));
+      assert.equal(
+        await page.innerText('#eachLine'),
+        '61 tasks, 4 agents at once. The first 3 start now, the others when you say so.',
+      );
+      await page.uncheck('#tryFirst');
+      assert.equal(await page.innerText('#eachLine'), '61 tasks, 4 agents at once');
+      await page.check('#tryFirst');
+      await fitsIn('#goalDialog');
+      await targets('#goalDialog');
+      await page.locator('#eachFields').scrollIntoViewIfNeeded();
+      await shot('each');
+      const task = await page.inputValue('#goalEach');
+      await page.fill('#goalEach', '');
+      await click('#saveGoal');
+      assert.match(await page.innerText('#goalError'), /task for each item/);
+      await page.fill('#goalEach', task);
+      confirmed.length = 0;
+      await click('#saveGoal');
+      await page.waitForSelector('#goalHead h1:text("Type the shop")');
+      assert.deepEqual(confirmed, ['Start 3 of 61 agent runs? They use your plans’ limits. The others wait for you.']);
+      const id = new URL(page.url()).hash.split('/').at(-1);
+      const rest = page.locator('.taskGroup[data-key=proposed]');
+      await rest.locator('[data-do=continue]').waitFor();
+      assert.match(await rest.locator('.groupHead').innerText(), /^The other items\s+58\s/i);
+      assert.equal(await rest.locator('[data-do=approve-plan], [data-do=reject-plan]').count(), 0);
+      await fitsIn('#goalView');
+      await targets('#goalView');
+      // One of many.
+      await page.fill('#taskFilter', 'part_42 waiting');
+      await page.waitForSelector('#taskShown:text-is("0 of 61")');
+      await page.fill('#taskFilter', 'PART_42 proposed');
+      await page.waitForSelector('#taskShown:text-is("1 of 61")');
+      assert.match(await page.locator('.task').innerText(), /src\/part_42\.py/);
+      await page.fill('#taskFilter', '');
+      await rest.locator('[data-fold=proposed]:text-is("Show all 58")').click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-key=proposed] .task').length === 58);
+      await shot('goaleach');
+
+      // The card, another instruction, and the rest.
+      await click('.crumb a');
+      const card3 = card('tried', id);
+      assert.match(await card3.innerText(), /3 of 61 tried\. Continue with the other 58\?/);
+      assert.match(await card3.locator('li').first().innerText(), /#1 Add type hints to README\s+Finished: Add type hints to README/);
+      assert.deepEqual(await card3.locator('.acts button').allInnerTexts(), ['Continue', 'Change the instruction', 'Stop']);
+      await fitsIn('#command');
+      await targets('#command');
+      await card3.scrollIntoViewIfNeeded();
+      await shot('tried');
+      await card3.locator('[data-do=instruction]').click();
+      await page.waitForSelector('#eachDialog[open]');
+      assert.equal(await page.inputValue('#eachTask'), 'Add type hints to {item}\nChange nothing else.');
+      await targets('#eachDialog');
+      await shot('instruction');
+      await page.fill('#eachTask', 'Check the types of {item}');
+      await click('#saveEach');
+      await gone(card3);
+      await until(async () => (await api('goal', { id })).goal.counts.done === 61);
+      const named = async (n) => (await api('task', { id, n })).task.title;
+      assert.deepEqual([await named(3), await named(4)].map((t) => t.split(' src')[0]), ['Add type hints to', 'Check the types of']);
+
+      // A long list is shown in pages, and a link leads to any task.
+      await page.goto(process.argv[2] + '/#/goal/' + ids.long);
+      await click('[data-fold=done]:text-is("Show all 450")');
+      const pager = page.locator('[data-key=done] .pager');
+      await pager.locator(':text-is("1–200 of 450")').waitFor();
+      assert.equal(await page.locator('.task').count(), 200);
+      assert.ok(await pager.locator('button').first().isDisabled());
+      for (const next of ['201–400', '401–450']) {
+        await pager.locator('button:text-is("Next")').click();
+        await pager.locator(':text-is("' + next + ' of 450")').waitFor();
+      }
+      await page.waitForFunction(() => document.querySelectorAll('.task').length === 50);
+      assert.equal(await page.locator('.task').first().getAttribute('data-key'), '50');
+      await page.waitForTimeout(2500);
+      assert.equal(await page.locator('.task').count(), 50);
+      await targets('#goalView');
+      await page.goto(process.argv[2] + '/#/goal/' + ids.long + '/7');
+      await row(7).locator('.taskBody :text("Read.")').waitFor();
+      await click('#goalHead [data-do=duplicate]');
+      await page.waitForSelector('#goalDialog[open]');
+      assert.ok(await page.isChecked('#startEach'));
+      assert.equal(await page.inputValue('#goalEach'), 'Read {item}');
+      assert.equal((await page.inputValue('#goalItems')).split('\n').length, 450);
+      await click('#goalDialog [data-close]');
+
+      // An answer that is remembered, on a card and in a goal.
+      await click('.crumb a');
+      const ask = card('ask', ids.first);
+      await ask.locator('.remember input').check();
+      await page.waitForTimeout(2200);
+      assert.ok(await ask.locator('.remember input').isChecked());
+      await ask.locator('.option').first().click();
+      await gone(ask);
+      await click('#goalRows [href="#/goal/' + ids.second + '"]');
+      await row(1).locator('.taskHead').click();
+      await row(1).locator('.remember').waitFor();
+      await targets('#goalView');
+      await row(1).locator('.remember input').check();
+      await row(1).locator('.answer input').fill('pounds');
+      await page.keyboard.press('Enter');
+      await finished(1);
+      await click('.crumb a');
+      await click('#openRules');
+      const rules = page.locator('#ruleRows li');
+      await rules.first().waitFor();
+      assert.equal(await rules.count(), 1);
+      assert.match(await rules.innerText(), /Which currency should the prices have\? → pounds\s+In .*\/workspace\/shop · since \d* ?\w+/);
+      await page.fill('#ruleText', 'Write plain words');
+      await click('#saveRule');
+      await page.waitForFunction(() => document.querySelectorAll('#ruleRows li').length === 2);
+      assert.match(await rules.first().innerText(), /^Write plain words\s+Everywhere/);
+      await page.fill('#ruleText', 'Never');
+      await page.fill('#ruleFolder', '/');
+      await click('#saveRule');
+      await page.waitForSelector('#ruleError:text("within the configured workspace")');
+      assert.match(errors.join(), /^[^,]*status of 400[^,]*$/);
+      errors.length = 0;
+      await rules.first().locator('[data-do=edit]').click();
+      assert.equal(await page.inputValue('#ruleText'), 'Write plain words');
+      await page.fill('#ruleText', 'Write plain words, without exclamation marks');
+      await click('#saveRule');
+      await rules.first().locator(':text-is("Write plain words, without exclamation marks")').waitFor();
+      await rules.last().locator('[data-do=pause]').click();
+      await rules.last().locator('small:text("Paused")').waitFor();
+      await fitsIn('#rulesDialog');
+      await targets('#rulesDialog');
+      await shot('rules');
+      confirmed.length = 0;
+      await rules.last().locator('[data-do=delete]').click();
+      await page.waitForFunction(() => document.querySelectorAll('#ruleRows li').length === 1);
+      assert.match(confirmed.join(), /^Delete the rule “Which currency/);
+      await click('#rulesDialog [data-close]');
+    }
     // Checked against servers of their own, at the same time as the rest.
-    const own = { machines, attention }[process.argv[4]];
+    const own = { machines, attention, each }[process.argv[4]];
     if (own) {
       await own();
       assert.deepEqual(errors, []);
@@ -729,10 +897,10 @@ const width = Number(process.argv[3]);
     await page.unroute('**/api/overview');
 
     // Half-typed answers survive updates.
-    await card('ask', ids.ask).locator('input').fill('half an answer');
+    await card('ask', ids.ask).locator('.answer input').fill('half an answer');
     await page.evaluate(() => window.eval('loadOverview')());
-    assert.equal(await card('ask', ids.ask).locator('input').inputValue(), 'half an answer');
-    await card('ask', ids.ask).locator('input').fill('');
+    assert.equal(await card('ask', ids.ask).locator('.answer input').inputValue(), 'half an answer');
+    await card('ask', ids.ask).locator('.answer input').fill('');
 
     // Answer, approve, retry and close from the inbox.
     await card('ask', ids.ask).locator('.option').first().click();
@@ -922,6 +1090,7 @@ const width = Number(process.argv[3]);
     await shot('unmerged');
     // A copy starts from everything the human set, and leaves no draft behind.
     await click('#goalHead [data-do=duplicate]');
+    await page.waitForSelector('#goalDialog[open]');
     assert.equal(await page.innerText('#goalDialogTitle'), 'New goal');
     assert.deepEqual(
       [

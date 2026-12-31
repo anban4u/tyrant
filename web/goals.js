@@ -56,7 +56,14 @@ const pressing = () => Date.now() - pressed < 2000;
 // Being typed in, or waiting for the server.
 const held = (el) =>
   !!el.dataset.busy ||
-  [...el.querySelectorAll('input')].some((i) => i.value || i === document.activeElement);
+  [...el.querySelectorAll('input')].some(
+    (i) => (i.type === 'checkbox' ? i.checked : i.value) || i === document.activeElement,
+  );
+function empty(el) {
+  for (const i of el.querySelectorAll('input'))
+    if (i.type === 'checkbox') i.checked = false;
+    else i.value = '';
+}
 // The page allows no inline styles, so widths are set from here.
 function fill(box) {
   for (const el of box.querySelectorAll('[data-width]')) el.style.width = el.dataset.width + '%';
@@ -254,14 +261,16 @@ const decideApproval = (action) => (t) =>
   api('action', { action, id: t.session, version: t.version, request: crypto.randomUUID() });
 const changes = {
   // Everyone who asks the same by now gets the answer from a card.
-  answer: (t, answer) =>
-    goalAction('answer', { id: t.goal, n: t.n, answer, ...(t.key && { all: true, key: t.key }) }),
+  answer: (t, answer, remember) =>
+    goalAction('answer', { id: t.goal, n: t.n, answer, remember, ...(t.key && { all: true, key: t.key }) }),
   retry: about('retry'),
   accept: about('accept'),
   cancel: about('cancel'),
   approve: (t) => goalAction('approve-plan', { id: t.goal, ns: [t.n] }),
   'approve-plan': (t) => goalAction('approve-plan', { id: t.goal }),
   'reject-plan': (t) => goalAction('reject-plan', { id: t.goal }),
+  continue: (t) => goalAction('continue', { id: t.goal }),
+  'stop-each': (t) => goalAction('stop-each', { id: t.goal }),
   active: setState('active'),
   paused: setState('paused'),
   // What did not land goes with the goal, but only if the human says so.
@@ -299,6 +308,7 @@ const questions = {
     (t.count > 1 ? 'Cancel these ' + t.count + ' tasks?' : 'Cancel the task “' + t.title + '”?') +
     (t.unlanded ? ' Work that did not land will be deleted.' : ''),
   'reject-plan': (t) => 'Reject all proposed tasks of “' + t.goalTitle + '”?',
+  'stop-each': (t) => 'Stop here? The other ' + plural(t.rest, 'task') + ' will be cancelled.',
   discard: (t) => 'Discard the suggested goal “' + t.goalTitle + '”?',
   'remove-machine': (t) => 'Remove “' + t.name + '”? Goals that use only this machine will wait.' +
     // Running tasks prevent this, so what is left was cancelled.
@@ -314,7 +324,12 @@ const visits = {
   },
   correct: (t) => openTaskDialog(t.goal, t),
   settings: () => openGoalDialog(board.goal),
-  duplicate: () => openGoalDialog(null, { ...board.goal, tasks: ownTasks() }),
+  duplicate: () =>
+    ownWork().then(
+      (work) => openGoalDialog(null, { ...board.goal, ...work }),
+      (e) => toast(e.message),
+    ),
+  instruction: (t) => openEachDialog(t),
   diff: (t) => openDiff(t.goal, t.n, t.n ? '#' + t.n + ' ' + t.title : t.goalTitle),
   session: (t) => openSession(t.session, 'all'),
   slots: (t) => openMachineDialog(t),
@@ -326,14 +341,15 @@ async function perform(el, t, verb, answer) {
   if (el.dataset.busy || (questions[verb] && !confirm(questions[verb](t)))) return;
   el.dataset.busy = 1;
   const active = document.activeElement,
-    key = el.contains(active) ? active.dataset.key : '';
+    key = el.contains(active) ? active.dataset.key : '',
+    remember = !!el.querySelector('.remember input')?.checked;
   if (el.contains(active) && el.tabIndex === -1 && el.hasAttribute('tabindex'))
     el.focus({ preventScroll: true });
   const parts = [...el.querySelectorAll('button, input')].filter((b) => !b.disabled);
   for (const b of parts) b.disabled = true;
   try {
-    await changes[verb](t, answer);
-    for (const i of el.querySelectorAll('input')) i.value = '';
+    await changes[verb](t, answer, remember);
+    empty(el);
   } catch (e) {
     toast(e.message);
   }
@@ -364,10 +380,14 @@ const optionButtons = (options) =>
       actButton('answer', '<b>' + (i + 1) + '</b>' + esc(o), 'option', ' data-answer="' + esc(o) + '"'),
     )
     .join('');
+/** Whether an answer also becomes a rule. */
+const REMEMBER =
+  '<label class="remember"><input type="checkbox" /><span>Remember for all goals in this folder</span></label>';
 const answerForm = (title) =>
   '<form class="answer"><input aria-label="Answer for ' +
   esc(title) +
-  '" placeholder="Or type an answer…" maxlength="8000" autocomplete="off" /><button>Send</button></form>';
+  '" placeholder="Or type an answer…" maxlength="8000" autocomplete="off" /><button>Send</button></form>' +
+  REMEMBER;
 
 /* Command: the inbox */
 
@@ -404,6 +424,11 @@ function assumedLink(id, key = '') {
         ' to check</a>'
     : '';
 }
+/** What comes after the trial. */
+const TRIED =
+  actButton('continue', 'Continue', 'primary') +
+  actButton('instruction', 'Change the instruction') +
+  actButton('stop-each', 'Stop');
 const cards = {
   ask: (i) => ({
     pill: pill('s0', 'Question'),
@@ -424,6 +449,31 @@ const cards = {
       last: actButton('reject-plan', 'Reject'),
     };
   },
+  tried: (i) => ({
+    pill: pill('s1', 'First items tried'),
+    main: i.text + '. Continue with the other ' + i.count + '?',
+    list:
+      '<ul class="ended trial">' +
+      i.trial
+        .map(
+          (t) =>
+            '<li><a href="#/goal/' +
+            esc(i.goal) +
+            '/' +
+            t.n +
+            '">#' +
+            t.n +
+            ' ' +
+            esc(t.title) +
+            '</a> <small>' +
+            esc((t.state === 'done' ? '' : stateChips[t.state][1] + ': ') + t.text) +
+            '</small></li>',
+        )
+        .join('') +
+      '</ul>',
+    more: i.tried > i.trial.length ? 'and ' + (i.tried - i.trial.length) + ' more' : '',
+    change: TRIED,
+  }),
   goal: (i) => ({
     pill: pill('s1', 'Suggestion'),
     main: 'An agent suggests a goal',
@@ -647,7 +697,7 @@ function tell() {
 listen($('inbox'), (b) => {
   const el = b.closest('.card'),
     i = inbox.get(el.dataset.key);
-  return [el, { ...i, n: i.task, cwd: i.cwd || overview.goals.find((g) => g.id === i.goal)?.cwd }];
+  return [el, { ...i, n: i.task, rest: i.count, cwd: i.cwd || overview.goals.find((g) => g.id === i.goal)?.cwd }];
 });
 
 /* Command: the machines and accounts */
@@ -786,7 +836,7 @@ function renderAccounts() {
     any = accounts.length + machines.length > 0,
     wrong = troubles(overview);
   $('addMachine').hidden = !canChange();
-  $('accounts').hidden = !any && !canChange();
+  $('accounts').hidden = false;
   $('trouble').textContent = overview.trouble;
   $('hostsText').textContent = [
     machines.length ? plural(machines.length + 1, 'machine') : 'This computer',
@@ -852,7 +902,8 @@ function bar(g) {
   const parts = {
     done: c.done,
     busy: c.running + c.checking,
-    wait: c.asking + c.proposed,
+    // What waits for the first items does not wait for the human.
+    wait: c.asking + c.proposed - (g.trying ? g.rest : 0),
     bad: c.failed,
   };
   return (
@@ -869,7 +920,8 @@ function goalPill(g) {
   if (g.state === 'paused') return pill('s3', 'Paused');
   if (g.state === 'done') return pill('s3', 'Done');
   if (c.asking) return pill('s0', plural(c.asking, 'question'));
-  if (c.proposed > g.held) return pill('s0', 'Plan ready');
+  if (c.proposed > g.held + g.rest) return pill('s0', 'Plan ready');
+  if (g.rest && !g.trying) return pill('s0', 'First items tried');
   if (g.held) return pill('s0', 'Task limit');
   if (c.failed) return pill('s0', c.failed + ' failed');
   if (g.merged) return g.finished ? pill('s2', 'Merged') : '';
@@ -988,6 +1040,7 @@ document.addEventListener('keydown', (e) => {
 
 const LIMIT = 20;
 let board = null,
+  sought = 0,
   openTask = 0,
   reveal = 0,
   full = null,
@@ -996,14 +1049,19 @@ let board = null,
   briefOpen = false,
   goalAsked = 0,
   goalShown = 0;
-const unfolded = new Set();
+const unfolded = new Set(),
+  // Where the page of a long group starts, by group.
+  pages = new Map();
+const wantedTasks = () => $('taskFilter').value.trim();
 function showGoal() {
   board = full = null;
-  openTask = reveal = 0;
+  openTask = reveal = sought = 0;
   fetching = '';
   side = 'activity';
   briefOpen = false;
   unfolded.clear();
+  pages.clear();
+  $('taskFilter').value = '';
   $('taskGroups').replaceChildren();
   $('goalBody').hidden = $('goalGone').hidden = true;
   $('goalView').scrollTop = 0;
@@ -1012,7 +1070,7 @@ async function loadGoal() {
   const id = goalId,
     serial = ++goalAsked;
   try {
-    const v = await api('goal', { id });
+    const v = await readGoal(id, wantedTasks(), wantedTasks() ? 0 : openTask, pages);
     if (id !== goalId || serial < goalShown) return;
     goalShown = serial;
     board = v;
@@ -1025,6 +1083,22 @@ async function loadGoal() {
   }
   renderGoal();
 }
+/** A goal with the first tasks of each group, or those from another page. */
+async function readGoal(id, filter = '', n = 0, from = new Map()) {
+  const v = await api('goal', { id, filter, n });
+  for (const [name, offset] of from) {
+    const [, , states] = groups.find(([id]) => id === name);
+    if (offset >= countOf(v.found, states)) {
+      from.delete(name);
+      continue;
+    }
+    const { tasks } = await api('goal', { id, filter, state: states[0], offset });
+    const others = v.tasks.filter((t) => !states.includes(t.state) || t.n === n);
+    v.tasks = [...new Map([...others, ...tasks].map((t) => [t.n, t])).values()];
+  }
+  return v;
+}
+const countOf = (found, states) => states.reduce((n, s) => n + found[s], 0);
 async function loadTask(n, updated) {
   const id = goalId,
     key = [id, n, updated].join(':');
@@ -1060,7 +1134,9 @@ const stateChips = {
   done: ['s2', 'Done'],
   cancelled: ['s3', 'Cancelled'],
 };
-function secondLine(t, closed) {
+/** One of the items that wait until the first ones were tried. */
+const isRest = (t) => t.state === 'proposed' && t.origin === 'each';
+function secondLine(t) {
   switch (t.state) {
     case 'asking':
       return t.question;
@@ -1083,15 +1159,11 @@ function secondLine(t, closed) {
     case 'todo':
       return t.ready
         ? 'Ready to start'
-        : 'Waits on ' +
-            t.after
-              .filter((n) => !closed.has(n))
-              .map((n) => '#' + n)
-              .join(', ');
+        : 'Waits on ' + t.waits.map((n) => '#' + n).join(', ');
     case 'done':
       return t.result;
     case 'proposed':
-      return t.brief;
+      return isRest(t) && board.goal.trying ? 'Waits until the first items were tried' : t.brief;
   }
   return '';
 }
@@ -1100,7 +1172,7 @@ function taskChips(t) {
   const runner = t.runner || (runners.length === 1 ? runners[0] : null);
   const waiting = ['todo', 'proposed'].includes(t.state);
   const [tone, label] =
-    t.state === 'todo' && !t.ready
+    (t.state === 'todo' && !t.ready) || isRest(t)
       ? ['s3', 'Waiting']
       : t.landing
         ? ['s1', 'Landing']
@@ -1168,10 +1240,10 @@ function taskBody(t) {
     '</div>'
   );
 }
-function taskMarkup(t, closed) {
+function taskMarkup(t) {
   const open = t.n === openTask,
     // The open task shows these texts in full below.
-    line = open && !['running', 'checking', 'todo'].includes(t.state) ? '' : secondLine(t, closed);
+    line = open && !['running', 'checking', 'todo'].includes(t.state) ? '' : secondLine(t);
   return (
     '<li class="task" tabindex="-1"><button class="taskHead" data-open="' +
     t.n +
@@ -1180,7 +1252,8 @@ function taskMarkup(t, closed) {
     '"><span class="num">#' +
     t.n +
     '</span><span class="taskText"><strong>' +
-    esc(t.title) +
+    // An instruction may name the item only further down.
+    esc(t.title + (t.item && !t.title.includes(t.item) ? ' · ' + t.item : '')) +
     '</strong>' +
     (line ? '<span class="line' + (t.state === 'asking' ? ' ask' : lostAt(t) ? ' whole' : '') + '">' + esc(line) + '</span>' : '') +
     '</span><span class="taskChips">' +
@@ -1189,45 +1262,48 @@ function taskMarkup(t, closed) {
     (open
       ? taskBody(t)
       : t.state === 'asking' && t.options.length && canChange()
-        ? '<div class="taskBody"><div class="acts">' + optionButtons(t.options) + '</div></div>'
+        ? '<div class="taskBody"><div class="acts">' + optionButtons(t.options) + REMEMBER + '</div></div>'
         : '') +
     '</li>'
   );
 }
 function renderGroups() {
-  const closed = new Set(
-    board.tasks.filter((t) => ['done', 'cancelled'].includes(t.state)).map((t) => t.n),
-  );
+  const { goal: g, found } = board,
+    wanted = !!wantedTasks();
+  $('taskFind').hidden = g.total <= 30 && !wanted;
+  $('taskShown').textContent = wanted ? countOf(found, Object.keys(found)) + ' of ' + g.total : '';
+  const planned = g.counts.proposed - g.rest;
   const filled = groups
     .map(([id, name, states, order]) => ({
       id,
-      name,
+      name: id === 'proposed' && !planned ? 'The other items' : name,
+      total: countOf(found, states),
       tasks: board.tasks.filter((t) => states.includes(t.state)).sort(order),
     }))
     .filter((g) => g.tasks.length);
   sync(
     $('taskGroups'),
-    filled.map((g) => [
-      g.id,
+    filled.map(({ id, name }) => [
+      id,
       '<section class="taskGroup panel" aria-label="' +
-        g.name +
-        '"><div class="groupHead"></div><ul></ul></section>',
+        name +
+        '"><div class="groupHead"></div><ul></ul><div class="pager"></div></section>',
     ]),
   );
-  for (const { id, name, tasks } of filled) {
-    const [head, list] = $('taskGroups').querySelector('[data-key="' + id + '"]').children;
+  for (const { id, name, total, tasks } of filled) {
+    const [head, list, pager] = $('taskGroups').querySelector('[data-key="' + id + '"]').children;
     const limit =
-      id === 'cancelled' && !unfolded.has('cancelled:open')
+      id === 'cancelled' && !wanted && !unfolded.has('cancelled:open')
         ? 0
         : unfolded.has(id)
-          ? tasks.length
+          ? PAGE
           : id === 'done'
             ? 10
             : LIMIT;
     const rows = tasks.slice(0, limit);
     // The open task stays visible wherever it is.
-    const opened = tasks.indexOf(tasks.find((t) => t.n === openTask));
-    if (opened >= limit) rows.push(tasks[opened]);
+    const opened = tasks.find((t) => t.n === openTask);
+    if (opened && !rows.includes(opened)) rows.push(opened);
     const fold = (what, label, open) =>
       '<button class="quiet" data-key="' +
       what +
@@ -1244,18 +1320,37 @@ function renderGroups() {
         '<h2 class="cap">' +
           name +
           '</h2><span class="count">' +
-          tasks.length +
+          total +
           '</span><span class="groupActs">' +
           (id === 'proposed' && canChange()
-            ? actButton('reject-plan', 'Reject all') + actButton('approve-plan', 'Approve all', 'primary')
+            ? (planned
+                ? actButton('reject-plan', 'Reject all') + actButton('approve-plan', 'Approve all', 'primary')
+                : '') + (g.rest && !g.trying ? TRIED : '')
             : '') +
-          (limit && tasks.length > limit ? fold(id, 'Show all ' + tasks.length) : '') +
-          (id === 'cancelled' ? fold('cancelled:open', limit ? 'Hide' : 'Show', !!limit) : '') +
+          (limit && !unfolded.has(id) && total > limit ? fold(id, 'Show all ' + total) : '') +
+          (id === 'cancelled' && !wanted ? fold('cancelled:open', limit ? 'Hide' : 'Show', !!limit) : '') +
           '</span>',
       );
     sync(
       list,
-      rows.map((t) => [String(t.n), taskMarkup(t, closed)]),
+      rows.map((t) => [String(t.n), taskMarkup(t)]),
+    );
+    const from = pages.get(id) || 0,
+      turn = (label, to, on) =>
+        '<button data-key="' + label + '" data-page="' + id + ':' + to + '"' + (on ? '' : ' disabled') + '>' + label + '</button>';
+    paint(
+      pager,
+      limit === PAGE && total > PAGE
+        ? '<span>' +
+            (from + 1) +
+            '–' +
+            Math.min(from + PAGE, total) +
+            ' of ' +
+            total +
+            '</span>' +
+            turn('Previous', from - PAGE, from > 0) +
+            turn('Next', from + PAGE, from + PAGE < total)
+        : '',
     );
   }
 }
@@ -1358,6 +1453,11 @@ const leads = {
   'plan.approved': () => 'Plan approved.',
   'plan.rejected': () => 'Plan rejected.',
   'plan.started': () => 'Automatic.',
+  'each.added': () => 'One task for each item.',
+  'each.changed': () => 'Changed.',
+  'each.continued': () => 'Continued.',
+  'each.stopped': () => 'Stopped.',
+  'rule.added': () => 'New rule.',
   'task.added': (e) => '#' + e.task + ' added.',
   'task.started': (e) => '#' + e.task + ' started.',
   'task.done': (e) => '#' + e.task + ' done.',
@@ -1449,6 +1549,11 @@ function renderGoal() {
   $('goalGone').hidden = true;
   $('goalBody').hidden = false;
   const task = board.tasks.find((t) => t.n === openTask);
+  // It is further down in a long list.
+  if (openTask && !task && sought !== openTask) {
+    sought = openTask;
+    loadGoal();
+  }
   if (task && (full?.n !== task.n || full.updated !== task.updated)) loadTask(task.n, task.updated);
   renderHead();
   renderGroups();
@@ -1464,6 +1569,7 @@ const goalTarget = () => ({
   goalTitle: board.goal.title,
   base: board.goal.base,
   cwd: board.goal.cwd,
+  rest: board.goal.rest,
 });
 listen($('goalHead'), () => [$('goalHead'), goalTarget()]);
 listen($('taskGroups'), (b) => {
@@ -1479,17 +1585,31 @@ $('goalHead').addEventListener('click', (e) => {
   renderHead();
 });
 $('taskGroups').addEventListener('click', (e) => {
-  const b = e.target.closest('[data-open], [data-fold]');
+  const b = e.target.closest('[data-open], [data-fold], [data-page]');
   if (!b) return;
+  if (b.dataset.page) {
+    const [id, from] = b.dataset.page.split(':');
+    pages.set(id, Number(from));
+    b.closest('.taskGroup').scrollIntoView({ block: 'start' });
+    return loadGoal();
+  }
   if (b.dataset.open) {
     leavePart();
     const n = Number(b.dataset.open);
     openTask = openTask === n ? 0 : n;
     // Drop a half-typed answer with the row that is being closed or left.
-    for (const i of $('taskGroups').querySelectorAll('input')) i.value = '';
+    empty($('taskGroups'));
   } else if (!unfolded.delete(b.dataset.fold)) unfolded.add(b.dataset.fold);
   renderGoal();
 });
+let filterTimer;
+$('taskFilter').oninput = () => {
+  clearTimeout(filterTimer);
+  filterTimer = setTimeout(() => {
+    pages.clear();
+    loadGoal();
+  }, 150);
+};
 for (const name of sides) {
   $(name + 'Tab').onclick = () => {
     leavePart();
@@ -1641,7 +1761,7 @@ let edited = null,
   before = '',
   reviewTouched = false,
   draft = {};
-const drafted = ['goalName', 'goalBrief', 'goalTasks'];
+const drafted = ['goalName', 'goalBrief', 'goalTasks', 'goalEach', 'goalItems'];
 const readRunners = () =>
   [...$('runnerRows').querySelectorAll('input')].flatMap((tick, i) => {
     if (!tick.checked || tick.disabled) return [];
@@ -1686,6 +1806,7 @@ function showMore() {
   const ticks = [...$('runnerRows').querySelectorAll('input')];
   ticks.forEach((t, i) => ($('modelRows').children[i].hidden = !t.checked || t.disabled));
   $('checkField').hidden = !$('goalWrite').checked;
+  showEach();
   const models = readRunners()
       .map((r) => r.model)
       .filter(Boolean),
@@ -1753,9 +1874,91 @@ const EXAMPLE = {
   brief:
     'Look through the projects in this folder. Propose the five improvements with the best ratio of value to effort, with evidence.',
 };
-/** The tasks of the open goal that the human wrote. None if it began with a plan. */
-const ownTasks = () =>
-  board.tasks.some((t) => t.kind === 'plan') ? [] : board.tasks.filter((t) => t.kind === 'work' && !t.origin);
+/** The tasks of the open goal that the human wrote, or its items. Neither if it began with a plan. */
+async function ownWork() {
+  const { id } = board.goal,
+    all = (await readGoal(id)).tasks;
+  for (const [, , states] of groups)
+    for (let from = PAGE; from < countOf(board.goal.counts, states); from += PAGE)
+      all.push(...(await api('goal', { id, state: states[0], offset: from })).tasks);
+  // One that moved meanwhile is there twice.
+  const own = [...new Map(all.map((t) => [t.n, t])).values()].sort(byNumber);
+  return {
+    lines: own.filter((t) => t.item).map((t) => t.item),
+    tasks: own.some((t) => t.kind === 'plan') ? [] : own.filter((t) => t.kind === 'work' && !t.origin),
+  };
+}
+/* The same task for many items */
+const FIRST = 3;
+let tryTouched = false;
+const items = () => [...new Set(lines('goalItems'))];
+function showEach() {
+  const on = !edited && $('startEach').checked,
+    n = on ? items().length : 0;
+  if (!tryTouched) $('tryFirst').checked = n > 5;
+  $('tryField').hidden = n <= FIRST;
+  $('eachLine').hidden = !n;
+  $('eachLine').textContent =
+    plural(n, 'task') +
+    ($('goalReview').checked ? ' and ' + plural(n, 'review') : '') +
+    ', ' +
+    plural(Number($('goalAgents').value) || 0, 'agent') +
+    ' at once' +
+    (triesFirst(n) ? '. The first ' + FIRST + ' start now, the others when you say so.' : '');
+}
+const triesFirst = (n) => n > FIRST && $('tryFirst').checked;
+function showStart() {
+  $('ownTasks').hidden = !$('startTasks').checked;
+  $('eachFields').hidden = !$('startEach').checked;
+  showEach();
+}
+/** Whether so many agents may start. */
+const maySpend = (n) =>
+  n <= 50 ||
+  confirm(
+    'Start ' +
+      (triesFirst(n) ? FIRST + ' of ' : '') +
+      n +
+      ' agent runs' +
+      ($('goalReview').checked ? ', each with a review' : '') +
+      '? They use your plans’ limits.' +
+      (triesFirst(n) ? ' The others wait for you.' : ''),
+  );
+$('goalItems').oninput = showEach;
+$('tryFirst').onchange = () => {
+  tryTouched = true;
+  showEach();
+};
+$('fillFiles').onclick = () => {
+  $('filesRow').hidden = false;
+  $('filesPattern').focus();
+};
+async function addFiles() {
+  const pattern = $('filesPattern').value.trim();
+  if (!pattern || $('addFiles').disabled) return;
+  $('addFiles').disabled = true;
+  try {
+    const { files, more } = await api('files', { cwd: $('goalFolder').value.trim(), pattern }),
+      old = items();
+    const all = [...new Set([...old, ...files])];
+    $('goalItems').value = all.join('\n');
+    $('filesNote').textContent = more
+      ? 'More files match. These are the first ' + files.length + '.'
+      : files.length
+        ? plural(all.length - old.length, 'file') + ' added'
+        : 'No file matches';
+    showEach();
+  } catch (e) {
+    $('filesNote').textContent = e.message;
+  }
+  $('addFiles').disabled = false;
+}
+$('addFiles').onclick = addFiles;
+$('filesPattern').onkeydown = (e) => {
+  if (e.key !== 'Enter' || e.isComposing) return;
+  e.preventDefault();
+  addFiles();
+};
 /** The settings of `goal`, or a new goal without one, which `from` may fill in. */
 function openGoalDialog(goal = null, from = null) {
   edited = goal;
@@ -1824,6 +2027,11 @@ function openGoalDialog(goal = null, from = null) {
   $('goalName').value = goal || from ? base.title : draft.goalName || '';
   $('goalBrief').value = goal || from ? base.brief : draft.goalBrief || '';
   $('goalTasks').value = from ? (from.tasks || []).map((t) => t.title).join('\n') : draft.goalTasks || '';
+  $('goalEach').value = from ? from.each || '' : draft.goalEach || '';
+  $('goalItems').value = from ? (from.lines || []).join('\n') : draft.goalItems || '';
+  $('filesRow').hidden = true;
+  $('filesPattern').value = $('filesNote').textContent = '';
+  tryTouched = false;
   $('goalFolder').value = goal ? '' : from ? from.cwd || settings.root : defaultFolder();
   $('goalFolder').required = !goal;
   $('goalRoot').textContent = 'Workspace root · ' + settings.root;
@@ -1850,8 +2058,8 @@ function openGoalDialog(goal = null, from = null) {
   $('goalReview').checked = base.review ?? readRunners().length > 1;
   reviewTouched = base.review !== undefined;
   $('folderField').hidden = $('startField').hidden = !!goal;
-  $(from?.tasks?.length ? 'startTasks' : 'startPlan').checked = true;
-  $('ownTasks').hidden = $('startPlan').checked;
+  $(from?.lines?.length ? 'startEach' : from?.tasks?.length ? 'startTasks' : 'startPlan').checked = true;
+  showStart();
   if (!goal) loadFolders();
   $('goalError').textContent = '';
   $('goalDialog').showModal();
@@ -1875,10 +2083,11 @@ $('goalFolder').oninput = () => {
   clearTimeout(folderTimer);
   folderTimer = setTimeout(() => checkFolder($('goalFolder').value.trim()), 250);
 };
-$('goalReview').onchange = () => (reviewTouched = true);
-$('startPlan').onchange = $('startTasks').onchange = () => {
-  $('ownTasks').hidden = $('startPlan').checked;
+$('goalReview').onchange = () => {
+  reviewTouched = true;
+  showEach();
 };
+$('startPlan').onchange = $('startTasks').onchange = $('startEach').onchange = showStart;
 $('goalForm').onsubmit = (e) => {
   e.preventDefault();
   submit($('saveGoal'), $('goalError'), async () => {
@@ -1909,15 +2118,20 @@ $('goalForm').onsubmit = (e) => {
       await reload();
       return;
     }
-    const plan = $('startPlan').checked;
+    const plan = $('startPlan').checked,
+      many = $('startEach').checked,
+      each = { task: $('goalEach').value.trim(), items: items(), tryFirst: triesFirst(items().length) };
     const tasks = lines('goalTasks').map((title) => ({ title }));
-    if (!plan && !tasks.length) throw Error('Enter at least one task.');
+    if (many && !each.task) throw Error('Enter the task for each item.');
+    if (many && !each.items.length) throw Error('Enter at least one item.');
+    if (!plan && !many && !tasks.length) throw Error('Enter at least one task.');
+    if (many && !maySpend(each.items.length)) return;
     const { id } = await goalAction('create', {
       ...data,
       runners,
       cwd: $('goalFolder').value.trim(),
       plan,
-      tasks: plan ? [] : tasks,
+      ...(many ? { each } : { tasks: plan ? [] : tasks }),
     });
     localStorage.tyrantGoal = JSON.stringify({
       runners,
@@ -1964,6 +2178,144 @@ $('taskForm').onsubmit = (e) => {
     $('taskDialog').close();
     await reload();
   });
+};
+let eachGoal = '';
+/** The instruction for the items that have not started. */
+async function openEachDialog({ goal, rest }) {
+  eachGoal = goal;
+  $('eachTask').value = '';
+  $('eachScope').textContent =
+    '{item} stands for the item. The other ' + plural(rest, 'task') + ' start with this. Those that were tried stay as they are.';
+  $('eachError').textContent = '';
+  try {
+    $('eachTask').value = (await api('goal', { id: goal })).goal.each;
+  } catch (e) {
+    return toast(e.message);
+  }
+  $('eachDialog').showModal();
+}
+$('eachForm').onsubmit = (e) => {
+  e.preventDefault();
+  submit($('saveEach'), $('eachError'), async () => {
+    await goalAction('continue', { id: eachGoal, task: $('eachTask').value.trim() });
+    $('eachDialog').close();
+    await reload();
+  });
+};
+
+/* Rules */
+
+let rules = [],
+  ruleEdited = null;
+async function loadRules() {
+  try {
+    ({ rules } = await api('rules'));
+  } catch (e) {
+    return toast(e.message);
+  }
+  $('noRules').hidden = rules.length > 0;
+  sync(
+    $('ruleRows'),
+    rules.map((r) => [
+      String(r.id),
+      '<li' +
+        (r.enabled ? '' : ' class="paused"') +
+        '><div class="ruleText"><span>' +
+        esc(r.text) +
+        '</span><small>' +
+        (r.enabled ? '' : 'Paused · ') +
+        (r.folder ? 'In ' + esc(r.folder) : 'Everywhere') +
+        ' · since ' +
+        new Date(r.created).toLocaleDateString('en', { day: 'numeric', month: 'short', year: 'numeric' }) +
+        '</small></div>' +
+        (canChange()
+          ? '<div>' +
+            actButton('edit', 'Edit', 'quiet') +
+            actButton('pause', r.enabled ? 'Pause' : 'Resume', 'quiet') +
+            actButton('delete', 'Delete', 'quiet') +
+            '</div>'
+          : '') +
+        '</li>',
+    ]),
+  );
+}
+/** The form for a new rule, or for `rule`. */
+function editRule(rule = null) {
+  ruleEdited = rule;
+  $('ruleForm').hidden = !canChange();
+  $('ruleText').value = rule?.text || '';
+  $('ruleFolder').value = rule?.folder || '';
+  $('ruleName').textContent = rule ? 'Change the rule' : 'New rule';
+  $('saveRule').textContent = rule ? 'Save' : 'Add rule';
+  $('cancelRule').hidden = !rule;
+  $('ruleError').textContent = '';
+  if (rule) $('ruleText').focus();
+}
+$('openRules').onclick = async () => {
+  await loadRules();
+  editRule();
+  loadFolders();
+  $('rulesDialog').showModal();
+};
+$('cancelRule').onclick = () => editRule();
+$('ruleRows').onclick = async (e) => {
+  const b = e.target.closest('[data-do]');
+  if (!b) return;
+  const rule = rules.find((r) => String(r.id) === b.closest('li').dataset.key),
+    verb = b.dataset.do;
+  if (verb === 'edit') return editRule(rule);
+  if (verb === 'delete' && !confirm('Delete the rule “' + rule.text + '”?')) return;
+  try {
+    if (verb === 'delete') await goalAction('remove-rule', { rule: rule.id });
+    else await goalAction('update-rule', { rule: rule.id, enabled: !rule.enabled });
+  } catch (e) {
+    toast(e.message);
+  }
+  if (ruleEdited?.id === rule.id) editRule();
+  await loadRules();
+};
+$('ruleForm').onsubmit = (e) => {
+  e.preventDefault();
+  submit($('saveRule'), $('ruleError'), async () => {
+    const data = { text: $('ruleText').value.trim(), folder: $('ruleFolder').value.trim() };
+    if (ruleEdited) await goalAction('update-rule', { rule: ruleEdited.id, ...data });
+    else await goalAction('add-rule', data);
+    editRule();
+    await loadRules();
+  });
+};
+
+/* The scorecard */
+
+const problems = {
+  rejected: 'Rejected in review',
+  check: 'Check failed',
+  conflict: 'Conflict with other work',
+  failed: 'Agent failed',
+};
+$('openScores').onclick = async () => {
+  let scores;
+  try {
+    ({ scores } = await api('scores', { days: 30 }));
+  } catch (e) {
+    return toast(e.message);
+  }
+  const cell = (name, text) => '<td data-name="' + name + '">' + esc(text) + '</td>';
+  $('scoreRows').innerHTML = scores
+    .map(
+      (s) =>
+        '<tr>' +
+        cell('', s.agent + ' · ' + s.model) +
+        cell('Tasks', s.tasks) +
+        cell('Passed first time', s.fresh < 10 ? 'too few' : Math.round(100 * s.share) + '%') +
+        cell('Median time', s.minutes === null ? '–' : s.minutes < 1 ? 'under 1 min' : Math.round(s.minutes) + ' min') +
+        cell('Most common problem', s.problem ? problems[s.problem] + ' (' + s.results[s.problem] + ')' : s.tasks ? 'None' : '–') +
+        '</tr>',
+    )
+    .join('');
+  $('scores').hidden = !scores.length;
+  $('noScores').hidden = scores.length > 0;
+  $('scoresDialog').showModal();
 };
 let machineEdited = null;
 /** The slots of `machine`, or a new machine without one. */

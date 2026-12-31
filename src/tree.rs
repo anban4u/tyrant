@@ -222,6 +222,14 @@ pub fn probe(cwd: &Path) -> Option<Place> {
     })
 }
 
+/// The files in this folder that Git tracks, relative to it. None outside of a work tree.
+pub fn known(cwd: &Path) -> Option<Vec<String>> {
+    if git(cwd, &["rev-parse", "--is-inside-work-tree"]).ok()? != "true" {
+        return None;
+    }
+    Some(parts(&git(cwd, &["ls-files", "-z"]).ok()?))
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Trees {
     /// `<data_dir>/trees`, which holds every worktree.

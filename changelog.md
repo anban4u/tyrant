@@ -4,6 +4,9 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2026-12-31
 
+- 23:13 One task for many items (up to 5,000), with a trial of three; standing rules
+  for all goals or one folder; a scorecard of agents and models
+  (`src/goals/`, `src/files.rs`). Tried with real Claude Code agents.
 - 22:29 Fixes after an independent review: Claude workers ignore a project's hooks and
   MCP servers unless trusted; reviews need an explicit pass; unlanded work is not
   deleted without asking; edits turned on later get separate copies; Merge spares
