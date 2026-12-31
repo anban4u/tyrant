@@ -51,6 +51,32 @@ Sessions started outside Tyrant are shown as "Observed": you can read, search
 and organize them. Tyrant only sends prompts to sessions it started itself, or
 to a Codex thread you name by its exact thread ID.
 
+## Goals: many agents, one outcome
+
+> The engine below is in place and tested. Its screens are being built; until
+> they land, goals are reachable only through the local HTTP API.
+
+A **goal** is an outcome you want, with a brief and a board of tasks. You manage
+goals and decisions; Tyrant manages the agents.
+
+1. **Plan.** Give Tyrant your own tasks, or let an agent propose them. Proposed
+   tasks wait for your approval.
+2. **Run.** Tyrant starts one headless agent per ready task, mixing Codex and
+   Claude Code as you choose, up to the limit you set for the goal.
+3. **Coordinate.** Agents never talk to each other. Each one ends with a short
+   report, and Tyrant passes its result and notes to the tasks that need them.
+4. **Review.** Optionally, a second agent checks each finished task, preferring a
+   different one from the agent that did the work. Work that fails review goes
+   back with the feedback.
+5. **Decide.** Questions, plans, tasks that failed three times and finished goals
+   land in one inbox. Everything else stays out of your way.
+
+Agents are read-only unless you allow edits for that goal. Goals are saved in
+`~/.tyrant/tyrant.db`, and running agents carry on if Tyrant restarts.
+
+Each task is a real agent run and uses your plan's limits. Start with a low
+number of agents at once.
+
 ## Where it looks
 
 | Agent | Location read |
@@ -60,14 +86,14 @@ to a Codex thread you name by its exact thread ID.
 | Gemini CLI | `~/.gemini/tmp` |
 | OpenCode | `~/.local/share/opencode/opencode.db`, opened read-only |
 
-Tyrant's own files (your names, groups, labels and pins, plus recorded Claude
-limits) live in `~/.tyrant`.
+Tyrant's own files (your names, groups, labels and pins, recorded Claude limits,
+goals and the output of their agents) live in `~/.tyrant`.
 
 ## Options
 
 ```text
 tyrant [serve] [--port 4317] [--data-dir DIR] [--workspace DIR] [--read-only]
-              [--rex] [--peer SSH_ALIAS] [--no-live]
+              [--rex] [--peer SSH_ALIAS] [--no-live] [--max-agents N]
 tyrant check          Count local conversations without printing their contents
 tyrant snapshot       Write local session history to stdout for a trusted SSH peer
 tyrant claude-usage   Read a Claude status-line event on stdin and store just its limits
@@ -77,6 +103,7 @@ tyrant claude-usage   Read a Claude status-line event on stdin and store just it
 | --- | --- |
 | `--workspace DIR` | New sessions may only start in `DIR` or below. Defaults to the current directory |
 | `--port N` | Listen on another port. Default 4317 |
+| `--max-agents N` | How many goal agents may run at once across all goals. 1 to 512, default 8 |
 | `--read-only` | Disables every agent action. Organization edits still work |
 | `--no-live` | Skips live status and account checks. History scanning stays on |
 | `--data-dir DIR` | Where Tyrant keeps its own files. Defaults to `~/.tyrant` |
@@ -188,6 +215,8 @@ python3 tests/smoke.py node tests/browser.cjs
 | `src/agents.rs` | Launch and control managed Codex and Claude Code sessions |
 | `src/connect.rs` | Live status, SSH peers, optional Rex integration |
 | `src/usage.rs` | Accounts, limit windows, Claude status-line capture |
+| `src/goals.rs` | Goals, tasks, notes and events; prompts and reports |
+| `src/worker.rs` | Runs goal agents and decides what starts next |
 | `src/web.rs` | HTTP API and embedded page |
 | `web/` | The dashboard: plain HTML, CSS and JavaScript, no build step |
 | `scripts/` | Claude status-line wrapper |
@@ -195,7 +224,8 @@ python3 tests/smoke.py node tests/browser.cjs
 
 ## Status
 
-Tyrant is an early personal tool, developed and tested on macOS. Linux should
+Tyrant is an early personal tool, developed and tested on macOS. Goals are new:
+their tests use fake agents, including a run of 1,000 tasks. Linux should
 work but is untested, and Windows has not been tried. Managed sessions live in
 memory, so restarting Tyrant ends its control of them (their transcripts
 remain). Other machines are read-only. See [docs/design.md](docs/design.md) for
