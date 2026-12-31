@@ -31,6 +31,9 @@ pub struct App {
     pub goals: Arc<goals::Store>,
     pub capacity: usize,
     pub changes: Mutex<HashMap<String, Changes>>,
+    /// Where others may read goals, if anywhere.
+    pub share: Option<u16>,
+    pub sharing: crate::share::Status,
 }
 /// What a goal branch holds, as of `at`.
 pub struct Changes {
@@ -43,13 +46,14 @@ pub struct Changes {
 const LEAST: u64 = 64 * 1024;
 const MOST: u64 = 12 * 1024 * 1024;
 
-fn respond(req: Request, status: u16, mime: &str, data: impl Into<Vec<u8>>) {
+pub fn respond(req: Request, status: u16, mime: &str, data: impl Into<Vec<u8>>) {
     let mut response = Response::from_data(data).with_status_code(status);
     for (k, v) in [
         ("Content-Type", mime),
         ("Cache-Control", "no-store"),
         ("X-Content-Type-Options", "nosniff"),
         ("Referrer-Policy", "no-referrer"),
+        ("X-Frame-Options", "DENY"),
         ("Cross-Origin-Resource-Policy", "same-origin"),
         (
             "Content-Security-Policy",
@@ -105,6 +109,16 @@ fn each(v: &Value) -> Result<Each, String> {
     let items: Vec<String> =
         serde_json::from_value(v["items"].clone()).map_err(|_| "Invalid items")?;
     Each::new(&instruction(&v["task"])?, &items, flag(&v["tryFirst"])?).map_err(|e| e.to_string())
+}
+/// A person as Tailscale names them, which is not always a real address.
+fn address(v: &Value) -> Result<String, String> {
+    let login = goals::login(v.as_str().unwrap_or(""));
+    let sides = login.split_once('@');
+    let good = sides.is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@'));
+    if !good || login.len() > 254 || login.contains(|c: char| c.is_control() || c.is_whitespace()) {
+        return Err("Enter an email address, for example alice@example.com".into());
+    }
+    Ok(login)
 }
 fn flag(v: &Value) -> Result<Option<bool>, String> {
     if v.is_null() || v.is_boolean() {
@@ -401,6 +415,7 @@ impl App {
                 Ok(json!({"scores":scores,"days":days}))
             }
             "/api/folders" => Ok(json!({"folders":self.folders()?})),
+            "/api/share-status" => Ok(self.sharing.get(self.share, b["refresh"] == true)),
             // What `tyrant goal` needs to know before it can ask for anything.
             "/api/settings" => {
                 Ok(json!({"root":self.root,"profiles":self.profiles,"readOnly":self.read_only}))
@@ -796,6 +811,11 @@ impl App {
                 v["unlanded"] = json!(unlanded);
                 return Ok(v);
             }
+            "share" => {
+                let flag = |key: &str| flag(&b[key]).map(|on| on.unwrap_or(false));
+                store.share(id, &address(&b["login"])?, flag("notes")?, flag("changes")?)
+            }
+            "unshare" => store.unshare(id, &goals::login(string(b, "login"))),
             "seen-assumptions" => store.seen_assumptions(id),
             "approve-plan" => {
                 let ns = match &b["ns"] {
@@ -920,5 +940,37 @@ impl App {
             job.control(action, prompt, version)?
         }
         Ok(json!({"id":id}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn logins_look_like_addresses() {
+        for (given, kept) in [
+            (" Alice@Example.COM ", "alice@example.com"),
+            ("octocat@github", "octocat@github"),
+            ("a.b+c@x", "a.b+c@x"),
+        ] {
+            assert_eq!(address(&json!(given)).unwrap(), kept)
+        }
+        let long = "a".repeat(253) + "@x";
+        for bad in [
+            "",
+            "alice",
+            "@",
+            "a@",
+            "@x",
+            "a@b@c",
+            "a b@x",
+            "a@x\n.y",
+            "a@\u{0}x",
+            "a@x\u{a0}y",
+            &long,
+        ] {
+            assert!(address(&json!(bad)).is_err(), "{bad:?}")
+        }
+        assert!(address(&json!(7)).is_err() && address(&long[1..].into()).is_ok());
     }
 }

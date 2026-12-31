@@ -1264,7 +1264,7 @@ summary.cap {
   font-weight: 600;
   color: var(--text);
 }
-:is(#command, #goalView, #ruleRows) .quiet {
+:is(#command, #goalView, #ruleRows, #shareDialog) .quiet {
   min-height: var(--hit);
   padding: 0 6px;
   border-color: transparent;
@@ -1272,7 +1272,7 @@ summary.cap {
   color: var(--blue);
   font-size: 13px;
 }
-:is(#command, #goalView, #ruleRows) .quiet:hover {
+:is(#command, #goalView, #ruleRows, #shareDialog) .quiet:hover {
   text-decoration: underline;
 }
 
@@ -2211,21 +2211,28 @@ dialog .inline > :is(#goalAgents, #goalBudget, #machineSlots) {
 #goalDialog .actions {
   flex-wrap: wrap;
 }
-#rulesDialog {
+#rulesDialog,
+#shareDialog {
   width: min(620px, calc(100vw - 24px));
 }
-#ruleRows {
+:is(#ruleRows, #shareRows) {
   margin: 12px 0;
   padding: 0;
   list-style: none;
 }
-#ruleRows li {
+:is(#ruleRows, #shareRows) li {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 2px 12px;
   padding: 8px 0;
   border-top: 1px solid var(--line);
+}
+#shareRows li {
+  flex-wrap: nowrap;
+}
+#shareRows .ruleText {
+  flex-basis: 0;
 }
 .ruleText {
   flex: 1 1 280px;
@@ -2239,8 +2246,45 @@ dialog .inline > :is(#goalAgents, #goalBudget, #machineSlots) {
   color: var(--mute);
 }
 #noRules,
+#noShares,
 #noScores {
   margin: 16px 0;
+}
+#shareStatus {
+  margin: 14px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--canvas);
+}
+#shareStatus .sub {
+  margin-top: 8px;
+}
+#shareStatus .quiet {
+  margin: 4px 0 -6px -6px;
+}
+.copyRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.copyRow code {
+  flex: 1;
+  min-width: 0;
+}
+.copyRow button {
+  flex: none;
+}
+.warning {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #fde8e4;
+  color: var(--red);
+}
+.warning button {
+  color: var(--text);
 }
 #scoresDialog {
   width: min(760px, calc(100vw - 24px));
@@ -2278,7 +2322,7 @@ dialog .inline > :is(#goalAgents, #goalBudget, #machineSlots) {
   margin: 4px 0;
   overflow-wrap: anywhere;
 }
-:is(#goalDialog, #taskDialog, #machineDialog, #eachDialog, #rulesDialog) .actions {
+:is(#goalDialog, #taskDialog, #machineDialog, #eachDialog, #rulesDialog, #shareDialog) .actions {
   margin-top: 20px;
   justify-content: flex-end;
   gap: 8px;

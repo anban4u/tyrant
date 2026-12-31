@@ -21,8 +21,10 @@ use std::{
 mod each;
 mod rules;
 mod scores;
+mod shares;
 pub use each::Each;
 pub use rules::RuleEdit;
+pub use shares::{Shared, login};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
@@ -100,7 +102,8 @@ PRAGMA user_version=1;"#;
 /// every run on them that is not cleaned up yet, see `Away`, with what to restore if it never
 /// started. `homes` says where a goal has a repository. `answers` are the human's, by the question
 /// as `question_key` has it. A rule holds in `folder`, or everywhere, and may come from the answer of
-/// a task. `outcomes` has a row for each attempt that is over, for good.
+/// a task. `outcomes` has a row for each attempt that is over, for good. `shares` says who else may read
+/// a goal, and when they last did.
 const EXTRA: &str = "CREATE INDEX IF NOT EXISTS events_kind ON events(kind,at,goal);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,goal TEXT NOT NULL,n INTEGER NOT NULL);
 INSERT OR IGNORE INTO sessions SELECT session,goal,n FROM tasks WHERE session!='';
@@ -125,7 +128,10 @@ CREATE TABLE IF NOT EXISTS outcomes(run TEXT PRIMARY KEY,at INTEGER NOT NULL,goa
  n INTEGER NOT NULL,machine TEXT NOT NULL,agent TEXT NOT NULL,profile TEXT NOT NULL,model TEXT NOT NULL,
  kind TEXT NOT NULL,result TEXT NOT NULL,seconds INTEGER NOT NULL,retries INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS outcomes_at ON outcomes(at);
-CREATE INDEX IF NOT EXISTS outcomes_task ON outcomes(goal,n);";
+CREATE INDEX IF NOT EXISTS outcomes_task ON outcomes(goal,n);
+CREATE TABLE IF NOT EXISTS shares(goal TEXT NOT NULL,login TEXT NOT NULL,notes INTEGER NOT NULL,
+ changes INTEGER NOT NULL,created INTEGER NOT NULL,seen INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(goal,login));";
 /// The first accounts were all on this computer, and their key did not say so. The table is made
 /// again by `EXTRA`.
 const OLD_ACCOUNTS: &str = "BEGIN; ALTER TABLE accounts RENAME TO old_accounts;";
@@ -244,6 +250,7 @@ v AS (SELECT g.*,coalesce(c.at,0) at,coalesce(total,0) total,coalesce(proposed,0
 const ROWS: &str = "SELECT v.*,coalesce(hour,0) done_hour,
  CASE state WHEN 'done' THEN 0 WHEN 'suggested' THEN 1 ELSE asking+failed+(proposed>held+rest)+(held>0)+(rest>0 AND NOT trying)+(finished AND NOT delivered) END needs,
  (SELECT count(*) FROM notes WHERE goal=v.id AND text GLOB 'Assumption:*' AND at>seen_assumptions) assumptions,
+ (SELECT count(*) FROM shares WHERE goal=v.id) shared,
  (SELECT text FROM events WHERE goal=v.id ORDER BY id DESC LIMIT 1) last,
  (SELECT at FROM events WHERE goal=v.id ORDER BY id DESC LIMIT 1) last_at
  FROM v LEFT JOIN (SELECT goal,count(*) hour FROM events WHERE kind='task.done'
@@ -1567,6 +1574,7 @@ fn goal_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "trying": r.get::<_, i64>("trying")?,
         "assumptions": r.get::<_, i64>("assumptions")?,
         "trust": r.get::<_, bool>("trust")?,
+        "shared": r.get::<_, i64>("shared")?,
     });
     if full {
         v["brief"] = json!(r.get::<_, String>("brief")?);
@@ -2182,7 +2190,7 @@ impl Store {
                 return Err("Only a suggested goal can be discarded.".into());
             }
             for table in [
-                "tasks", "notes", "events", "sessions", "answers", "away", "homes",
+                "tasks", "notes", "events", "sessions", "answers", "away", "homes", "shares",
             ] {
                 tx.execute(&format!("DELETE FROM {table} WHERE goal=?"), [id])?;
             }
@@ -3400,7 +3408,8 @@ impl Store {
             ORDER BY at DESC,rowid DESC LIMIT 200";
         let assumed = collect(&db, sql, [id], note_json)?;
         Ok(
-            json!({"goal":goal,"tasks":tasks,"found":found,"notes":notes,"events":events,"assumed":assumed}),
+            json!({"goal":goal,"tasks":tasks,"found":found,"notes":notes,"events":events,"assumed":assumed,
+                "shares":shares::all(&db, id)?}),
         )
     }
     /// One task with its texts in full.

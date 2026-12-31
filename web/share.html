@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Tyrant</title>
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <link rel="stylesheet" href="/share.css" />
+    <script defer src="/share.js"></script>
+  </head>
+  <body>
+    <header id="topbar">
+      <a class="brand" href="/">
+        <img src="/logo.svg" alt="" width="40" height="40" />
+        <span>Tyrant</span>
+      </a>
+      <div class="actions"><span id="connection" role="status">Connecting…</span></div>
+    </header>
+    <div id="goalView">
+      <main id="goalBody"></main>
+      <footer>Shared by the owner of this Tyrant. Read-only. <span id="you"></span></footer>
+    </div>
+    <dialog id="diffDialog" aria-labelledby="diffTitle">
+      <div class="diffHead">
+        <div>
+          <h1 id="diffTitle">Code changes</h1>
+          <p class="sub" id="diffStat" role="status"></p>
+        </div>
+        <button type="button" id="closeDiff">Close</button>
+      </div>
+      <div id="diffText"></div>
+    </dialog>
+  </body>
+</html>

@@ -4,6 +4,9 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 00:53 Share chosen goals, read-only, over Tailscale: `--share PORT`, a Share
+  dialog, `tyrant goal share` (`src/share.rs`, `src/goals/shares.rs`). Tested with
+  a fake Tailscale only.
 - 00:22 Fixes after a second review: suggested goals show every command they would
   run; the landing check no longer depends on the edit setting; agents' text is
   quoted in prompts; rules and remembered answers are never cut; kept files are

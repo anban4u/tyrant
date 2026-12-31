@@ -178,6 +178,13 @@ operator manages; sessions are detail underneath it.
   with agent, model and duration. The scorecard reads them; routing does not.
 - **Agents' words are quoted.** What an agent wrote reaches another prompt on one
   line or behind `> `, and cannot open a section or pass for a decision.
+- **Sharing is reading.** `--share` opens a second loopback listener with its own
+  router, no actions and no path to the main API. Identity comes from Tailscale
+  Serve's `Tailscale-User-Login`; a request without exactly one is refused, which
+  covers Funnel and tagged devices. A visitor gets a projection whose fields are
+  listed one by one, with this computer's folders blanked out, and a goal that is
+  not theirs looks like one that does not exist. Local programs could forge the
+  header, as they could call the main API.
 - **Agents may suggest, the human starts.** `tyrant goal` talks to the running
   server, the only writer, through its HTTP API and `server.json` (mode 0600). A
   caller with an agent's environment variables counts as an agent: its goals are

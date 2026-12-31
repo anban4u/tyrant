@@ -30,7 +30,7 @@ const ENOUGH: usize = 8 * 1024 * 1024;
 
 type Result<T> = std::result::Result<T, String>;
 
-fn on_path(name: &str) -> bool {
+pub fn on_path(name: &str) -> bool {
     let runs = |dir: PathBuf| {
         let meta = dir.join(name).metadata();
         meta.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)

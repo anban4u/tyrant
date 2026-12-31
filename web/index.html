@@ -499,6 +499,38 @@
         </div>
       </form>
     </dialog>
+    <dialog id="shareDialog" aria-labelledby="shareTitle">
+      <div class="spread">
+        <h1 id="shareTitle">Share this goal</h1>
+        <button type="button" data-close>Close</button>
+      </div>
+      <p class="sub">
+        They can read the goal, its tasks and results. They cannot change anything, and do not see
+        folders, commands, accounts or transcripts.
+      </p>
+      <div id="shareStatus" role="status"></div>
+      <ul id="shareRows"></ul>
+      <p id="noShares" hidden>Not shared with anyone yet.</p>
+      <form id="shareForm">
+        <label
+          >Email of their Tailscale login<input
+            id="shareLogin"
+            required
+            maxlength="254"
+            inputmode="email"
+            placeholder="alice@example.com"
+            autocapitalize="off"
+            autocomplete="off"
+            spellcheck="false"
+        /></label>
+        <label class="check"><input type="checkbox" id="shareNotes" /> Include shared notes</label>
+        <label class="check"
+          ><input type="checkbox" id="shareChanges" /> Include the code changes</label
+        >
+        <p class="error" id="shareError" role="alert"></p>
+        <div class="row actions"><button class="primary" id="saveShare">Share</button></div>
+      </form>
+    </dialog>
     <dialog id="scoresDialog" aria-labelledby="scoresTitle">
       <div class="spread">
         <h1 id="scoresTitle">Scorecard</h1>

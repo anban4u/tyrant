@@ -160,6 +160,33 @@ account (Codex, or one Claude Code profile) as a budget:
 - Command shows what is left on each account and when it resets. "Try now"
   puts an account back to work early.
 
+## Share a goal
+
+You can let someone follow a goal, over your private
+[Tailscale](https://tailscale.com) network only. They can read; they can change
+nothing.
+
+1. Start Tyrant with `--share 4318`.
+2. Run `tailscale serve --bg 4318` once. Tyrant never changes your Tailscale
+   settings itself.
+3. On the goal, press **Share**, enter the person's email and send them the link.
+
+They sign in to Tailscale, for example with Google, and Tailscale tells Tyrant who
+they are. The person must be in your Tailscale network or accept a share of your
+computer.
+
+![What a visitor sees (test data)](docs/visitor.png)
+
+Visitors see the goal, its tasks and their results. Shared notes and code changes
+are included only if you tick them. Folders, commands, accounts, questions,
+failures and transcripts are never sent. Agents' own words are sent as they wrote
+them, and code changes show everything on the goal's branch, so look before you
+share.
+
+Do not publish the share port in any other way: Tyrant trusts the name that
+Tailscale puts on each request. Visitors from the public internet (Tailscale
+Funnel) are refused.
+
 ## From a terminal, and from other agents
 
 While `tyrant serve` runs, `tyrant goal` does the same from a shell:
@@ -219,7 +246,7 @@ goals and the output of their agents) live in `~/.tyrant`.
 ```text
 tyrant [serve] [--port 4317] [--data-dir DIR] [--workspace DIR] [--read-only]
               [--rex] [--peer SSH_ALIAS] [--no-live] [--max-agents N]
-              [--max-hours N]
+              [--max-hours N] [--share PORT]
               [--reserve PERCENT]
 tyrant goal           Create, watch and answer goals. See tyrant goal --help
 tyrant check          Count local conversations without printing their contents
@@ -234,6 +261,7 @@ tyrant claude-usage   Read a Claude status-line event on stdin and store just it
 | `--max-agents N` | How many goal agents may run at once across all goals. 1 to 512, default 8 |
 | `--max-hours N` | An agent that works longer than this on one task is stopped. 1 to 72, default 6 |
 | `--reserve P` | Goal agents leave this percentage of every account's limit for you. 0 to 90, default 10 |
+| `--share PORT` | Serves shared goals, read-only, for Tailscale to pass on. Off by default. See [Share a goal](#share-a-goal) |
 | `--read-only` | Disables every agent action. Organization edits still work |
 | `--no-live` | Skips live status and account checks. History scanning stays on |
 | `--data-dir DIR` | Where Tyrant keeps its own files. Defaults to `~/.tyrant` |
@@ -386,6 +414,7 @@ python3 tests/smoke.py node tests/browser.cjs
 | `src/machine.rs`, `src/host.rs` | Agents on other machines: this side and the far side |
 | `src/tree.rs` | Git worktrees, landing and merging |
 | `src/cli.rs` | `tyrant goal` |
+| `src/share.rs` | The read-only page for people you share a goal with |
 | `src/web.rs` | HTTP API and embedded page |
 | `web/` | The dashboard: plain HTML, CSS and JavaScript, no build step |
 | `scripts/` | Claude status-line wrapper |

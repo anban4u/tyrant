@@ -8,7 +8,7 @@
 """
 from contextlib import contextmanager
 from pathlib import Path
-import os, random, shutil, signal, subprocess, json, re, sqlite3, sys, tempfile, time, urllib.request, uuid
+import http.client, os, random, shutil, socket, signal, subprocess, json, re, sqlite3, sys, tempfile, time, urllib.request, uuid
 
 BIN = Path(__file__).resolve().parents[1] / 'target/release/tyrant'
 A = '11111111-1111-4111-8111-111111111111'
@@ -1573,6 +1573,168 @@ def cli(root,data):
         assert p.wait(timeout=5)==-signal.SIGINT and tyrant('list',code=1)==down
     finally:stop(p)
 
+TAILNET='mac.tail1.ts.net'
+def tailscale(root,state,port=0):
+    """A fake Tailscale in this state: absent, stopped, idle, served, funnel or raw. It writes down how it is called."""
+    tool=root/'tailscale'
+    if state=='absent':return tool.unlink(missing_ok=True)
+    web={TAILNET+':443':dict(Handlers={'/':dict(Proxy=f'http://127.0.0.1:{port}')})}
+    serve=dict(served=dict(TCP={'443':dict(HTTPS=True)},Web=web),funnel=dict(TCP={'443':dict(HTTPS=True)},Web=web,AllowFunnel={TAILNET+':443':True}),raw=dict(TCP={'443':dict(TCPForward=f'127.0.0.1:{port}')})).get(state,{})
+    own=dict(BackendState='Stopped' if state=='stopped' else 'Running',Self=dict(DNSName=TAILNET+'.'))
+    # Replaced in one step, because the server may be about to run it.
+    new=root/'tailscale.new'
+    new.write_text(f'''#!{sys.executable} -IS
+import json,sys
+with open({str(root/'tailscale-log')!r},'a') as f:f.write(' '.join(sys.argv[1:])+'\\n')
+print(json.dumps({serve!r} if sys.argv[1]=='serve' else {own!r}))
+''')
+    new.chmod(0o700)
+    new.rename(tool)
+def looked(root):
+    """Tyrant asked, and changed nothing."""
+    assert set((root/'tailscale-log').read_text().splitlines())<={'status --json','serve status --json'}
+def visit(port,path,*who,host=None,method='GET',body=None,**headers):
+    """One request as Tailscale Serve would send it, for these logins: status, headers and text."""
+    c=http.client.HTTPConnection('127.0.0.1',port,timeout=10)
+    c.putrequest(method,path,skip_host=True)
+    c.putheader('Host',TAILNET if host is None else host)
+    for w in who:c.putheader('Tailscale-User-Login',w)
+    for k,v in headers.items():c.putheader(k.replace('_','-'),v)
+    if body is not None:c.putheader('Content-Length',str(len(body)))
+    c.endheaders(body)
+    r=c.getresponse()
+    out=r.status,r.headers,r.read().decode()
+    c.close()
+    return out
+def share(root,data):
+    """What others may read, and that nobody gets further."""
+    alice,bob='alice@example.com','bob@example.com'
+    tailscale(root,'idle')
+    with served(root):
+        # There is no second port unless it is asked for.
+        v=api('share-status')
+        assert (v['listening'],v['installed'],v['connected'],v['served'],v['url'])==(None,True,True,False,None),v
+        pid=json.loads((data/'server.json').read_text())['pid']
+        ports=lambda pid:[l for l in subprocess.run(['/usr/sbin/lsof','-nP','-a','-p',str(pid),'-iTCP','-sTCP:LISTEN','-Fn'],capture_output=True,text=True).stdout.splitlines() if l[0]=='n']
+        if Path('/usr/sbin/lsof').exists():assert ports(pid)==['n'+base.removeprefix('http://')],ports(pid)
+    top=repository(root,'shop')
+    with served(root,'--share','0','--max-agents','16'):
+        port=api('share-status')['listening']
+        assert port and f':{port}' not in base
+        pid=json.loads((data/'server.json').read_text())['pid']
+        if Path('/usr/sbin/lsof').exists():assert sorted(ports(pid))==sorted(['n'+base.removeprefix('http://'),f'n127.0.0.1:{port}']),ports(pid)
+        get=lambda path,*who,**options:visit(port,path,*(who or [alice]),**options)
+        # A goal with everything that is not for others: a question, a rule, a check and a review that failed.
+        g=isolated('shop','Fix the shop','[fake:write:a.txt:in '+str(top/'app')+']','[fake:ask:Which vault?]','[fake:reviewfail]','[fake:fail]',brief=f'All of {root} and {top}',check='test -d . # secret-check',commands=['secret-command'],review=True,runners=[CODEX,dict(CLAUDE,model='secret-model')],maxAgents=8)
+        other=create('Not for you','x')
+        until(lambda:states(g)[1]=='asking')
+        goal(action='answer',id=g,n=2,answer='secret-answer',remember=True)
+        goal(action='add-task',id=g,title='Later',brief='',rule='secret-rule')
+        until(lambda:len(tasks(g))>=9 and states(g).count('failed')==2 and all(s in ('done','failed') for s in states(g)))
+        own=f'/api/goal/{g}'
+        rest=['/','/share.js','/share.css','/logo.svg','/api/goals',f'/g/{g}',own,own+'/task/1',own+'/diff']
+        say=lambda **data:goal(id=g,login=' Alice@Example.com',**data)
+        assert get('/api/goals')[2]==json.dumps(dict(goals=[],you=alice),separators=(',',':')) and get(own)[0]==404
+        say(action='share')
+        assert api('goal',id=g)['shares'][0]['seen']==0
+        # Who it is counts for every single file.
+        for path in rest:
+            for who,options in [((),{}),(('',),{}),((alice,alice),{}),((alice,bob),{}),((alice,),dict(Tailscale_Funnel_Request='?1')),((alice,),dict(host='example.com')),((alice,),dict(host=base.removeprefix('http://'))),((alice,),dict(host=f'{TAILNET}.evil.com')),((alice,),dict(host='')),((),dict(Tailscale_User_Name='Alice'))]:
+                status,_,text=visit(port,path,*who,**options)
+                assert status==403 and 'could not see who you are' in text,(path,who,options,status)
+        for host in (TAILNET,TAILNET.upper(),TAILNET+':8443',f'127.0.0.1:{port}',f'localhost:{port}'):assert get(own,host=host)[0]==200,host
+        for who in (alice,alice.upper(),f' {alice} '):assert get(own,who)[0]==200
+        status,headers,nothing=get('/api/goal/00000000')
+        assert status==404
+        for path in rest[5:]:assert get(path,bob)[::2]==(404,nothing) and get(path.replace(g,other))[::2]==(404,nothing),path
+        for path in rest[:-1]:
+            status,headers,_=get(path)
+            assert status==200,path
+            for name,value in {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY'}.items():assert headers[name]==value
+            policy=headers['Content-Security-Policy']
+            assert "default-src 'self'" in policy and "frame-ancestors 'none'" in policy and 'unsafe' not in policy
+        # Nothing of the page of the human is here, in any spelling.
+        web=(BIN.parents[2]/'src/web.rs').read_text()
+        paths=set(re.findall('^ +"(/api/[a-z-]+)"',web,re.M))|{'/app.js','/goals.js','/style.css','/index.html','/favicon.ico'}
+        assert len(paths)>20 and {'/api/overview','/api/goal','/api/goal-action','/api/action','/api/share-status'}<=paths
+        for path in [*paths,'/api/goal/../overview',f'/api/goal/{g}/../{other}',f'/api/goal/..%2f{other}',f'/g/../api/goal/{other}',f'/g/{g}/',f'{own}?n=1',f'{own}/task/1/../2','/../Cargo.toml','//api/goals',f'/api/goal/{g}%00']:
+            for method in ('GET','HEAD','POST'):
+                status,_,text=get(path,method=method,body=b'{"id":"%b"}'%other.encode() if method=='POST' else None,X_Tyrant=token,Origin=base,Content_Type='application/json')
+                assert (status,text) in ((404,nothing),(404,''),(405,text)) and (status==405)==(method=='POST'),(method,path,status)
+        for method in ('PUT','DELETE','PATCH','OPTIONS'):assert get(own,method=method)[0]==405
+        # A long body is not waited for.
+        with socket.create_connection(('127.0.0.1',port),timeout=5) as s:
+            s.sendall(f'POST {own} HTTP/1.1\r\nHost: {TAILNET}\r\nTailscale-User-Login: {alice}\r\nContent-Length: 100000000\r\n\r\nx'.encode())
+            assert s.recv(99).startswith(b'HTTP/1.1 405')
+        # Everyone who is still sending one keeps a place, of which there are sixteen.
+        slow=[socket.create_connection(('127.0.0.1',port),timeout=5) for _ in range(16)]
+        for s in slow:
+            s.sendall(f'POST / HTTP/1.1\r\nHost: {TAILNET}\r\nContent-Length: 100000000\r\n\r\nx'.encode())
+            assert s.recv(99).startswith(b'HTTP/1.1 403')
+        assert get(own)[0]==503
+        for s in slow:s.close()
+        until(lambda:get(own)[0]==200)
+        # What the human chose, and nothing else, whatever the page asks for.
+        def seen():
+            v=json.loads(get(own)[2])
+            # The fake agent repeats the answer in its result of task 2, and a marker in its brief asks the question.
+            texts=[get(p)[2] for p in rest]+[get(f'{own}/task/{t["n"]}')[2] for t in v['tasks'] if t['n']!=2]
+            for word in ('secret','vault',str(root),str(root.resolve()),'fake-','Codex','Claude','Add a test','reviewer','supported','workspace','second',other,bob):
+                for text in (t for i,t in enumerate(texts) if i not in (1,2)):assert word not in text,(word,text[:2000])
+            return v
+        v=seen()
+        assert 'notes' not in v and not v['changes'] and get(own+'/diff')[0]==404
+        assert v['goal']['title']=='Fix the shop' and v['goal']['brief']=='All of … and …' and v['goal']['counts']['failed']==2,v['goal']
+        first=json.loads(get(own+'/task/1')[2])['task']
+        assert first['result'].startswith('Finished: ') and first['finished'] and '…' in first['brief'],first
+        for n in [t['n'] for t in tasks(g) if t['kind']=='review' or t['state']=='failed']:assert not json.loads(get(own+f'/task/{n}')[2])['task']['result']
+        goal(action='share',id=g,login=bob)
+        say(action='share',notes=True)
+        v=seen()
+        assert len(v['notes'])>=3 and not any('Decision' in n['text'] for n in v['notes'])
+        assert {n['text'] for n in api('goal',id=g)['notes'] if 'Decision' in n['text']} and get(own+'/diff')[0]==404
+        say(action='share',changes=True)
+        v=seen()
+        d=json.loads(get(own+'/diff')[2])
+        assert 'notes' not in v and v['changes'] and '+in …' in d['diff'] and 'a.txt' in d['stat'],d
+        shares=api('goal',id=g)['shares']
+        assert [(s['login'],s['notes'],s['changes'],s['seen']>0) for s in shares]==[(alice,False,True,True),(bob,False,False,False)]
+        assert next(x for x in api('overview')['goals'] if x['id']==g)['shared']==2
+        # Closing keeps them. Ending it works at once.
+        goal(action='state',id=g,state='done',discard=True)
+        assert json.loads(get(own)[2])['goal']['state']=='done'
+        say(action='unshare')
+        for path in rest[5:]:assert get(path)[::2]==(404,nothing)
+        assert get(own,bob)[0]==200 and 'not shared' in say(action='unshare',expected=400)['error']
+        assert 'email address' in goal(400,action='share',id=g,login='alice')['error']
+        s=create('Suggested','x',suggested=True)
+        assert 'Start or discard' in goal(400,action='share',id=s,login=alice)['error']
+        # The port of the human does not care who Tailscale says it is.
+        main=int(base.rsplit(':',1)[1])
+        assert visit(main,'/',alice)[0]==403 and visit(main,'/',alice,host=f'127.0.0.1:{port}')[0]==403
+        assert visit(main,'/',alice,host=f'127.0.0.1:{main}')[2]==visit(main,'/',host=f'127.0.0.1:{main}')[2]
+        assert visit(main,own,alice,host=f'127.0.0.1:{main}')[0]==404
+        assert visit(main,'/api/goal',alice,host=f'127.0.0.1:{main}',method='POST',body=b'{}',Content_Type='application/json')[0]==403
+        # From a terminal, by the human only.
+        def tyrant(*args,**options):return command(root,*args,**options)
+        assert tyrant('share',g[:5],' Carol@Example.com','--notes','--yes')=='Shared with Carol@Example.com.'
+        assert re.search(r'^bob@\S+ +last opened just now\ncarol@\S+ +not opened yet +notes$',tyrant('shares',g,'--yes'))
+        assert tyrant('unshare',g,'carol@example.com','--yes')=='No longer shared with carol@example.com.'
+        assert tyrant('share',g,alice,code=1)=='Run this in a terminal, or add --yes.'
+        for line in (['share',g,alice],['unshare',g,bob],['shares',g]):
+            assert tyrant(*line,'--yes',code=1,CLAUDECODE='1')=='Only the human can share a goal.'
+        # What is left to do. Asked for again, it is looked at again.
+        for state,want in [('absent',(False,False,False,False,False)),('stopped',(True,False,False,False,False)),('idle',(True,True,False,False,False)),('served',(True,True,True,False,False)),('funnel',(True,True,True,True,False)),('raw',(True,True,False,False,True))]:
+            tailscale(root,state,port)
+            v=api('share-status',refresh=True)
+            assert tuple(v[k] for k in ('installed','connected','served','funnel','raw'))==want and v['url']==(f'https://{TAILNET}/' if want[2] else None),(state,v)
+            assert api('share-status')==v
+        looked(root)
+    with served(root,'--share','0','--read-only'):
+        port=api('share-status')['listening']
+        assert visit(port,own,bob)[0]==200 and visit(port,own,alice)[0]==404
+        assert goal(400,action='share',id=g,login=alice)['error']=='Action unavailable'
+
 def counts(id_):
     return {k:n for k,n in api('goal',id=id_)['goal']['counts'].items() if n}
 def every(title,task,items,**data):
@@ -1854,19 +2016,32 @@ def demo(port):
         except KeyboardInterrupt:pass
         finally:stop(p)
 
+def shared(root):
+    """A goal to share, one that never is, and Tailscale in every state, for the browser to put in place."""
+    port=api('share-status')['listening']
+    for state in ('stopped','idle','served','funnel','raw'):
+        tailscale(root,state,port)
+        (root/'tailscale').rename(root/('tailscale-'+state))
+    top=repository(root,'shop',**{'app/prices.py':'CURRENCY = None\n'})
+    write='[fake:write:app/prices.py:CURRENCY = "EUR"]'
+    g=isolated('shop','Move the shop to one currency','Every price is in euro.',write,'[fake:ask:Which currency?]','[fake:sleep:600]',brief=f'Every page and every e-mail names the same currency.\n\nThe prices are in `{top}/app/prices.py`. Leave the old orders alone: they keep the currency they were made in.',runners=[CODEX],check='test -f app/prices.py')
+    other=create('Prepare the salary review','Collect the numbers')
+    until(lambda:states(g)==['done','done','asking','running'] and states(other)==['done'])
+    return dict(ids=dict(shop=g,other=other),root=str(root),port=port)
+
 def browser(width,part,*command):
     with home() as root:
         usage(root)
         for name in ('loft','barn'):machine(root,name)
         (root/'machines/loft/.claude-work/projects').mkdir(parents=True)
-        with served(root,'--max-agents','64',live=True):
+        with served(root,'--max-agents','64',*(['--share','0'] if part=='share' else []),live=True):
             indexed()
             if part=='machines':guided(root)
             if part=='all':
                 # A folder for the suggestions of the dialog.
                 (root/'workspace/lately').mkdir()
                 (root/'.codex/sessions'/f'rollout-{B[:-1]}3.jsonl').write_text(json.dumps(dict(type='session_meta',timestamp='2020-01-01T10:00:00Z',payload=dict(id=B[:-1]+'3',cwd=str(root/'workspace/lately'))))+'\n'+json.dumps(dict(type='response_item',timestamp='2020-01-01T10:00:00Z',payload=dict(type='message',role='user',content='Look at the invoices')))+'\n')
-            seeds=json.dumps(dict(root=str(root)) if part=='machines' else matters(width) if part=='attention' else lists(width,root) if part=='each' else board(width,root/'.tyrant'))
+            seeds=json.dumps(dict(root=str(root)) if part=='machines' else matters(width) if part=='attention' else lists(width,root) if part=='each' else shared(root) if part=='share' else board(width,root/'.tyrant'))
             p=subprocess.Popen([*command,base,width,part],env=dict(os.environ,TYRANT_GOALS=seeds))
             try:
                 if p.wait():sys.exit(1)
@@ -1904,7 +2079,7 @@ def leave(*_):
     sys.exit(1)
 
 # The longest first, so that none of them is left to run alone at the end.
-PARTS=dict(cli=cli,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
+PARTS=dict(cli=cli,share=share,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
 def main():
     args=sys.argv[1:]
     if args[:1]==['demo']:return demo(int((args[1:] or [4318])[0]))
@@ -1912,7 +2087,7 @@ def main():
     if args[:1]==['browser']:browser(*args[1:])
     elif args and args[0] in PARTS:
         with home() as root:PARTS[args[0]](root,root/'.tyrant')
-    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Attention at','attention'),('Width','all'),('Machines at','machines'),('Items at','each')) for w in ('1360','768','390')})
+    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Attention at','attention'),('Width','all'),('Machines at','machines'),('Items at','each'),('Sharing at','share')) for w in ('1360','768','390')})
     else:
         together({name:[name] for name in PARTS})
         print('Tyrant smoke checks passed')

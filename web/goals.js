@@ -162,6 +162,8 @@ function route() {
   }
   const left = document.activeElement;
   [mode, goalId, goalPart] = next;
+  // It is about the goal that was here.
+  $('shareDialog').close();
   $('library').hidden = $('search').hidden = mode !== 'sessions';
   $('command').hidden = mode !== 'command';
   $('goalView').hidden = mode !== 'goal';
@@ -382,6 +384,7 @@ const visits = {
       (e) => toast(e.message),
     ),
   instruction: (t) => openEachDialog(t),
+  share: () => openShareDialog(),
   diff: (t) => openDiff(t.goal, t.n, t.n ? '#' + t.n + ' ' + t.title : t.goalTitle),
   session: (t) => openSession(t.session, 'all'),
   slots: (t) => openMachineDialog(t),
@@ -1030,6 +1033,7 @@ function goalPill(g) {
   if (g.merged) return g.finished ? pill('s2', 'Merged') : '';
   return g.finished ? pill('s0', 'Finished') : '';
 }
+const sharePill = (g) => (g.shared ? pill('s3', 'Shared with ' + g.shared) : '');
 function goalMarkup(g) {
   const busy = g.counts.running + g.counts.checking;
   return (
@@ -1040,6 +1044,7 @@ function goalMarkup(g) {
     '</strong>' +
     goalPill(g) +
     waitPill(g) +
+    sharePill(g) +
     '</span>' +
     bar(g) +
     '<span class="stats"><b>' +
@@ -1493,6 +1498,7 @@ function renderHead() {
       pill(tone, label) +
       waitPill(g) +
       (changed?.merged ? pill('s2', 'Merged') : '') +
+      sharePill(g) +
       (open ? actButton('merge', 'Merge into ' + esc(g.base), ready ? 'primary' : '') : '') +
       (canChange()
         ? (g.state === 'active'
@@ -1507,6 +1513,7 @@ function renderHead() {
               : actButton('done', 'Mark done')) +
           actButton('settings', 'Settings') +
           actButton('duplicate', 'Duplicate') +
+          (suggested ? '' : actButton('share', 'Share')) +
           actButton('add-task', 'Add task', ready || suggested ? '' : 'primary')
         : '') +
       '</div></div>' +
@@ -1672,6 +1679,7 @@ function renderGoal() {
   renderHead();
   renderGroups();
   renderSide();
+  if ($('shareDialog').open) renderShares();
   const head = reveal && $('taskGroups').querySelector('[data-open="' + reveal + '"]');
   if (!head) return;
   reveal = 0;
@@ -2317,6 +2325,120 @@ $('eachForm').onsubmit = (e) => {
   submit($('saveEach'), $('eachError'), async () => {
     await goalAction('continue', { id: eachGoal, task: $('eachTask').value.trim() });
     $('eachDialog').close();
+    await reload();
+  });
+};
+
+/* Sharing */
+
+/** What the human has to do next, and what to copy for it. */
+function shareStep(s) {
+  if (!s.listening) return ['Start Tyrant with --share 4318.', '--share 4318'];
+  if (!s.installed || !s.connected) return ['Turn on Tailscale on this computer.'];
+  if (!s.served) return ['Run:', 'tailscale serve --bg ' + s.listening];
+  return ['Send them this link:', s.url + 'g/' + goalId];
+}
+const copyRow = ([text, code]) =>
+  '<p>' +
+  esc(text) +
+  '</p>' +
+  (code
+    ? '<div class="copyRow"><code>' + esc(code) + '</code><button type="button" data-text="' + esc(code) + '">Copy</button></div>'
+    : '');
+let shareAsked = 0;
+async function loadShareStatus(refresh = false) {
+  const serial = ++shareAsked;
+  let s;
+  try {
+    s = await api('share-status', { refresh });
+  } catch (e) {
+    if (serial === shareAsked) $('shareStatus').textContent = e.message;
+    return;
+  }
+  if (serial !== shareAsked) return;
+  const reset = 'tailscale serve reset';
+  const warning = (text) => '<div class="warning">' + copyRow([text, reset]) + '</div>';
+  $('shareStatus').innerHTML =
+    (s.raw
+      ? warning(
+          'Tailscale passes connections on as they are: whoever gets here can pretend to be someone else. Turn it off:',
+        )
+      : s.funnel
+        ? warning(
+            'Funnel is on: this address is reachable from the internet. Visitors from there are refused, but turn it off:',
+          )
+        : '') +
+    copyRow(shareStep(s)) +
+    '<p class="sub">The other person needs to be in your Tailscale network, or accept a share of this computer. Tailscale lets them sign in with Google.</p>' +
+    '<button type="button" class="quiet" id="shareAgain">Check again</button>';
+}
+function renderShares() {
+  const { shares } = board;
+  $('noShares').hidden = shares.length > 0;
+  sync(
+    $('shareRows'),
+    shares.map((s) => [
+      s.login,
+      '<li><div class="ruleText"><span>' +
+        esc(s.login) +
+        '</span><small>' +
+        [s.seen ? 'last opened ' + ago(s.seen) : 'not opened yet', s.notes && 'with notes', s.changes && 'with code changes']
+          .filter(Boolean)
+          .join(' · ') +
+        '</small></div><button class="quiet" aria-label="Remove ' +
+        esc(s.login) +
+        '">Remove</button></li>',
+    ]),
+  );
+}
+function openShareDialog() {
+  $('shareForm').reset();
+  $('shareError').textContent = '';
+  // Only a goal with a branch has changes of its own.
+  $('shareChanges').disabled = !board.goal.isolate;
+  $('shareStatus').innerHTML = '<p class="sub">Looking at Tailscale…</p>';
+  renderShares();
+  $('shareDialog').showModal();
+  $('shareLogin').focus();
+  loadShareStatus();
+}
+$('shareStatus').onclick = async (e) => {
+  if (e.target.id === 'shareAgain') {
+    e.target.disabled = true;
+    return loadShareStatus(true);
+  }
+  const { text } = e.target.dataset;
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    e.target.textContent = 'Copied';
+  } catch {
+    e.target.textContent = 'Copy failed';
+  }
+};
+$('shareRows').onclick = async (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  b.disabled = true;
+  try {
+    await goalAction('unshare', { id: goalId, login: b.closest('li').dataset.key });
+  } catch (e) {
+    $('shareError').textContent = e.message;
+  }
+  b.disabled = false;
+  await reload();
+  $('shareLogin').focus();
+};
+$('shareForm').onsubmit = (e) => {
+  e.preventDefault();
+  submit($('saveShare'), $('shareError'), async () => {
+    await goalAction('share', {
+      id: goalId,
+      login: $('shareLogin').value,
+      notes: $('shareNotes').checked,
+      changes: $('shareChanges').checked,
+    });
+    $('shareForm').reset();
     await reload();
   });
 };

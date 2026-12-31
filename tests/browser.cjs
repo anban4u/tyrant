@@ -1,9 +1,9 @@
 /* Run with python3 tests/smoke.py node tests/browser.cjs, with Playwright on NODE_PATH.
-   Arguments: the address, the width and the part: all, machines, attention or each. */
+   Arguments: the address, the width and the part: all, machines, attention, each or share. */
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { ids = {}, ended, scale, show, waits, root } = JSON.parse(process.env.TYRANT_GOALS);
+const { ids = {}, ended, scale, show, waits, root, port } = JSON.parse(process.env.TYRANT_GOALS);
 const width = Number(process.argv[3]);
 (async () => {
   const browser = await chromium.launch({ headless: true });
@@ -779,8 +779,179 @@ const width = Number(process.argv[3]);
       assert.match(confirmed.join(), /^Delete the rule “Which currency/);
       await click('#rulesDialog [data-close]');
     }
+    // A goal that someone else may read: the dialog with every state of Tailscale, and their page.
+    async function share() {
+      const tailscale = (state) => {
+        if (state === 'absent') return fs.rmSync(root + '/tailscale', { force: true });
+        fs.copyFileSync(root + '/tailscale-' + state, root + '/tailscale.new');
+        fs.renameSync(root + '/tailscale.new', root + '/tailscale');
+      };
+      await page.goto(process.argv[2] + '/#/goal/' + ids.shop);
+      const dialog = page.locator('#shareDialog');
+      const status = page.locator('#shareStatus');
+      await click('#goalHead [data-do=share]');
+      for (const [state, text, code] of [
+        ['absent', 'Turn on Tailscale on this computer.', []],
+        ['stopped', 'Turn on Tailscale on this computer.', []],
+        ['idle', 'Run:', ['tailscale serve --bg ' + port]],
+        ['served', 'Send them this link:', ['https://mac.tail1.ts.net/g/' + ids.shop]],
+        ['raw', 'can pretend to be someone else', ['tailscale serve reset', 'tailscale serve --bg ' + port]],
+        ['funnel', 'Funnel is on', ['tailscale serve reset', 'https://mac.tail1.ts.net/g/' + ids.shop]],
+      ]) {
+        await status.locator('#shareAgain:enabled').waitFor();
+        tailscale(state);
+        await click('#shareAgain');
+        await until(async () => {
+          const shown = await status.locator('code').allInnerTexts();
+          return (await status.innerText()).includes(text) && shown.join() === code.join();
+        });
+        assert.equal(await status.locator('.warning').count(), ['raw', 'funnel'].includes(state) ? 1 : 0);
+        assert.match(await status.innerText(), /needs to be in your Tailscale network[^]*sign in with Google/);
+        await fitsIn('#shareDialog');
+        await targets('#shareDialog');
+      }
+      await shot('sharefunnel');
+      tailscale('served');
+      await click('#shareAgain');
+      await gone(status.locator('.warning'));
+      // Without --share there is nothing that Tailscale could lead to.
+      await page.route('**/api/share-status', async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({ response, json: { ...(await response.json()), listening: null, served: false, url: null } });
+      });
+      await click('#shareAgain');
+      await status.locator('p:text-is("Start Tyrant with --share 4318.")').waitFor();
+      await page.unroute('**/api/share-status');
+      await click('#shareAgain');
+      await status.locator('p:text-is("Send them this link:")').waitFor();
+      await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+      await click('#shareStatus [data-text]');
+      await status.locator('button:text-is("Copied")').waitFor();
+      const link = await page.evaluate(() => navigator.clipboard.readText());
+      assert.equal(link, 'https://mac.tail1.ts.net/g/' + ids.shop);
+
+      assert.ok(await page.locator('#noShares').isVisible());
+      assert.ok(!(await page.isChecked('#shareNotes')) && !(await page.isChecked('#shareChanges')));
+      await page.fill('#shareLogin', 'alice');
+      await click('#saveShare');
+      await page.waitForSelector('#shareError:text("Enter an email address")');
+      errors.length = 0;
+      const invite = async (login, ...boxes) => {
+        await page.fill('#shareLogin', login);
+        for (const box of boxes) await page.check(box);
+        await click('#saveShare');
+        await dialog.locator('li').filter({ hasText: login.toLowerCase() }).waitFor();
+        await until(async () => (await page.inputValue('#shareLogin')) === '');
+      };
+      await invite('Alice@Example.com', '#shareNotes', '#shareChanges');
+      await invite('bob@example.com');
+      const line = (login) => dialog.locator('li').filter({ hasText: login }).innerText();
+      assert.match(await line('alice'), /not opened yet · with notes · with code changes/);
+      assert.ok(!(await line('bob')).includes('with'));
+
+      // What each of them sees.
+      const visitor = async (login, path) => {
+        const context = await browser.newContext({
+          viewport: page.viewportSize(),
+          extraHTTPHeaders: { 'Tailscale-User-Login': login },
+        });
+        const tab = await context.newPage();
+        tab.on('pageerror', (e) => errors.push(e.message));
+        tab.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
+        tab.setDefaultTimeout(9000);
+        await tab.goto('http://127.0.0.1:' + port + path);
+        return tab;
+      };
+      const good = async (tab) => {
+        // Only a page that got everything says so.
+        await tab.waitForSelector('#connection.ok', { state: 'attached' });
+        assert.equal(await tab.locator('#connection.fail').count(), 0);
+        const [wide, high] = await tab.evaluate(
+          (least) => [
+            Math.max(document.documentElement.scrollWidth, document.querySelector('#goalView').scrollWidth),
+            [...document.querySelectorAll('button, a')]
+              .filter((el) => el.offsetParent && el.getBoundingClientRect().height < least)
+              .map((el) => el.outerHTML.slice(0, 120)),
+          ],
+          width === 390 ? 40 : 32,
+        );
+        assert.ok(wide <= width, 'scrolls sideways: ' + wide);
+        assert.deepEqual(high, []);
+      };
+      const snap = async (tab, name) => {
+        if (process.env.TYRANT_SCREENSHOTS)
+          await tab.screenshot({ path: process.env.TYRANT_SCREENSHOTS + '/' + name + width + '.png' });
+      };
+      const a = await visitor('alice@example.com', '/');
+      await a.waitForSelector('.goalRow');
+      assert.equal(await a.locator('.goalRow').count(), 1);
+      assert.match(await a.innerText('.goalRow'), /Move the shop to one currency[^]*2 of 4 done · 1 running/);
+      assert.equal(
+        await a.innerText('footer'),
+        'Shared by the owner of this Tyrant. Read-only. You are alice@example.com.',
+      );
+      await good(a);
+      await snap(a, 'visitorlist');
+      await a.click('.goalRow');
+      await a.waitForSelector('#goalHead h1:text("Move the shop to one currency")');
+      assert.equal(await a.title(), 'Move the shop to one currency · Tyrant');
+      assert.match(await a.innerText('#goalHead'), /The prices are in …\/app\/prices\.py\./);
+      assert.deepEqual(await a.locator('.groupHead h2').allInnerTexts(), ['Running', 'Waiting for the owner', 'Done']);
+      await a.click('.taskHead[data-open="1"]');
+      await a.waitForSelector('.taskBody :text("Finished: Move the shop to one currency 1")');
+      assert.ok((await a.locator('#sideList li').count()) >= 2);
+      await good(a);
+      await a.evaluate(() => document.querySelector('#goalView').scrollTo(0, 0));
+      await snap(a, 'visitor');
+      await a.click('.taskHead[data-open="3"]');
+      await a.waitForSelector('.taskBody .text:text("Which currency?")');
+      assert.ok(!(await a.locator('#goalBody form, #goalBody input').count()));
+      await a.click('#showDiff');
+      await a.waitForSelector('#diffText .plus:text("CURRENCY")');
+      assert.equal(await a.innerText('#diffStat'), '1 file changed');
+      assert.equal(await a.locator('.file').count(), 1);
+      await snap(a, 'visitordiff');
+      await a.click('#closeDiff');
+      const b = await visitor('bob@example.com', '/g/' + ids.shop);
+      await b.waitForSelector('#goalHead h1');
+      assert.equal(await b.locator('#goalSide, #showDiff').count(), 0);
+      await good(b);
+      const stranger = await visitor('carol@example.com', '/');
+      await stranger.waitForSelector(':text("Nothing is shared with you right now.")');
+      assert.deepEqual(errors, []);
+      await stranger.goto('http://127.0.0.1:' + port + '/g/' + ids.other);
+      assert.match(await stranger.innerText('body'), /^There is nothing here, or it is not shared with you\.$/);
+
+      // The human sees who was here, and takes it back.
+      await until(async () => /last opened just now/.test(await line('alice')));
+      await fitsIn('#shareDialog');
+      await targets('#shareDialog');
+      await page.setViewportSize({ width, height: width === 390 ? 1000 : 880 });
+      await shot('share');
+      await dialog.locator('li').filter({ hasText: 'bob' }).locator('button').click();
+      await gone(dialog.locator('li').filter({ hasText: 'bob' }));
+      await b.waitForSelector(':text("This goal is no longer shared with you.")');
+      await b.close();
+      errors.length = 0;
+      // It never outlives the goal it is about.
+      await page.evaluate((id) => (location.hash = '#/goal/' + id), ids.other);
+      await dialog.waitFor({ state: 'hidden' });
+      await page.waitForSelector('#goalHead h1:text("Prepare the salary review")');
+      await click('#goalHead [data-do=share]');
+      assert.ok(await page.isDisabled('#shareChanges'));
+      await click('#shareDialog [data-close]');
+      await page.evaluate((id) => (location.hash = '#/goal/' + id), ids.shop);
+      await page.locator('#goalHead .pill:text-is("Shared with 1")').waitFor();
+      await fitsIn('#goalView');
+      await targets('#goalHead');
+      await shot('sharedgoal');
+      await page.goto(process.argv[2] + '/#/command');
+      await page.locator('.goalRow').filter({ hasText: 'one currency' }).locator('.pill:text-is("Shared with 1")').waitFor();
+      await fitsIn('#command');
+      assert.equal(await page.locator('.goalRow .pill:text("Shared")').count(), 1);
+    }
     // Checked against servers of their own, at the same time as the rest.
-    const own = { machines, attention, each }[process.argv[4]];
+    const own = { machines, attention, each, share }[process.argv[4]];
     if (own) {
       await own();
       assert.deepEqual(errors, []);

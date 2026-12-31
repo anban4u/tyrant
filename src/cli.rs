@@ -39,6 +39,11 @@ Only you, not agents. Without a terminal they need --yes:
   tyrant goal resume ID            Go on, or start a goal that an agent suggested
   tyrant goal done ID [--discard]  Put the goal away. --discard deletes work that did not land
   tyrant goal merge ID             Merge the work into your branch. --yes skips the question
+  tyrant goal share ID EMAIL [--notes] [--changes]
+                                   Let someone in your Tailscale network read the goal, its tasks and
+                                   results. Again with other options, it changes what they see
+  tyrant goal unshare ID EMAIL
+  tyrant goal shares ID            Who can read it, and when they last did
   tyrant goal rules add TEXT [--folder DIR]
   tyrant goal rules remove ID
 
@@ -99,6 +104,7 @@ approving and merging are refused for agents.";
 const NOT_RUNNING: &str = "Tyrant is not running. Start it with: tyrant serve";
 const HUMAN: &str = "Only the human can do this. It is waiting in Tyrant's inbox.";
 const RULES: &str = "Only the human can change the rules.";
+const SHARING: &str = "Only the human can share a goal.";
 const TERMINAL: &str = "Run this in a terminal, or add --yes.";
 const WORKER: &str = "Put more work under \"tasks\" in your report instead.";
 
@@ -251,7 +257,7 @@ const fn kind(name: &'static str, usage: &'static str, least: usize, most: usize
         flags: &[],
     }
 }
-const KINDS: [Kind; 19] = [
+const KINDS: [Kind; 22] = [
     Kind {
         values: &[
             "brief", "cwd", "task", "check", "allow", "agents", "with", "mode", "limit", "each",
@@ -301,14 +307,21 @@ const KINDS: [Kind; 19] = [
     },
     kind("merge", "ID [--yes]", 1, 1),
     Kind {
+        flags: &["notes", "changes"],
+        ..kind("share", "ID EMAIL [--notes] [--changes]", 2, 2)
+    },
+    kind("unshare", "ID EMAIL", 2, 2),
+    kind("shares", "ID", 1, 1),
+    Kind {
         values: &["folder"],
         ..kind("rules", "[add TEXT [--folder DIR] | remove ID]", 0, 2)
     },
     kind("help", "", 0, 0),
 ];
 /// What an agent must leave to the human, like a change of the rules.
-const HUMAN_ONLY: [&str; 8] = [
-    "answer", "approve", "retry", "cancel", "pause", "resume", "done", "merge",
+const HUMAN_ONLY: [&str; 11] = [
+    "answer", "approve", "retry", "cancel", "pause", "resume", "done", "merge", "share", "unshare",
+    "shares",
 ];
 /// What agents set for the commands they run. Not what sets them up, which the human may export, and
 /// not what an editor sets for every terminal in it, like CLAUDE_CODE_SSE_PORT.
@@ -478,8 +491,12 @@ fn permit(a: &Args, agent: bool, present: bool) -> Result<()> {
         return Ok(());
     }
     if agent {
-        let rules = a.command == "rules";
-        return Err(if rules { RULES } else { HUMAN }.into());
+        return Err(match a.command.as_str() {
+            "rules" => RULES,
+            "share" | "unshare" | "shares" => SHARING,
+            _ => HUMAN,
+        }
+        .into());
     }
     if !present && !a.has("yes") {
         return Err(TERMINAL.into());
@@ -734,6 +751,15 @@ fn ahead(at: i64) -> String {
         format!("{}h", (m + 30) / 60)
     } else {
         format!("{}d", (m + 720) / 1440)
+    }
+}
+/// How long ago this time in ms was: "2h ago".
+fn since(at: i64) -> String {
+    match (goals::now() - at) / 60_000 {
+        m if m < 1 => "just now".into(),
+        m if m < 60 => format!("{m}m ago"),
+        m if m < 1440 => format!("{}h ago", m / 60),
+        m => format!("{}d ago", m / 1440),
     }
 }
 #[derive(Clone, Copy)]
@@ -1284,6 +1310,23 @@ fn show_rules(v: &Value) -> String {
     }
     table(&rows)
 }
+fn show_shares(v: &Value) -> String {
+    let row = |r: &Value| {
+        let more = [("notes", "notes"), ("changes", "code changes")];
+        let more = more.iter().filter(|(key, _)| r[*key] == true);
+        let more: Vec<_> = more.map(|(_, name)| *name).collect();
+        let seen = match int(r, "seen") {
+            0 => "not opened yet".into(),
+            at => format!("last opened {}", since(at)),
+        };
+        vec![s(r, "login"), seen, more.join(", ")]
+    };
+    let rows: Vec<_> = list(&v["shares"]).map(row).collect();
+    if rows.is_empty() {
+        return "Not shared.\n".into();
+    }
+    table(&rows)
+}
 /// How to go on when something would be lost.
 fn advise(e: String) -> String {
     if e.ends_with("They will be deleted.") {
@@ -1425,6 +1468,11 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             say(&v, &|| show_task(&v["task"], look));
             return Ok(0);
         }
+        "shares" => {
+            let v = json!({"shares":detail()?["shares"]});
+            say(&v, &|| show_shares(&v));
+            return Ok(0);
+        }
         "wait" => return waited(id, a.count("timeout")?.map(Duration::from_secs)),
         "diff" => {
             let n = a.words.get(1).map(|_| a.n(1)).transpose()?;
@@ -1518,6 +1566,16 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             let data = json!({"state":state,"discard":a.has("discard")});
             let v = act("state", data).map_err(advise)?;
             (v, text.into())
+        }
+        "share" => {
+            let data =
+                json!({"login":a.words[1],"notes":a.has("notes"),"changes":a.has("changes")});
+            let text = format!("Shared with {}.", a.words[1].trim());
+            (act("share", data)?, text)
+        }
+        "unshare" => {
+            let v = act("unshare", json!({"login":a.words[1]}))?;
+            (v, format!("No longer shared with {}.", a.words[1].trim()))
         }
         "merge" => {
             let v = detail()?;
@@ -1683,6 +1741,9 @@ mod tests {
             &["resume", "a"],
             &["done", "a"],
             &["merge", "a"],
+            &["share", "a", "b@x", "--notes", "--changes"],
+            &["unshare", "a", "b@x"],
+            &["shares", "a"],
             &["rules", "add", "x"],
             &["rules", "remove", "1"],
         ] {
@@ -1691,7 +1752,7 @@ mod tests {
             assert_eq!(try_(line, false, false).unwrap_err(), TERMINAL);
             assert_eq!(try_(&sure, false, false), Ok(()));
             // An agent does not get there with it.
-            assert!([HUMAN, RULES].contains(&&*try_(&sure, true, true).unwrap_err()))
+            assert!([HUMAN, RULES, SHARING].contains(&&*try_(&sure, true, true).unwrap_err()))
         }
         for line in [&["list"][..], &["rules"], &["new", "x"], &["show", "a"]] {
             assert_eq!(try_(line, true, false), Ok(()))
