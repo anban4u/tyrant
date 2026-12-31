@@ -1,9 +1,11 @@
 mod agents;
 mod connect;
+mod goals;
 mod library;
 mod sources;
 mod usage;
 mod web;
+mod worker;
 use library::Library;
 use std::{
     path::PathBuf,
@@ -15,7 +17,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 const HELP: &str = "Tyrant · local session dashboard
 
   tyrant [serve] [--port 4317] [--data-dir DIR] [--workspace DIR] [--read-only]
-                [--rex] [--peer SSH_ALIAS] [--no-live]
+                [--rex] [--peer SSH_ALIAS] [--no-live] [--max-agents 8]
   tyrant claude-usage  Read a Claude status-line event on stdin and store just its limits
   tyrant check       Count local conversations without printing their contents
   tyrant snapshot    Write local session history to stdout for a trusted SSH peer
@@ -24,7 +26,8 @@ The listener is IPv4 loopback only. --workspace restricts new sessions to a
 directory and its descendants (defaults to the current directory).
 --read-only disables agent control. Organization edits remain local.
 --rex enables the optional terminal picker. --peer may be repeated.
---no-live disables querying CLI status. The history scan stays active.";
+--no-live disables querying CLI status. The history scan stays active.
+--max-agents limits how many goal workers run at the same time (1 to 512).";
 fn main() -> Result<(), Error> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("Missing HOME")?);
     let mut dir = home.join(".tyrant");
@@ -34,6 +37,8 @@ fn main() -> Result<(), Error> {
     let mut rex = false;
     let mut live = true;
     let mut peers = vec![];
+    let mut capacity: usize = 8;
+    let mut run = PathBuf::new();
     let mut mode = "serve";
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -42,6 +47,14 @@ fn main() -> Result<(), Error> {
             "snapshot" => mode = "snapshot",
             "claude-usage" => mode = "claude-usage",
             "check" => mode = "check",
+            "worker" => mode = "worker",
+            "--run" => run = PathBuf::from(args.next().ok_or("Expected run directory")?),
+            "--max-agents" => {
+                capacity = args.next().ok_or("Missing agent limit")?.parse()?;
+                if !(1..=512).contains(&capacity) {
+                    return Err("Use an agent limit from 1 to 512".into());
+                }
+            }
             "--data-dir" => dir = PathBuf::from(args.next().ok_or("Expected data directory")?),
             "--port" => port = args.next().ok_or("Missing port")?.parse()?,
             "--workspace" => workspace = PathBuf::from(args.next().ok_or("Expected workspace")?),
@@ -73,6 +86,9 @@ fn main() -> Result<(), Error> {
     if mode == "claude-usage" {
         usage::capture_claude(&dir, std::io::stdin().lock())?;
         return Ok(());
+    }
+    if mode == "worker" {
+        return worker::run(&run);
     }
     let codex_root = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
@@ -122,12 +138,17 @@ fn main() -> Result<(), Error> {
         library.peers.insert(peer.clone(), false);
     }
     let shared = Arc::new(RwLock::new(library));
+    let goals = Arc::new(goals::Store::open(&dir)?);
     let server = Arc::new(tiny_http::Server::http(("127.0.0.1", port))?);
     let host = server
         .server_addr()
         .to_ip()
         .ok_or("Expected local address")?
         .to_string();
+    if !read_only {
+        let dispatcher = worker::Dispatcher::new(goals.clone(), &dir, capacity);
+        thread::spawn(move || dispatcher.work());
+    }
     let app = Arc::new(web::App {
         host: host.clone(),
         root,
@@ -139,6 +160,8 @@ fn main() -> Result<(), Error> {
         nonce: agents::random_id()?,
         usage: Default::default(),
         data_dir: dir,
+        goals,
+        capacity,
         live,
         recent: Default::default(),
     });

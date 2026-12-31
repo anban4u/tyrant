@@ -44,7 +44,7 @@ pub fn safe_id(id: &str) -> bool {
             }
         })
 }
-fn command(name: &str) -> Command {
+pub(crate) fn command(name: &str) -> Command {
     let mut c = Command::new(name);
     c.env_remove("REX_BLOCK")
         .env_remove("CODEX_THREAD_ID")

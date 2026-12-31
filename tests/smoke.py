@@ -1,16 +1,66 @@
-"""Offline end-to-end checks. Only fake agent executables are placed on PATH."""
+"""Offline end-to-end checks. Only fake agent executables are placed on PATH.
+
+  smoke.py               Run the checks
+  smoke.py COMMAND ...   Run a browser check against a server with fixtures
+  smoke.py demo [PORT]   Serve a populated dashboard (default port 4318) until Ctrl-C
+"""
+from contextlib import contextmanager
 from pathlib import Path
-import os, subprocess, json, re, sys, tempfile, time, urllib.request, uuid
+import os, random, signal, subprocess, json, re, sqlite3, sys, tempfile, time, urllib.request, uuid
 
 BIN = Path(__file__).resolve().parents[1] / 'target/release/tyrant'
 A = '11111111-1111-4111-8111-111111111111'
 B = '22222222-2222-4222-8222-222222222222'
 C = '33333333-3333-4333-8333-333333333333'
 FAKE = r"""
-import json, os, sys
+import json, os, re, sys, time, uuid
 from pathlib import Path
 def send(**o):
  print(json.dumps(o),flush=True)
+WRITE='You may create and edit files'
+ERROR="The 'x' model is not supported"
+def task(prompt):
+ # The goal brief is in every prompt. Only the task's own part may trigger work markers.
+ own=prompt[prompt.index('## Your task ('):]
+ return own,own.splitlines()[0].split('): ',1)[1]
+def worker(prompt):
+ review='## Work to review' in prompt
+ planning='This is a planning task' in prompt
+ own,title=task(prompt)
+ answer=re.search('^Answer: (.*)',own,re.M)
+ done=dict(status='done',summary='Finished: '+title,notes=['note from '+title])
+ pause=re.search(r'\[fake:sleep:(\d+)\]',own)
+ if pause:time.sleep(int(pause.group(1)))
+ # The demo writes down what each of its tasks reports.
+ script=Path.home()/'demo.json'
+ if script.exists():
+  key='Plan: '+prompt.splitlines()[0].removeprefix('# Goal: ') if planning else title
+  told=json.loads(script.read_text()).get(key,{})
+  time.sleep(told.pop('sleep',0))
+  done['notes']=[]
+  if answer:return dict(done,summary='Went with this answer: '+answer.group(1))
+  return {**done,**told}
+ if review:
+  if '[fake:reviewcrash]' in prompt:sys.exit(1)
+  if '[fake:reviewsleep]' in prompt:time.sleep(30)
+  target=re.search(r'^## Work to review\n\nTask (\d+)',prompt,re.M).group(1)
+  mark=Path.home()/('reviewed-'+Path.cwd().name+'-'+target)
+  fail='[fake:reviewfail]' in prompt and not mark.exists()
+  if fail:mark.write_text('')
+  return dict(status='done',summary='Add a test' if fail else 'Looks right',verdict='fail' if fail else 'pass')
+ if planning:
+  if '[fake:plan]' in prompt:
+   done['tasks']=[dict(title='Step one',brief='First'),dict(title='Step two',brief='Second',after=[1]),dict(title='Step three',brief='Third',after=[1,2])]
+  return done
+ if '[fake:fail]' in own:sys.exit(1)
+ if '[fake:slow]' in own:time.sleep(2)
+ if '[fake:ask]' in own:
+  if not answer:
+   return dict(status='blocked',ask=dict(question='Which region?',options=['eu','us']))
+  done['summary']='Region: '+answer.group(1)
+ return done
+def reply(prompt):
+ return 'Working on it.\n```tyrant\n'+json.dumps(worker(prompt))+'\n```'
 tool=Path(sys.argv[0]).name
 args=sys.argv[1:]
 if tool=='ssh':
@@ -31,9 +81,35 @@ elif tool=='claude':
   send(loggedIn=True,email=name+'@example.com',subscriptionType='max',authMethod='claude.ai',orgName='org-'+name,orgId='org-'+name)
   sys.exit()
  prompt=sys.stdin.read()
+ if 'coordinated by Tyrant' in prompt:
+  sid=args[args.index('--session-id')+1]
+  assert args[:9]==['-p','--output-format','stream-json','--verbose','--permission-mode','acceptEdits' if WRITE in prompt else 'plan','--permission-prompts','none','--session-id'],args
+  log=Path(os.environ.get('CLAUDE_CONFIG_DIR',Path.home()/'.claude'))/'projects/goals'/(sid+'.jsonl')
+  log.parent.mkdir(parents=True,exist_ok=True)
+  def record(role,text):
+   with log.open('a') as f:f.write(json.dumps(dict(type=role,sessionId=sid,cwd=os.getcwd(),timestamp=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),message=dict(content=text)))+'\n')
+  record('user',task(prompt)[1])
+  if '[fake:error]' in prompt:
+   send(type='result',is_error=True,result=ERROR)
+   sys.exit(1)
+  text=reply(prompt)
+  record('assistant',text)
+  send(type='result',is_error=False,result=text)
+  sys.exit()
  (Path.home()/'claude-env').write_text(os.environ.get('CLAUDE_CONFIG_DIR',''))
  send(type='assistant',message=dict(content=[dict(type='text',text='Claude fixture: '+prompt)]))
  send(type='result',is_error=False)
+elif args[0]=='exec':
+ out=args[args.index('-o')+1]
+ prompt=sys.stdin.read()
+ assert args==['exec','--json','--skip-git-repo-check','-s','workspace-write' if WRITE in prompt else 'read-only','-C',os.getcwd(),'-o',out,'-'],args
+ send(type='thread.started',thread_id=str(uuid.uuid4()))
+ if '[fake:error]' in prompt:
+  send(type='error',message='Reconnecting')
+  send(type='turn.failed',error=dict(message=ERROR))
+  sys.exit(1)
+ text=reply(prompt)
+ Path(out).write_text(text)
 elif args[0]=='queue':
  (Path.home()/'queued').write_text(json.dumps(args))
 else:
@@ -128,14 +204,323 @@ def wait(test):
 def state(id_,status):
     return wait(lambda:next((s for s in api('sessions')['sessions'] if s['id']==id_ and s['status']==status and not s.get('busy')),None))
 
+def until(test,seconds=30):
+    end=time.monotonic()+seconds
+    while time.monotonic()<end:
+        v=test()
+        if v:return v
+        time.sleep(.1)
+    raise AssertionError('timed out')
+
+def goal(expected=200,**data):
+    data=dict(dict(request=str(uuid.uuid4())),**data)
+    return api('goal-action',expected,**data)
+
+CODEX=dict(agent='Codex',profile='',model='')
+CLAUDE=dict(agent='Claude Code',profile='',model='')
+def create(title,*briefs,**data):
+    data=dict(dict(action='create',title=title,brief='Test goal',cwd='.',write=False,maxAgents=8,review=False,plan=False,runners=[CODEX,CLAUDE]),**data)
+    return goal(tasks=[dict(title=f'{title} {i}',brief=b) for i,b in enumerate(briefs,1)],**data)['id']
+
+def tasks(id_):
+    return api('goal',id=id_)['tasks']
+def states(id_):
+    return [t['state'] for t in tasks(id_)]
+def settle(id_,*want,seconds=30):
+    try:return until(lambda:states(id_)==list(want),seconds)
+    except AssertionError:raise AssertionError((want,api('goal',id=id_)))
+def inbox(id_):
+    return [i for i in api('overview')['inbox'] if i['goal']==id_]
+
 def stop(p):
     p.terminate()
     p.wait(timeout=5)
 
-def main():
-    with tempfile.TemporaryDirectory() as tmp:
+def reap(root):
+    """Kill the workers that were started from this directory. Each leads its own process group."""
+    for _ in range(50):
+        rows=subprocess.run(['/bin/ps','-axww','-o','pid=,command='],capture_output=True,text=True).stdout.splitlines()
+        left=[int(r.split()[0]) for r in rows if f' worker --run {root}' in r]
+        if not left:return
+        for pid in left:
+            try:os.killpg(pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+        time.sleep(.1)
+
+@contextmanager
+def home():
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         root=Path(tmp)
         fixtures(root)
+        try:yield root
+        finally:reap(root)
+
+def goals():
+    with home() as root:
+        data=root/'.tyrant'
+        p=start(root,'--max-agents','64')
+        try:
+            # Validation, and one request ID works once.
+            ok=dict(action='create',title='x',cwd='.',runners=[CODEX])
+            for bad in [dict(title=''),dict(title='x'*161),dict(brief='x'*16001),dict(cwd=str(root)),dict(maxAgents=65),dict(runners=[]),dict(runners=[dict(CODEX,profile='p')]),dict(runners=[dict(CLAUDE,profile='/none')]),dict(runners=[dict(CODEX,model='--flag')]),dict(request='')]:
+                goal(400,**dict(ok,**bad))
+            assert api('goal',400,id='missing')['error']=='Unknown goal'
+            assert api('overview')==dict(goals=[],inbox=[],inboxTotal=0,running=0,capacity=64,revision=0)
+            req=str(uuid.uuid4())
+            g=goal(request=req,**ok)['id']
+            goal(400,request=req,**ok)
+            goal(action='state',id=g,state='done')
+            # 1. Two agents share one goal.
+            before=api('overview')['revision']
+            at=int(time.time()*1000)-1
+            g=create('Trio','one','two','three')
+            settle(g,'done','done','done')
+            v=api('goal',id=g)
+            assert [t['result'] for t in v['tasks']]==[f'Finished: Trio {i}' for i in (1,2,3)]
+            assert sorted(n['text'] for n in v['notes'])==[f'note from Trio {i}' for i in (1,2,3)]
+            assert {t['runner']['agent'] for t in v['tasks']}=={'Codex','Claude Code'}
+            assert all(t['session'].startswith('Local:'+t['runner']['agent']+':') for t in v['tasks'])
+            v2=api('overview',since=at)
+            assert v2['revision']>before and v2['digest']==dict(done=3,failed=0,asked=0,finished=1)
+            row=next(x for x in v2['goals'] if x['id']==g)
+            assert row['finished'] and row['doneHour']==3 and 'digest' not in api('overview')
+            for t in v['tasks']:
+                if t['runner']['agent']=='Claude Code':
+                    row=until(lambda:next((s for s in api('sessions')['sessions'] if s['id']==t['session']),None))
+                    assert (row['goal'],row['task'])==(g,t['n'])
+            # 2. A question waits for the human.
+            g=create('Ask','[fake:ask]')
+            settle(g,'asking')
+            goal(action='add-task',id=g,title='Deploy',brief='x'*900,after=[1])
+            item,=inbox(g)
+            assert item['waiting']==1 and [t['ready'] for t in tasks(g)]==[False,False]
+            assert len(tasks(g)[1]['brief'])<410 and len(api('task',id=g,n=2)['task']['brief'])==900
+            assert api('task',400,id=g,n=3)['error']=='Unknown task'
+            assert (item['kind'],item['text'],item['options'],item['task'])==('ask','Which region?',['eu','us'],1)
+            goal(400,action='answer',id=g,n=1,answer=' ')
+            goal(action='answer',id=g,n=1,answer='eu-west')
+            goal(400,action='retry',id=g,n=1)
+            settle(g,'done','done')
+            assert 'eu-west' in tasks(g)[0]['result'] and tasks(g)[0]['attempts']==0
+            # The inbox is capped, its total is not.
+            g=create('Crowd',*['[fake:ask]']*60,maxAgents=64)
+            settle(g,*['asking']*60)
+            v=api('overview')
+            assert len(v['inbox'])==50 and v['inboxTotal']>=60
+            for n in range(1,61):goal(action='cancel',id=g,n=n)
+            assert not inbox(g)
+            # 3. Three failures give up. A retry starts over.
+            g=create('Fail','[fake:fail]')
+            settle(g,'failed')
+            assert tasks(g)[0]['attempts']==3 and [i['kind'] for i in inbox(g)]==['failed']
+            goal(action='state',id=g,state='paused')
+            goal(action='retry',id=g,n=1)
+            assert (states(g),tasks(g)[0]['attempts'],inbox(g))==(['todo'],0,[])
+            # The reason a run failed reaches the human, from either agent.
+            g=create('Error','[fake:error]','[fake:error]')
+            settle(g,'failed','failed')
+            assert {i['text'] for i in inbox(g)}=={"The agent failed: The 'x' model is not supported"}
+            # A goal that is put away needs nothing, whatever its tasks say.
+            goal(action='state',id=g,state='done')
+            row=next(x for x in api('overview')['goals'] if x['id']==g)
+            assert not inbox(g) and row['needs']==0 and row['counts']['failed']==2
+            # A cancelled dependency does not hold up the next task.
+            g=create('Skip','[fake:ask]')
+            goal(action='add-task',id=g,title='Next',brief='',after=[1])
+            settle(g,'asking','todo')
+            goal(action='cancel',id=g,n=1)
+            settle(g,'cancelled','done')
+            assert '(cancelled)' in json.loads((data/'runs'/(g+'-2-1')/'spec.json').read_text())['prompt']
+            # 4. A plan is approved, runs in order and finishes the goal.
+            g=create('Plan',plan=True,brief='[fake:plan]')
+            settle(g,'done','proposed','proposed','proposed')
+            item,=inbox(g)
+            assert (item['kind'],item['count'],item['text'])==('plan',3,'Step one; Step two; Step three')
+            goal(action='approve-plan',id=g)
+            settle(g,*['done']*4)
+            ids={(e['kind'],e['task']):e['id'] for e in api('goal',id=g)['events']}
+            assert ids['task.done',2]<ids['task.started',3]<ids['task.done',3]<ids['task.started',4]
+            assert [i['kind'] for i in inbox(g)]==['finished']
+            goal(action='state',id=g,state='done')
+            assert not inbox(g)
+            # 5. The other agent reviews. A rejected task is done again.
+            g=create('Review','plain',review=True)
+            settle(g,'done','done')
+            work,check=tasks(g)
+            assert check['kind']=='review' and check['target']==1
+            assert work['runner']['agent']!=check['runner']['agent']
+            g=create('Redo','[fake:reviewfail]',review=True)
+            settle(g,'done','done','done')
+            assert tasks(g)[0]['attempts']==1 and tasks(g)[0]['feedback']=='Add a test'
+            # A review that keeps failing lets the work through, so the goal can finish.
+            g=create('Crash','[fake:reviewcrash]',review=True)
+            settle(g,'done','cancelled')
+            assert [i['kind'] for i in inbox(g)]==['finished']
+            assert any(e['text'].endswith('accepted without review') for e in api('goal',id=g)['events'])
+            # Deciding about the work stops its review. Cancelling the review accepts the work.
+            for n,action_ in [(1,'accept'),(2,'cancel')]:
+                g=create('Decide','[fake:reviewsleep]',review=True)
+                settle(g,'checking','running')
+                goal(action=action_,id=g,n=n)
+                assert states(g)==['done','cancelled'] and [i['kind'] for i in inbox(g)]==['finished']
+                code=data/'runs'/(g+'-2-1')/'exit'
+                assert until(lambda:code.exists() and code.read_text())=='-1'
+            # Cancelling stops the worker's agent and ignores its result.
+            g=create('Cancel','[fake:slow]')
+            settle(g,'running')
+            goal(action='cancel',id=g,n=1)
+            code=data/'runs'/(g+'-1-1')/'exit'
+            assert until(lambda:code.exists() and code.read_text())=='-1'
+            assert states(g)==['cancelled']
+            # A worker that vanishes without a trace counts as a failed attempt.
+            g=create('Vanish','[fake:slow]')
+            pid=data/'runs'/(g+'-1-1')/'pid'
+            until(pid.exists)
+            os.killpg(os.getpgid(int(pid.read_text())),signal.SIGKILL)
+            settle(g,'done')
+            assert tasks(g)[0]['attempts']==1 and not (pid.parent/'exit').exists()
+            # A reused process id is neither mistaken for the worker nor signalled.
+            g=create('Reuse','[fake:slow]','[fake:slow]')
+            dirs=[data/'runs'/f'{g}-{n}-1' for n in (1,2)]
+            until(lambda:all((d/'pid').exists() for d in dirs))
+            other=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'])
+            try:
+                for d in dirs:
+                    os.killpg(int((d/'wpid').read_text()),signal.SIGKILL)
+                    for name in ('wpid','pid'):(d/name).write_text(str(other.pid))
+                goal(action='cancel',id=g,n=1)
+                settle(g,'cancelled','done')
+                assert tasks(g)[1]['attempts']==1 and other.poll() is None
+            finally:
+                other.kill()
+                other.wait()
+            g=create('Settings','plain')
+            settle(g,'done')
+            # Settings change between tasks. Write access reaches both agents.
+            goal(action='update',id=g,title='Renamed',write=True,maxAgents=1)
+            for _ in range(2):goal(action='add-task',id=g,title='Edit',brief='',after=[1])
+            settle(g,'done','done','done')
+            v=api('goal',id=g)['goal']
+            assert (v['title'],v['write'],v['maxAgents'],v['brief'],len(v['runners']))==('Renamed',True,1,'Test goal',2)
+            assert {t['runner']['agent'] for t in tasks(g)[1:]}=={'Codex','Claude Code'}
+            # 7. Workers outlive the server.
+            g=create('Restart',*['[fake:slow]']*4,maxAgents=2)
+            # Stop only once the launched agents exist: a task is saved as running just before its launch.
+            until(lambda:'running' in states(g) and all((data/'runs'/f'{g}-{t["n"]}-1'/'pid').exists() for t in tasks(g) if t['state']=='running'))
+            assert 'done' not in states(g)
+        finally:stop(p)
+        p=start(root,'--max-agents','64')
+        try:
+            settle(g,*['done']*4)
+            assert all(t['attempts']==0 for t in tasks(g))
+            for row in api('overview')['goals']:goal(action='state',id=row['id'],state='done')
+            # 8. A thousand tasks.
+            begin=time.monotonic()
+            many={create(f'Scale {i}',*['default']*50,maxAgents=16) for i in range(20)}
+            top=0
+            def finished():
+                nonlocal top
+                v=api('overview')
+                assert len(v['inbox'])<=50 and v['running']<=64
+                top=max(top,v['running'])
+                return sum(g['counts']['done'] for g in v['goals'] if g['id'] in many)==1000
+            until(finished,180)
+            took=time.monotonic()-begin
+            at=time.monotonic()
+            v=api('overview')
+            ms=(time.monotonic()-at)*1000
+            rows=[g for g in v['goals'] if g['id'] in many]
+            assert len(rows)==20 and all(g['total']==50 and g['counts']['done']==50 and sum(g['counts'].values())==50 for g in rows)
+            assert ms<300,ms
+            print(f'Goals: 1,000 tasks in {took:.1f} s, up to {top} at once, overview in {ms:.1f} ms')
+        finally:stop(p)
+
+def demo(port):
+    """Seed goals in every state, then serve until stopped. Nothing here is checked."""
+    signal.signal(signal.SIGTERM,lambda *_:sys.exit())
+    rng=random.Random(7)
+    script={}
+    def job(title,summary='',brief='',sleep=0,**report):
+        script[title]=dict({'summary':summary} if summary else {},**report)
+        return dict(title=title,brief=brief+(f'\n[fake:sleep:{sleep}]' if sleep else ''))
+    def add(title,brief,jobs,**data):
+        (root/'demo.json').write_text(json.dumps(script))
+        return goal(tasks=jobs,**dict(dict(action='create',title=title,brief=brief,cwd='.',write=True,maxAgents=6,review=False,plan=False,runners=[CODEX,CLAUDE]),**data))['id']
+    def reach(id_,test):
+        until(lambda:test(states(id_)),90)
+    with home() as root:
+        p=start(root,'--max-agents','64','--port',str(port))
+        try:
+            print('Seeding the demo goals…',flush=True)
+            # Finished and put away.
+            g=add('Publish the changelog feed','Offer the changelog as an Atom feed next to the page.',[
+                job('Generate the feed at build time','The build now writes changelog.xml with the latest 30 entries.'),
+                job('Link the feed from the page','Added the alternate link and a visible subscribe link.')])
+            reach(g,lambda s:set(s)=={'done'})
+            goal(action='state',id=g,state='done')
+            # Finished, waiting to be closed.
+            g=add('Write the HTTP API reference','Every public endpoint needs a description, its parameters and one working example.',[
+                job('List the public endpoints','Found 34 public endpoints. Six had no description at all.',notes=['Endpoints under /internal are not public and must stay out of the reference.']),
+                job('Document the search endpoints','Described 9 endpoints with one tested example each.'),
+                job('Document the export endpoints','Described 12 endpoints. The CSV example uses the sample data set.'),
+                job('Document the account endpoints','Described 13 endpoints and their error codes.')])
+            reach(g,lambda s:set(s)=={'done'})
+            # Paused half way.
+            g=add('Rename the invoices module to billing','Move the module without breaking existing imports. Keep the old name working for one release.',[
+                job('Find every import of the old module','Found 61 imports in 23 files. Four are built from strings.',notes=['Four imports are built from strings. A plain search and replace misses them.']),
+                job('Add the new module with a compatibility alias','The new module is in place. The old name forwards to it and warns once.')])
+            reach(g,lambda s:set(s)=={'done'})
+            goal(action='state',id=g,state='paused')
+            for title in ['Update imports in the web client','Update imports in the background jobs','Rename the database views','Remove the old name from the docs']:
+                goal(action='add-task',id=g,title=title,brief='Use the new module name. Leave the alias alone.',after=[2])
+            # A plan to approve.
+            script['Plan: Add offline mode to the notes app']=dict(summary='Five tasks. Storage comes first, sync and the status badge can then run side by side.',tasks=[
+                dict(title='Store notes in a local database',brief='Keep every note and its last synced version on the device.'),
+                dict(title='Queue edits made without a connection',brief='Save each edit with its time and send it once the connection is back.',after=[1]),
+                dict(title='Resolve edits to the same note',brief='Keep both versions when two devices changed one note, and let the user choose.',after=[2]),
+                dict(title='Show the sync status of each note',brief='A small badge: synced, waiting or in conflict.',after=[1]),
+                dict(title='Test the app with the network switched off',brief='Cover start, edit, delete and reconnect.',after=[2,3,4])])
+            add('Add offline mode to the notes app','Notes must open and save without a connection and sync when it returns.',[],plan=True)
+            # Two questions, with work waiting behind them.
+            g=add('Prepare version 2.0 of the command line tool','Collect the breaking changes, write the upgrade guide and build the release.',[
+                job('Collect the breaking changes','Seven breaking changes since 1.8. Two affect the configuration file.',notes=['The configuration key "output" was renamed to "format".']),
+                job('Decide how old configuration files are read',status='blocked',ask=dict(question='Version 1 configuration files no longer parse. Should 2.0 convert them automatically or stop with instructions?',options=['Convert automatically','Stop with instructions'])),
+                job('Choose the minimum supported system version',status='blocked',ask=dict(question='Dropping the two oldest system versions makes the binary 40% smaller, but 6% of installs still use them. Drop them in 2.0?',options=['Drop them','Keep them until 3.0']))])
+            goal(action='add-task',id=g,title='Write the upgrade guide',brief='One section per breaking change, with before and after.',after=[1,2])
+            goal(action='add-task',id=g,title='Build the release binaries',brief='All supported platforms, with checksums.',after=[3])
+            goal(action='add-task',id=g,title='Test an upgrade from 1.8',brief='Upgrade a real 1.8 setup and run the main commands.',after=[2,3])
+            # A task that gave up.
+            add('Cut the nightly build time in half','The nightly build takes 48 minutes. Find where the time goes and bring it under 24.',[
+                job('Measure each build stage','Linking takes 19 of 48 minutes. Tests take 14, packaging 6.',notes=['Linking is the slowest stage: 19 of 48 minutes.']),
+                job('Cache compiled dependencies','A warm cache saves 8 minutes per build.'),
+                job('Switch to the faster linker',status='failed',summary='The faster linker is not installed on the build machine and I have no permission to add it.'),
+                job('Split the test stage into four shards','Measuring how evenly the shards divide.',sleep=2400)])
+            # Reviewed work: accepted, sent back, and being checked right now.
+            script['Review: Reject files with a false extension']=dict(sleep=1800)
+            script['Review: Limit the upload size']=dict(verdict='pass',summary='The limit holds for chunked uploads too.')
+            script['Review: Store uploads outside the web root']=dict(verdict='pass',summary='Checked the paths and the permissions. Nothing is reachable directly.')
+            add('Harden the file upload endpoint','Uploads must be safe with untrusted users. Every change needs a second pair of eyes.',[
+                job('Limit the upload size','Requests over 20 MB are refused before the body is read.'),
+                job('Store uploads outside the web root','Files now live in a private folder and are served through a signed link.'),
+                job('Reject files with a false extension','The content type is read from the file itself and must match the extension.'),
+                job('Limit uploads per user and hour','Adding a counter per user.',sleep=3000)],review=True)
+            # A large goal in full swing.
+            parts='accounts alerts archive audit backup calendar cache comments contacts dashboards drafts editor exports filters forms gallery history imports inbox labels layouts maps metrics payments profiles queue reports search settings themes'.split()
+            kinds='unit integration permission migration rendering keyboard error-handling pagination time-zone concurrency'.split()
+            jobs=[job(f'Port the {k} tests of {m}',f'Ported {rng.randint(4,38)} {k} tests of {m}. All pass, {rng.uniform(.4,9):.1f} s in parallel.',f'Move the {k} tests of the {m} module to the parallel runner. Remove shared state.',sleep=0 if i<236 else rng.randint(120,3600)) for i,(m,k) in enumerate((m,k) for m in parts for k in kinds)]
+            g=add('Move the test suite to the parallel runner','The suite takes 26 minutes because tests share state. Port every module so its tests run in parallel.',jobs,maxAgents=40)
+            reach(g,lambda s:s.count('done')>=236)
+            # An interactive session that waits for permission.
+            k=action('start',cwd='.',agent='Codex',prompt='Check that the project still builds')['id']
+            action('steer',id=k,version=state(k,'Running')['version'],prompt='Run the tests as well')
+            print(f'Tyrant demo is running at {base}/ with fake agents. Press Ctrl+C to stop.',flush=True)
+            p.wait()
+        except KeyboardInterrupt:pass
+        finally:stop(p)
+
+def main():
+    if sys.argv[1:2]==['demo']:return demo(int((sys.argv[2:] or [4318])[0]))
+    with home() as root:
         payload=dict(session_id=A,rate_limits={'five_hour':{'used_percentage':38.5,'resets_at':1900777777}})
         subprocess.run([str(BIN),'claude-usage','--data-dir',str(root/'.tyrant')],input=json.dumps(payload),text=True,check=True)
         p=start(root,live=True)
@@ -180,8 +565,13 @@ def main():
             action('steer',400,id=k,version=ver-1,prompt='stale')
             action('steer',id=k,version=ver,prompt='current')
             ver=state(k,'Needs you')['version']
+            v=api('overview')
+            item=v['inbox'][0]
+            assert v['inboxTotal']==1 and item.pop('at')>0
+            assert item==dict(kind='approval',session=k,title='try this',text='cargo test',cwd=str((root/'workspace').resolve()),version=ver)
             action('accept',id=k,version=ver)
             action('accept',400,id=k,version=ver)
+            assert not api('overview')['inbox']
             action('send',id=k,version=state(k,'Ready')['version'],prompt='again')
             action('interrupt',id=k,version=state(k,'Running')['version'])
             state(k,'Ready')
@@ -198,7 +588,15 @@ def main():
             assert 'Test screen' in api('preview',**pane)['screen']
             pane['program']['pid']=25
             api('preview',400,**pane)
+            held=create('Held','wait',runners=[CODEX])
+            settle(held,'done')
+            goal(action='state',id=held,state='paused')
+            goal(action='add-task',id=held,title='Later',brief='')
+            goal(400,action='add-task',id=held,title='Later',brief='',after=[9])
         finally:stop(p)
+        db=sqlite3.connect(root/'.tyrant/tyrant.db')
+        with db:db.execute("UPDATE goals SET state='active'")
+        db.close()
         p=start(root,'--read-only')
         try:
             wait(lambda:len(api('sessions')['sessions'])==6)
@@ -206,13 +604,18 @@ def main():
             assert s['org']==dict(name='Friendly',group='Release',labels=['urgent','API'],pinned=True)
             assert not s['queue']
             action('queue',400,id=local,native=A,prompt='disabled')
+            goal(400,action='state',id=held,state='paused')
+            time.sleep(1.5)
+            assert states(held)==['done','todo'] and len(list((root/'.tyrant/runs').iterdir()))==1
         finally:stop(p)
         p=start(root,live=True)
         try:
             wait(lambda:len(api('sessions')['sessions'])==6)
+            settle(held,'done','done')
             assert api('details',id=default)['account']['email']=='default@example.com'
             assert api('details',id=other)['account']['email']=='second@example.com'
         finally:stop(p)
-        print('Tyrant smoke checks passed')
+    goals()
+    print('Tyrant smoke checks passed')
 
 if __name__=='__main__':main()

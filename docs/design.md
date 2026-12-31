@@ -92,6 +92,51 @@ Tyrant process
   version it was issued against. New sessions are confined to `--workspace`.
   Events are matched on thread ID and turn ID before they change state.
 
+### Goals
+
+A goal is an outcome with a brief and a board of tasks. It is the unit the
+operator manages; sessions are detail underneath it.
+
+- **Tyrant is the only coordinator.** For each ready task it starts one headless
+  agent (a *worker*) with a prompt composed from the goal brief, the shared
+  notes, the results of the tasks it depends on, and the task itself. Agents
+  never talk to each other. What one learns reaches the others through its
+  report.
+- **Plain text in, plain text out.** A worker ends its reply with a fenced
+  `tyrant` block holding one JSON object: `status` (`done`, `blocked`,
+  `failed`), `summary`, optional `notes`, an `ask` for the human, proposed
+  `tasks`, and a `verdict` for reviews. Any model that can follow instructions
+  can take part, in any sandbox, on any machine. A reply without a block counts
+  as done-but-unreported when the agent exited cleanly, and as a failure
+  otherwise, with the agent's own error message as the reason.
+- **Task states.** `proposed` (suggested by a plan, waiting for the human),
+  `todo`, `running`, `asking` (the worker asked a question), `checking` (a
+  review task is verifying it), `failed` (after three attempts), `done`,
+  `cancelled`. A task is ready when it is `todo` and every task it comes after
+  is done or cancelled.
+- **Durable state, disposable processes.** Goals, tasks, notes and an event
+  log live in SQLite at `~/.tyrant/tyrant.db`. Each attempt runs in its own
+  directory under `~/.tyrant/runs/` through `tyrant worker --run DIR`, which
+  writes the agent's output and exit code there and outlives the server. After
+  a restart the dispatcher adopts runs that are still going and finalizes those
+  that ended meanwhile. A run counts as alive only while its wrapper process
+  can be identified by its command line, so a reused process ID is never
+  signalled.
+- **Dispatch.** One thread starts ready tasks, lowest number first, rotating
+  between goals, up to each goal's own limit and the global `--max-agents`.
+  Runners (agent, Claude profile, model) are listed per goal. Work alternates
+  between them and a retry moves to the next one.
+- **Cross-model review.** With review on, finished work goes to a review task
+  that prefers a different agent than the one that did it. A failed verdict
+  sends the task back with the reviewer's feedback.
+- **The human decides only what is theirs.** Questions, proposed plans, tasks
+  that gave up, approvals from interactive sessions and finished goals form one
+  inbox, capped at 50 items per response. An answer returns the task to the
+  queue; the next worker sees the question and the answer.
+- **Permissions stay explicit.** Workers are read-only unless the goal allows
+  edits: Claude Code runs in plan mode or `acceptEdits`, Codex in the
+  `read-only` or `workspace-write` sandbox, both without interactive prompts.
+
 ### Accounts and usage
 
 - **Codex.** `account/read` and `account/rateLimits/read` from a short-lived
@@ -142,25 +187,21 @@ Security Policy, no inline script or style, bodies capped at 64 KB.
 
 In rough order:
 
-1. **Durable managed sessions.** A per-session append-only journal with a
-   monotonic sequence, so a restart can reattach, the browser can replay missed
-   output exactly once, and unread positions can be kept.
-2. **Event stream** from the service to the page, replacing polling for managed
-   sessions.
-3. **Remote control through a worker.** The same binary in a worker role on the
-   other machine, reached through SSH, with commands saved at the worker before
-   they are forwarded and "delivery unknown" reported when acceptance is unclear.
-4. **Fuller Claude integration.** A persistent stream-json input per session and
-   a verified permission path before write access is offered.
-5. **More agents through ACP**, starting with OpenCode.
-6. **Account overview.** One view of every account's remaining limits across
-   providers and profiles.
-7. **Attention.** Notifications when an agent needs input or finishes.
-8. **Worktrees.** Offer a separate Git worktree when a second agent starts in a
-   repository that already has an active writer.
-9. **Rex bindings.** Join a pane to a session only through a trusted runtime
-   signal or an explicit user binding, re-verified on reconnect. Terminal input
-   stays a separate, explicit operation and is reported as "sent to pane".
+1. **Quota-aware routing.** Send each task to the account and model with the
+   most remaining limit, and stop using an account that is nearly out.
+2. **Remote workers.** The same `tyrant worker` on another machine, started
+   through SSH, with the run directory as the durable record on that machine
+   and the hub collecting results. No new port.
+3. **Worktrees.** A separate Git worktree and branch per writing task, so
+   parallel workers in one repository cannot collide.
+4. **Account overview.** One view of every account's remaining limits across
+   providers and profiles, and of agent slots per machine.
+5. **Notifications** when something lands in the inbox.
+6. **More agents** as workers: Gemini CLI and OpenCode in headless mode.
+7. **Durable interactive sessions.** A journal per managed session so a restart
+   can reattach to it.
+8. **Rex bindings.** Join a pane to a session only through a trusted runtime
+   signal or an explicit user binding, re-verified on reconnect.
 
 ## Acceptance checks for the planned work
 

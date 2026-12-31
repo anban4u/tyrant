@@ -1,6 +1,7 @@
 use crate::{
     agents::{self, Jobs},
     connect,
+    goals::{self, Edit, Goal, NewTask, Runner},
     library::{Library, Organization, Session},
 };
 use serde_json::{Value, json};
@@ -25,6 +26,8 @@ pub struct App {
     pub usage: crate::usage::Cache,
     pub live: bool,
     pub recent: Mutex<VecDeque<String>>,
+    pub goals: Arc<goals::Store>,
+    pub capacity: usize,
 }
 
 fn respond(req: Request, status: u16, mime: &str, data: impl Into<Vec<u8>>) {
@@ -54,6 +57,43 @@ fn field<'a>(req: &'a Request, key: &'static str) -> Option<&'a str> {
 }
 fn string<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
+}
+/// Text of `min` to `max` characters, trimmed.
+fn text(v: &Value, min: usize, max: usize, error: &str) -> Result<String, String> {
+    let s = v.as_str().unwrap_or("").trim();
+    if (!v.is_null() && !v.is_string())
+        || !(min..=max).contains(&s.chars().count())
+        || s.contains('\0')
+    {
+        return Err(error.into());
+    }
+    Ok(s.into())
+}
+fn title(v: &Value) -> Result<String, String> {
+    text(v, 1, 160, "Enter a title of 1–160 characters")
+}
+fn brief(v: &Value) -> Result<String, String> {
+    text(v, 0, 16000, "Use a brief of up to 16,000 characters")
+}
+fn flag(v: &Value) -> Result<Option<bool>, String> {
+    if v.is_null() || v.is_boolean() {
+        Ok(v.as_bool())
+    } else {
+        Err("Invalid goal settings".into())
+    }
+}
+fn numbers(v: &Value) -> Result<Vec<i64>, String> {
+    serde_json::from_value(v.clone()).map_err(|_| "Invalid task numbers".into())
+}
+fn model(v: &Value) -> Result<&str, String> {
+    let model = string(v, "model").trim();
+    if model.len() > 120
+        || model.starts_with('-')
+        || model.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Invalid model".into());
+    }
+    Ok(model)
 }
 fn summary(
     s: &Session,
@@ -143,6 +183,7 @@ impl App {
         match url {
             "/api/sessions" => {
                 let query = string(&b, "search").trim().to_lowercase();
+                let tasks = self.goals.sessions().map_err(|e| e.to_string())?;
                 let lib = self.lib.read().unwrap();
                 let jobs = self.jobs.lock().unwrap();
                 let mut rows = vec![];
@@ -164,6 +205,10 @@ impl App {
                     }
                     if lib.peers.get(&s.machine) == Some(&false) {
                         v["status"] = json!("Offline")
+                    }
+                    if let Some((goal, n)) = tasks.get(&s.native) {
+                        v["goal"] = json!(goal);
+                        v["task"] = json!(n)
                     }
                     rows.push(v)
                 };
@@ -248,8 +293,185 @@ impl App {
             "/api/preview" if self.rex => connect::pane_action(&b, false),
             "/api/focus" if self.rex && !self.read_only => connect::pane_action(&b, true),
             "/api/action" if !self.read_only => self.action(&b),
+            "/api/overview" => self.overview(b["since"].as_i64()),
+            "/api/task" => {
+                let n = b["n"].as_i64().ok_or("Unknown task")?;
+                self.goals.task(id, n).map_err(|e| e.to_string())
+            }
+            "/api/goal" => self.goals.detail(id).map_err(|e| e.to_string()),
+            "/api/goal-action" if !self.read_only => {
+                self.once(&b, "This request was already submitted. Reload the goal.")?;
+                self.goal_action(&b)
+            }
             _ => Err("Action unavailable".into()),
         }
+    }
+    /// The goals, with the approvals of interactive sessions first in the inbox.
+    fn overview(&self, since: Option<i64>) -> Result<Value, String> {
+        let mut v = self
+            .goals
+            .overview(self.capacity, since)
+            .map_err(|e| e.to_string())?;
+        let mut inbox = vec![];
+        for j in self.jobs.lock().unwrap().values() {
+            let Some(a) = &j.approval else { continue };
+            let cwd = a["cwd"].as_str().unwrap_or(&j.info.cwd);
+            let at = j.info.updated.parse::<i64>().unwrap_or(0);
+            inbox.push(
+                json!({"kind":"approval","session":j.info.id,"title":j.info.title,
+                "text":a["detail"],"cwd":cwd,"version":j.version,"at":at}),
+            )
+        }
+        inbox.sort_by_key(|i| i["at"].as_i64());
+        v["inboxTotal"] = json!(v["inboxTotal"].as_u64().unwrap_or(0) + inbox.len() as u64);
+        inbox.extend(v["inbox"].as_array().into_iter().flatten().cloned());
+        inbox.truncate(50);
+        v["inbox"] = json!(inbox);
+        Ok(v)
+    }
+    /// Every action carries a fresh request ID, so a repeated delivery changes nothing.
+    fn once(&self, b: &Value, repeated: &str) -> Result<(), String> {
+        let request = string(b, "request");
+        if !agents::safe_id(request) {
+            return Err("Missing request ID".into());
+        }
+        let mut seen = self.recent.lock().unwrap();
+        if seen.iter().any(|s| s == request) {
+            return Err(repeated.into());
+        }
+        if seen.len() >= 4096 {
+            seen.pop_front();
+        }
+        seen.push_back(request.into());
+        Ok(())
+    }
+    fn folder(&self, b: &Value) -> Result<PathBuf, String> {
+        let cwd = self
+            .root
+            .join(string(b, "cwd"))
+            .canonicalize()
+            .map_err(|_| "Working directory does not exist")?;
+        if !cwd.is_dir() || !cwd.starts_with(&self.root) {
+            return Err("Choose a folder within the configured workspace".into());
+        }
+        Ok(cwd)
+    }
+    fn runners(&self, v: &Value) -> Result<Vec<Runner>, String> {
+        let list = v.as_array().filter(|a| !a.is_empty());
+        list.ok_or("Choose at least one agent")?
+            .iter()
+            .map(|r| {
+                let profile = string(r, "profile");
+                match string(r, "agent") {
+                    "Codex" if !profile.is_empty() => return Err("Codex has no profiles".into()),
+                    "Claude Code" if !self.profiles.iter().any(|p| p == profile) => {
+                        return Err("Unknown Claude profile".into());
+                    }
+                    "Codex" | "Claude Code" => (),
+                    _ => return Err("Unsupported agent".into()),
+                }
+                Ok(Runner {
+                    agent: string(r, "agent").into(),
+                    profile: profile.into(),
+                    model: model(r)?.into(),
+                })
+            })
+            .collect()
+    }
+    /// The settings present in `b`, checked.
+    fn edit(&self, b: &Value) -> Result<Edit, String> {
+        let some = |key: &str| Some(&b[key]).filter(|v| !v.is_null());
+        let agents = "Allow 1–64 agents per goal";
+        Ok(Edit {
+            title: some("title").map(title).transpose()?,
+            brief: some("brief").map(brief).transpose()?,
+            write: flag(&b["write"])?,
+            review: flag(&b["review"])?,
+            max_agents: some("maxAgents")
+                .map(|v| v.as_i64().filter(|n| (1..=64).contains(n)).ok_or(agents))
+                .transpose()?,
+            runners: some("runners").map(|v| self.runners(v)).transpose()?,
+        })
+    }
+    fn goal_action(&self, b: &Value) -> Result<Value, String> {
+        let id = string(b, "id");
+        let action = string(b, "action");
+        let store = &self.goals;
+        let number = || b["n"].as_i64().ok_or("Unknown task");
+        let task = |v: &Value| -> Result<NewTask, String> {
+            Ok(NewTask {
+                title: title(&v["title"])?,
+                brief: brief(&v["brief"])?,
+                after: vec![],
+            })
+        };
+        let result = match action {
+            "create" => {
+                let e = self.edit(b)?;
+                let goal = Goal {
+                    title: title(&b["title"])?,
+                    brief: e.brief.unwrap_or_default(),
+                    cwd: self.folder(b)?.to_string_lossy().into_owned(),
+                    write: e.write.unwrap_or(false),
+                    max_agents: e.max_agents.unwrap_or(4),
+                    review: e.review.unwrap_or(false),
+                    runners: e.runners.ok_or("Choose at least one agent")?,
+                };
+                let tasks = match &b["tasks"] {
+                    Value::Null => vec![],
+                    v => v
+                        .as_array()
+                        .ok_or("Invalid tasks")?
+                        .iter()
+                        .map(task)
+                        .collect::<Result<_, _>>()?,
+                };
+                let plan = flag(&b["plan"])?.unwrap_or(false);
+                return store
+                    .create(&goal, plan, &tasks)
+                    .map(|id| json!({"id":id}))
+                    .map_err(|e| e.to_string());
+            }
+            "add-task" => {
+                let mut t = task(b)?;
+                if !b["after"].is_null() {
+                    t.after = numbers(&b["after"])?
+                }
+                return store
+                    .add_task(id, &t)
+                    .map(|n| json!({"n":n}))
+                    .map_err(|e| e.to_string());
+            }
+            "update" => store.update(id, &self.edit(b)?),
+            "state" => match string(b, "state") {
+                s @ ("active" | "paused" | "done") => store.set_state(id, s),
+                _ => return Err("Unknown goal state".into()),
+            },
+            "answer" => {
+                let answer = text(
+                    &b["answer"],
+                    1,
+                    8000,
+                    "Enter an answer of 1–8,000 characters",
+                )?;
+                store.decide(id, number()?, action, &answer).map(|_| ())
+            }
+            "retry" | "cancel" | "accept" => store.decide(id, number()?, action, "").map(|runs| {
+                for run in runs {
+                    crate::worker::stop(self.data_dir.join("runs").join(run))
+                }
+            }),
+            "approve-plan" => {
+                let ns = match &b["ns"] {
+                    Value::Null => None,
+                    v => Some(numbers(v)?),
+                };
+                store.plan(id, ns.as_deref(), true)
+            }
+            "reject-plan" => store.plan(id, None, false),
+            _ => return Err("Action unavailable".into()),
+        };
+        result.map(|()| json!({"id":id})).map_err(|e| e.to_string())
     }
     fn action(&self, b: &Value) -> Result<Value, String> {
         let action = string(b, "action");
@@ -260,36 +482,10 @@ impl App {
         {
             return Err("Enter a prompt of 1–32,000 bytes".into());
         }
-        let request = string(b, "request");
-        if !agents::safe_id(request) {
-            return Err("Missing request ID".into());
-        }
-        {
-            let mut seen = self.recent.lock().unwrap();
-            if seen.iter().any(|s| s == request) {
-                return Err("This request was already submitted. Check the session.".into());
-            }
-            if seen.len() >= 4096 {
-                seen.pop_front();
-            }
-            seen.push_back(request.into());
-        }
+        self.once(b, "This request was already submitted. Check the session.")?;
         if action == "start" {
-            let model = string(b, "model").trim();
-            if model.len() > 120
-                || model.starts_with('-')
-                || model.chars().any(|c| c.is_control() || c.is_whitespace())
-            {
-                return Err("Invalid model".into());
-            }
-            let cwd = self
-                .root
-                .join(string(b, "cwd"))
-                .canonicalize()
-                .map_err(|_| "Working directory does not exist")?;
-            if !cwd.is_dir() || !cwd.starts_with(&self.root) {
-                return Err("Choose a folder within the configured workspace".into());
-            }
+            let model = model(b)?;
+            let cwd = self.folder(b)?;
             let id = match string(b, "agent") {
                 "Codex" => agents::launch_codex(
                     self.jobs.clone(),

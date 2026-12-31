@@ -4,6 +4,12 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2026-12-31
 
+- 17:55 Goals core (no UI yet): goals, tasks, shared notes and an event log in
+  SQLite (`src/goals.rs`); detached worker runs and a dispatcher
+  (`src/worker.rs`, `tyrant worker --run`, `--max-agents`); report parsing,
+  cross-model review, plan approval, questions, retries; `/api/overview`,
+  `/api/goal`, `/api/task`, `/api/goal-action`; demo mode
+  (`python3 tests/smoke.py demo`). Smoke test covers 1,000 tasks on fake agents.
 - 16:50 Public release prep: README rewritten for new users (quick start, usage,
   troubleshooting), fixture screenshot, MIT `LICENSE`, package metadata.
 - 16:35 Header logo enlarged to 40 px.
