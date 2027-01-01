@@ -2187,6 +2187,8 @@ impl Store {
     pub fn update(&self, id: &str, e: &Edit) -> Result<()> {
         let mut old = goal(&self.db.lock().unwrap(), id)?;
         let moves = e.cwd.as_ref().filter(|cwd| **cwd != old.cwd);
+        let left = (moves.is_some() && old.isolate).then(|| self.trees(id, &old));
+        let _lock = left.as_ref().map(Trees::lock).transpose()?;
         let new = moves.and_then(|cwd| tree::probe(Path::new(cwd)));
         if let Some(cwd) = moves {
             old.cwd = cwd.clone();
@@ -2206,7 +2208,13 @@ impl Store {
         };
         self.write(|tx| {
             if let Some(cwd) = moves {
-                resettle(tx, id, cwd, new.as_ref())?
+                resettle(tx, id, cwd, new.as_ref())?;
+                // Planning made a copy of the old repository, with nothing in it that is new. The
+                // next worker makes one of the new repository, and waits for the lock.
+                if let Some(left) = &left {
+                    left.drop_tree(id)?;
+                    left.drop_branch(id)?
+                }
             }
             let old = goal(tx, id)?;
             // Edits that are allowed later stay out of the human's checkout, unless they want it so.
@@ -6328,7 +6336,8 @@ mod tests {
     fn a_folder_changes_until_work_is_in_its_repository() {
         let lab = tree::tests::Lab::new();
         let (plain, repo) = (lab.root.to_string_lossy(), lab.trees.repo.to_string_lossy());
-        let (s, own) = setup(false, false, &[new("a", &[])]);
+        let (mut s, own) = setup(false, false, &[new("a", &[])]);
+        s.trees = lab.trees.dir.clone();
         let to = |id: &str, cwd: &str| {
             let cwd = Some(cwd.into());
             s.update(
@@ -6361,6 +6370,13 @@ mod tests {
         assert_eq!(at(&idea), (plain.to_string(), String::new(), false));
         to(&idea, &repo).unwrap();
         assert_eq!(at(&idea), here(true));
+        // The copy that planning made does not stay behind.
+        let old = s.trees(&idea, &goal(&s.db.lock().unwrap(), &idea).unwrap());
+        old.prepare().unwrap();
+        assert!(old.root(&idea).exists() && old.tip(&idea).is_some());
+        to(&idea, &plain).unwrap();
+        assert!(!old.root(&idea).exists() && old.tip(&idea).is_none());
+        to(&idea, &repo).unwrap();
         // Not while an agent is there, and not once its work is.
         begin(&s, &own);
         assert_eq!(to(&own, &repo).unwrap_err().to_string(), BUSY);
