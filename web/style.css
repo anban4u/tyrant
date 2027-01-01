@@ -1594,7 +1594,7 @@ summary.cap {
   flex: none;
 }
 .calm {
-  padding: 32px 18px;
+  padding: 24px;
   border-radius: 14px;
   background: var(--canvas);
   color: var(--mute);
@@ -1603,7 +1603,8 @@ summary.cap {
   font-size: 16px;
   color: var(--text);
 }
-#inboxNote:empty {
+#inboxNote:empty,
+#goalRows:empty {
   display: none;
 }
 .goalRow {
