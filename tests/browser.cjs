@@ -3,7 +3,7 @@
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { ids = {}, ended, scale, show, waits, root, port } = JSON.parse(process.env.TYRANT_GOALS);
+const { ids = {}, ended, scale, show, waits, root, port, folder } = JSON.parse(process.env.TYRANT_GOALS);
 const width = Number(process.argv[3]);
 (async () => {
   const browser = await chromium.launch({ headless: true });
@@ -779,6 +779,76 @@ const width = Number(process.argv[3]);
       assert.match(confirmed.join(), /^Delete the rule “Which currency/);
       await click('#rulesDialog [data-close]');
     }
+    // Goals that are kept alive.
+    async function living() {
+
+      const pill = (id) => page.locator('#goalRows [href="#/goal/' + id + '"] .pill').first();
+      await page.goto(process.argv[2] + '/#/command');
+      await pill(ids.good).waitFor();
+      assert.deepEqual(
+        [await pill(ids.good).innerText(), await pill(ids.bad).innerText(), await pill(ids.merge).innerText()],
+        ['Holds', 'Needs you', 'Ready to merge'],
+      );
+      const stuck = card('watch', ids.bad);
+      assert.match(await stuck.innerText(), /Still failing after 1 try\s+Exit 22\. curl: \(22\)/);
+      assert.equal(await card('finished', ids.good).count(), 0);
+      await fitsIn('#inbox');
+      await targets('#inbox');
+      assert.match(await card('finished', ids.merge).innerText(), /^Ready to merge[\s\S]*1 file [\s\S]*Merge into main/);
+      await shot('keptinbox');
+      await page.goto(process.argv[2] + '/#/goal/' + ids.bad);
+      await page.waitForSelector('#goalHead :text("Looks every hour")');
+      await fitsIn('#goalView');
+      await targets('#goalView');
+      await shot('keptgoal');
+      await click('.crumb a');
+      await stuck.locator('[data-do=look]').click();
+      await gone(stuck);
+
+      // The merge brings the next look, and then the goal holds.
+      await page.goto(process.argv[2] + '/#/goal/' + ids.merge);
+      await page.waitForSelector('#goalHead :text("next once you merged")');
+      await click('#goalHead [data-do=merge]');
+      await page.waitForSelector('#goalHead .pill:text("Holds")');
+      await page.waitForSelector('#goalHead :text-matches("Looks every 15 minutes · last .* · next in [0-9]+m")');
+
+      // A new one from the form, which then changes, and ends.
+      await click('.crumb a');
+      await click('#newGoal');
+      assert.ok(!(await page.locator('#aliveFields').isVisible()) && !(await page.locator('#startNone').isVisible()));
+      await page.fill('#goalName', 'Docs match the code ' + width);
+      await page.fill('#goalFolder', folder);
+      await page.check('#goalAlive');
+      assert.match(await page.innerText('#aliveFields'), /What the agent does each time/);
+      await page.check('#startNone');
+      await click('#saveGoal');
+      await page.waitForSelector('#goalError:text("Enter a command")');
+      await page.fill('#aliveCheck', 'test -f app/line.txt');
+      assert.match(await page.innerText('#aliveFields'), /Costs no tokens\. If it fails twice[\s\S]*What the agent does when it fails/);
+      await page.selectOption('#aliveEvery', '1440');
+      await page.locator('#aliveField').scrollIntoViewIfNeeded();
+      await fitsIn('#goalDialog');
+      await targets('#goalDialog');
+      await shot('keptform');
+      await click('#saveGoal');
+      await page.waitForSelector('#goalHead h1:text("Docs match the code")');
+      await page.waitForSelector('#goalHead .pill:text("Holds")');
+      await shot('keptnew');
+      await click('#goalHead [data-do=settings]');
+      assert.deepEqual(
+        [await page.isChecked('#goalAlive'), await page.inputValue('#aliveEvery'), await page.inputValue('#aliveCheck')],
+        [true, '1440', 'test -f app/line.txt'],
+      );
+      await page.selectOption('#aliveEvery', '60');
+      await click('#saveGoal');
+      await page.waitForSelector('#goalHead :text("Looks every hour")');
+      await click('#goalHead [data-do=look]');
+      await page.waitForSelector('#goalHead .pill:text("Holds")');
+      await click('#goalHead [data-do=settings]');
+      await page.uncheck('#goalAlive');
+      await click('#saveGoal');
+      await page.locator('#goalHead :text("Looks every")').waitFor({ state: 'detached' });
+    }
     // The library of saved agents, and a goal whose tasks are done by one of them.
     async function library() {
       await page.goto(process.argv[2] + '/#/command');
@@ -1053,7 +1123,7 @@ const width = Number(process.argv[3]);
       assert.equal(await page.locator('.goalRow .pill:text("Shared")').count(), 1);
     }
     // Checked against servers of their own, at the same time as the rest.
-    const own = { machines, attention, each, library, share }[process.argv[4]];
+    const own = { machines, attention, each, library, kept: living, share }[process.argv[4]];
     if (own) {
       await own();
       assert.deepEqual(errors, []);

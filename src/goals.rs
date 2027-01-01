@@ -24,10 +24,12 @@ mod saved;
 mod scores;
 mod shares;
 mod single;
+mod watch;
 pub use each::Each;
 pub use rules::RuleEdit;
 pub use saved::Saved;
 pub use shares::{Shared, login};
+pub use watch::{Found, Look, Watch};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
@@ -108,6 +110,8 @@ PRAGMA user_version=1;"#;
 /// a task. `outcomes` has a row for each attempt that is over, for good. `shares` says who else may read
 /// a goal, and when they last did. `managed` are the interactive sessions, see `Managed`.
 /// `saved` is the library of agents, see `Saved`, where `changed` is when one last became another.
+/// `watches` are the goals that are kept alive, see `Watch`: when the `next` look is due, what the
+/// last one found, how often in a row it failed and led to work, and the `last` task of those.
 const EXTRA: &str = "CREATE INDEX IF NOT EXISTS events_kind ON events(kind,at,goal);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,goal TEXT NOT NULL,n INTEGER NOT NULL);
 INSERT OR IGNORE INTO sessions SELECT session,goal,n FROM tasks WHERE session!='';
@@ -141,7 +145,11 @@ CREATE TABLE IF NOT EXISTS managed(id TEXT PRIMARY KEY,agent TEXT NOT NULL,nativ
  created INTEGER NOT NULL,updated INTEGER NOT NULL,state TEXT NOT NULL,error TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS saved(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,
  good TEXT NOT NULL,how TEXT NOT NULL,agent TEXT NOT NULL,model TEXT NOT NULL,write INTEGER NOT NULL,
- changed INTEGER NOT NULL,gone INTEGER NOT NULL DEFAULT 0);";
+ changed INTEGER NOT NULL,gone INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS watches(goal TEXT PRIMARY KEY,minutes INTEGER NOT NULL,probe TEXT NOT NULL,
+ task TEXT NOT NULL,next INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL DEFAULT '',
+ strikes INTEGER NOT NULL DEFAULT 0,rounds INTEGER NOT NULL DEFAULT 0,last INTEGER NOT NULL DEFAULT 0,
+ text TEXT NOT NULL DEFAULT '',at INTEGER NOT NULL DEFAULT 0);";
 /// The first accounts were all on this computer, and their key did not say so. The table is made
 /// again by `EXTRA`.
 const OLD_ACCOUNTS: &str = "BEGIN; ALTER TABLE accounts RENAME TO old_accounts;";
@@ -258,10 +266,15 @@ v AS (SELECT g.*,coalesce(c.at,0) at,coalesce(total,0) total,coalesce(proposed,0
  coalesce(cancelled,0) cancelled,coalesce(rest,0) rest,coalesce(items,0) items,coalesce(trying,0) trying,
  coalesce(done>0 AND done+cancelled=total AND g.state!='done',0) finished,
  (g.merged!='' AND g.merged=g.tip) delivered,
+ EXISTS(SELECT 1 FROM watches WHERE goal=g.id) watched,
  iif(g.approve='auto',coalesce(planned,0),0)+iif(g.follow='run',coalesce(followups,0),0) held
  FROM goals g LEFT JOIN c ON c.goal=g.id)";
 const ROWS: &str = "SELECT v.*,coalesce(hour,0) done_hour,
- CASE state WHEN 'done' THEN 0 WHEN 'suggested' THEN 1 ELSE asking+failed+(proposed>held+rest)+(held>0)+(rest>0 AND NOT trying)+(finished AND NOT delivered) END needs,
+ CASE state WHEN 'done' THEN 0 WHEN 'suggested' THEN 1 ELSE asking+failed+(proposed>held+rest)+(held>0)+(rest>0 AND NOT trying)
+  +(finished AND NOT delivered AND (tip!='' OR NOT watched))
+  +(SELECT count(*) FROM watches WHERE goal=v.id AND state='stuck') END needs,
+ (SELECT json_object('minutes',minutes,'check',probe,'task',task,'next',next,'state',state,
+  'rounds',rounds,'text',text,'at',at) FROM watches WHERE goal=v.id) watch,
  (SELECT count(*) FROM notes WHERE goal=v.id AND text GLOB 'Assumption:*' AND at>seen_assumptions) assumptions,
  (SELECT count(*) FROM shares WHERE goal=v.id) shared,
  (SELECT text FROM events WHERE goal=v.id ORDER BY id DESC LIMIT 1) last,
@@ -281,7 +294,7 @@ const WAITING: &str = "SELECT q.goal,q.n,w.n FROM tasks w CROSS JOIN json_each(w
  AND w.state IN ('proposed','todo','running','asking','checking','failed')";
 /// Cards that are about a whole goal: 1 a plan, 2 a budget that is used up, 3 the rest of
 /// the items after a trial, 4 a goal that an agent suggests, 5 one that is finished, where `extra`
-/// says whether it has work to merge.
+/// says whether it has work to merge, 6 one that is kept alive and needs the human.
 const WHOLE: &str = "SELECT 1 ord,v.id,v.title,proposed-held-rest count,
   (SELECT group_concat(title,'; ') FROM (SELECT title FROM tasks WHERE goal=v.id AND state='proposed'
    AND NOT (origin='each' OR origin='plan' AND v.approve='auto' OR origin='work' AND v.follow='run') ORDER BY n LIMIT 5)) text,
@@ -294,7 +307,9 @@ const WHOLE: &str = "SELECT 1 ord,v.id,v.title,proposed-held-rest count,
  UNION ALL SELECT 4,v.id,v.title,total,'',
   EXISTS(SELECT 1 FROM tasks WHERE goal=v.id AND kind='plan'),v.created FROM v WHERE state='suggested'
  UNION ALL SELECT 5,v.id,v.title,0,v.done||iif(v.done=1,' task done',' tasks done'),tip!='',v.at
-  FROM v WHERE finished AND NOT delivered";
+  FROM v WHERE finished AND NOT delivered AND (tip!='' OR NOT watched)
+ UNION ALL SELECT 6,v.id,v.title,1,w.text,w.rounds,w.at FROM v JOIN watches w ON w.goal=v.id
+  WHERE w.state='stuck' AND v.state!='done'";
 /// The tasks of a goal that start without approval once there is room for them.
 const HELD: &str = "SELECT t.n FROM tasks t JOIN goals g ON g.id=t.goal WHERE t.goal=?1
  AND t.state='proposed' AND (t.origin='plan' AND g.approve='auto' OR t.origin='work' AND g.follow='run')
@@ -381,6 +396,8 @@ pub struct Goal {
     pub trust_asked: bool,
     /// An agent wrote the brief.
     pub theirs: bool,
+    /// Tyrant looks at it again and again.
+    pub watch: Option<Watch>,
 }
 /// Fields left out keep their value.
 #[derive(Default)]
@@ -399,6 +416,7 @@ pub struct Edit {
     pub approve: Option<bool>,
     pub budget: Option<i64>,
     pub trust: Option<bool>,
+    pub watch: Option<Option<Watch>>,
 }
 /// Which tasks a decision is about.
 pub enum Which<'a> {
@@ -1244,9 +1262,12 @@ fn goal(c: &Connection, id: &str) -> Result<Goal> {
             trust: r.get("trust")?,
             trust_asked: r.get("trust_asked")?,
             theirs: r.get("theirs")?,
+            watch: None,
         })
     });
-    Ok(found.optional()?.ok_or("Unknown goal")?)
+    let mut g = found.optional()?.ok_or("Unknown goal")?;
+    g.watch = watch::of(c, id)?;
+    Ok(g)
 }
 fn task_row(r: &Row) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -1532,8 +1553,10 @@ fn admit(tx: &Transaction, id: &str) -> Result<()> {
     }
     let sql =
         "SELECT count(*)+sum(?2 AND kind='work' AND state IN ('todo','running','asking','failed'))
-        FROM tasks WHERE goal=?1 AND state!='proposed'";
-    let used: Option<i64> = tx.query_row(sql, params![id, g.review], |r| r.get(0))?;
+        FROM tasks WHERE goal=?1 AND state!='proposed' AND created>?3";
+    // A goal that never ends has its limit for each day.
+    let since = g.watch.as_ref().map_or(0, |_| now() - 24 * 3_600_000);
+    let used: Option<i64> = tx.query_row(sql, params![id, g.review, since], |r| r.get(0))?;
     let room = (g.budget - used.unwrap_or(0)) / (1 + i64::from(g.review));
     let next: Vec<i64> = collect(tx, HELD, params![id, room], |r| r.get(0))?;
     for n in &next {
@@ -1556,7 +1579,7 @@ fn finish(tx: &Transaction, goal: &str) -> Result<()> {
         |r| r.get::<_, Option<i64>>(0),
     )?
     .unwrap_or(0);
-    if done > 0 {
+    if done > 0 && watch::of(tx, goal)?.is_none() {
         event(
             tx,
             goal,
@@ -1606,7 +1629,11 @@ fn goal_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "assumptions": r.get::<_, i64>("assumptions")?,
         "trust": r.get::<_, bool>("trust")?,
         "shared": r.get::<_, i64>("shared")?,
+        "watch": decode::<Value>(r.get::<_, Option<String>>("watch")?.unwrap_or_default()),
     });
+    if !full && let Some(watch) = v["watch"].as_object_mut() {
+        watch.remove("text");
+    }
     if full {
         v["brief"] = json!(r.get::<_, String>("brief")?);
         v["each"] = json!(r.get::<_, String>("each_task")?);
@@ -1771,6 +1798,7 @@ fn cards(c: &Connection, goals: &[Value]) -> Result<(Vec<Value>, usize)> {
             2 => ("budget", "Task limit reached"),
             3 => ("tried", "First items tried"),
             4 => ("goal", "An agent suggests a goal"),
+            6 => ("watch", "Kept alive, needs you"),
             _ => ("finished", "Goal finished"),
         };
         card["kind"] = json!(kind);
@@ -1794,13 +1822,17 @@ fn cards(c: &Connection, goals: &[Value]) -> Result<(Vec<Value>, usize)> {
             card["items"] = json!(extra);
             card["text"] = json!(format!("{tried} of {extra} tried"))
         } else if ord == 2 {
+            let id = card["goal"].as_str().unwrap_or("").to_owned();
+            let daily = watch::of(c, &id)?.is_some();
             card["budget"] = json!(r.get::<_, i64>(4)?);
-            card["used"] = json!(extra);
+            card["daily"] = json!(daily);
+            card["used"] = json!(if daily { watch::today(c, &id)? } else { extra });
             card["text"] = json!(format!("{} proposed", count_tasks(count)))
         } else {
-            card["text"] = json!(r.get::<_, String>(4)?)
+            card["text"] = json!(r.get::<_, String>(4)?);
+            card["rounds"] = json!(if ord == 6 { extra } else { 0 })
         }
-        let row = ((ord, at, id, 0), card);
+        let row = ((if ord == 6 { 3 } else { ord }, at, id, 0), card);
         if ord == 5 && extra == 0 {
             finished.push(row)
         } else {
@@ -2095,6 +2127,7 @@ impl Store {
             // What the human did not ask for does nothing by itself, now or once it started.
             (g.decide, g.follow, g.approve) = (false, false, false);
             (g.trust, g.trust_asked) = (false, g.trust);
+            g.watch = None;
             g.max_agents = g.max_agents.min(SUGGESTED_AGENTS)
         }
         self.write(|tx| {
@@ -2116,6 +2149,7 @@ impl Store {
                     g.trust, g.trust_asked],
             )?;
             event(tx, &id, 0, "goal.created", &g.title)?;
+            watch::set(tx, &id, g.watch.as_ref())?;
             let first = NewTask {
                 title: "Plan the work".into(),
                 ..Default::default()
@@ -2180,6 +2214,12 @@ impl Store {
             )?;
             if e.brief.as_ref().is_some_and(|b| *b != old.brief) {
                 tx.execute("UPDATE goals SET theirs=0 WHERE id=?", [id])?;
+            }
+            if let Some(watch) = &e.watch {
+                if old.suggested {
+                    return Err(UNDECIDED.into());
+                }
+                watch::set(tx, id, watch.as_ref())?
             }
             // The folder became a repository after the goal was created.
             if let Some(p) = place.filter(|_| old.base_commit.is_empty()) {
@@ -3202,11 +3242,14 @@ impl Store {
         })
     }
 
-    /// Goals with work that lands, or worktrees to tidy.
+    /// Goals with work that lands, worktrees to tidy, or a look that is due.
     pub fn chores(&self) -> Result<Vec<String>> {
         let sql = "SELECT goal FROM tasks WHERE state='checking' AND land>0
             UNION SELECT id FROM goals WHERE sweep>0";
-        collect(&self.db.lock().unwrap(), sql, [], |r| r.get(0))
+        let db = self.db.lock().unwrap();
+        let mut all: Vec<String> = collect(&db, sql, [], |r| r.get(0))?;
+        all.extend(watch::due(&db, now())?);
+        Ok(all)
     }
     /// The goal's next work to land, in the order it was finished.
     pub fn landing(&self, id: &str) -> Result<Option<Landing>> {
@@ -3337,6 +3380,12 @@ impl Store {
         db.execute(sql, params![s.trees.goal, s.stamp])?;
         Ok(())
     }
+    /// The newest work that landed. It changes before anybody asks Git again.
+    pub fn newest(&self, id: &str) -> Result<String> {
+        let sql = "SELECT tip FROM goals WHERE id=?";
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row(sql, [id], |r| r.get(0))?)
+    }
     /// The goal's worktrees and the commit the human merged last. None unless it is isolated.
     pub fn place(&self, id: &str) -> Result<Option<(Trees, String)>> {
         let db = self.db.lock().unwrap();
@@ -3383,6 +3432,7 @@ impl Store {
                 "UPDATE goals SET merged=?1,tip=CASE tip WHEN ?2 THEN ?1 ELSE tip END WHERE id=?3";
             tx.execute(sql, params![merged, tip, id])?;
             event(tx, id, 0, "goal.merged", &format!("Merged into {}", g.base))?;
+            watch::soon(tx, id, false)?;
             sweep(tx, id)
         })
     }

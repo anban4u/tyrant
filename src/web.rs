@@ -1,7 +1,9 @@
 use crate::{
     agents::{self, Jobs},
     connect, files,
-    goals::{self, Decided, Each, Edit, Goal, NewTask, RuleEdit, Runner, Saved, View, Which},
+    goals::{
+        self, Decided, Each, Edit, Goal, NewTask, RuleEdit, Runner, Saved, View, Watch, Which,
+    },
     library::{self, Library, Organization, Session},
     tree::Stat,
 };
@@ -37,6 +39,8 @@ pub struct App {
 }
 /// What a goal branch holds, as of `at`.
 pub struct Changes {
+    /// The newest work when this was found, and where the goal began.
+    landed: (String, String),
     at: Instant,
     tip: String,
     stat: Stat,
@@ -104,6 +108,25 @@ fn instruction(v: &Value) -> Result<String, String> {
         16000,
         "Enter the task for each item, of up to 16,000 characters",
     )
+}
+fn watch(v: &Value) -> Result<Watch, String> {
+    let watch = Watch {
+        minutes: v["minutes"].as_i64().ok_or("Say how often to look")?,
+        probe: text(
+            &v["check"],
+            0,
+            2000,
+            "Use a check of up to 2,000 characters",
+        )?,
+        task: text(
+            &v["task"],
+            0,
+            8000,
+            "Use up to 8,000 characters for what an agent does",
+        )?,
+    };
+    watch.check().map_err(|e| e.to_string())?;
+    Ok(watch)
 }
 fn each(v: &Value) -> Result<Each, String> {
     let items: Vec<String> =
@@ -586,7 +609,8 @@ impl App {
     /// files only when the goal branch moved.
     fn changes(&self, id: &str) -> Option<Value> {
         let (trees, merged) = self.goals.place(id).ok()??;
-        let fresh = |c: &&Changes| c.at.elapsed() < Duration::from_secs(5);
+        let landed = (self.goals.newest(id).ok()?, trees.base.clone());
+        let fresh = |c: &&Changes| c.at.elapsed() < Duration::from_secs(5) && c.landed == landed;
         let known = self
             .changes
             .lock()
@@ -598,7 +622,7 @@ impl App {
             Some(known) => known,
             None => {
                 let tip = trees.tip(&trees.goal).unwrap_or_default();
-                let same = |c: &&Changes| c.tip == tip;
+                let same = |c: &&Changes| c.tip == tip && c.landed.1 == landed.1;
                 let old = self
                     .changes
                     .lock()
@@ -613,6 +637,7 @@ impl App {
                 };
                 let at = Instant::now();
                 let new = Changes {
+                    landed: landed.clone(),
                     at,
                     tip: tip.clone(),
                     stat,
@@ -747,6 +772,11 @@ impl App {
             follow: choice(&b["follow"], "run")?,
             approve: choice(&b["approve"], "auto")?,
             trust: flag(&b["trust"])?,
+            watch: match &b["watch"] {
+                Value::Null => None,
+                Value::Bool(false) => Some(None),
+                v => Some(Some(watch(v)?)),
+            },
             budget: some("budget")
                 .map(|v| {
                     let n = v.as_i64().filter(|n| (1..=10_000).contains(n));
@@ -787,6 +817,7 @@ impl App {
                     budget: e.budget.unwrap_or(200),
                     suggested: flag(&b["suggested"])?.unwrap_or(false),
                     trust: e.trust.unwrap_or(false),
+                    watch: e.watch.flatten(),
                     by: text(&b["by"], 0, 80, "Use a name of up to 80 characters")?,
                     ..Default::default()
                 };
@@ -800,6 +831,9 @@ impl App {
                         .collect::<Result<_, _>>()?,
                 };
                 let plan = flag(&b["plan"])?.unwrap_or(false);
+                if goal.suggested && goal.watch.is_some() {
+                    return Err("Only the human can keep a goal alive".into());
+                }
                 let each = Some(&b["each"]).filter(|v| !v.is_null()).map(each);
                 let each = each.transpose()?;
                 return store
@@ -908,6 +942,7 @@ impl App {
             }
             "remove-rule" => store.remove_rule(b["rule"].as_i64().ok_or("Unknown rule")?),
             "merge" => store.merge(id),
+            "look" => store.look_now(id),
             "resume-account" => {
                 let [machine, agent, profile] =
                     ["machine", "agent", "profile"].map(|k| string(b, k));

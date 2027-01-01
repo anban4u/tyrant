@@ -142,6 +142,18 @@ operator manages; sessions are detail underneath it.
   every ten minutes. What is not known counts as different. Two goals may still
   use different accounts, because the human chose them. Goals from before keep
   the first account they had.
+- **Goals that are kept alive** (`src/goals/watch.rs`) have a row in `watches`: the
+  command, the instruction, the interval and what the last look found. A look is
+  due when its time has come and no task is open. The thread that lands a goal's
+  work also looks, so the two never share the landing worktree. First the goal
+  branch moves up to the human's branch, if that has all of its work; if not, the
+  human has yet to merge, and nothing is looked at. Then the command runs there.
+  A first failure only brings the next look forward by up to a minute. The second
+  starts one task with the quoted output, which comes after the last such task, so
+  it sees what was tried. The row counts the rounds since the command last passed.
+  An answer that comes after the settings changed, or after someone added a task,
+  is dropped. What cannot be looked at, such as a missing branch, goes to the
+  human and is never counted as a pass.
 - **Saved agents** (`src/goals/saved.rs`) are ways of working, not roles: there are
   no titles, managers or reporting lines. A task holds the number of one, or none.
   Its instructions go into the prompt as the human's own words. Its provider is
@@ -295,6 +307,9 @@ Security Policy, no inline script or style, bodies capped at 64 KB (12 MB for
   task may be tried on the second one before both rest.
 - Someone who signs in to another account on a connected machine is noticed at the
   next connection.
+- A goal that is kept alive does not see a squashed or rebased merge that was made
+  outside of Tyrant: it waits until its own commits are on the branch.
+- Looks run on the computer of the server only, one at a time for each goal.
 - With `--no-live` nobody looks up who is signed in, so a goal uses each provider
   on one machine only.
 

@@ -33,6 +33,7 @@ const runsOf = (g) =>
   [
     [g.write ? 'Check after each task' : 'Check, once edits are allowed', g.check ? [g.check] : []],
     [g.write ? 'May run without asking' : 'Read-only, but may run', g.commands],
+    ['Has to pass', g.watch?.check ? [g.watch.check] : []],
   ].filter(([, all]) => all.length);
 const runsMarkup = (g, more = []) =>
   '<dl class="runs">' +
@@ -333,6 +334,7 @@ const changes = {
   'more-tasks': (t) =>
     goalAction('update', { id: t.goal, budget: Math.min(MOST, Math.max(t.budget, t.used) + 100) }),
   merge: (t) => goalAction('merge', { id: t.goal }),
+  look: (t) => goalAction('look', { id: t.goal }),
   allow: decideApproval('accept'),
   decline: decideApproval('decline'),
   'resume-account': ({ machine, agent, profile }) =>
@@ -588,9 +590,17 @@ const cards = {
     change: actButton('settings', 'Choose agents', 'primary') + actButton('done', 'Mark goal done'),
     visit: actButton('open', 'Open'),
   }),
+  watch: (i) => ({
+    pill: pill('s4', 'Kept alive'),
+    main: i.rounds ? 'Still failing after ' + plural(i.rounds, 'try', 'tries') : 'This goal needs you',
+    more: i.text,
+    change: actButton('look', 'Try again', 'primary'),
+    visit: actButton('open', 'Open'),
+    last: actButton('settings', 'Settings') + actButton('done', 'Mark goal done'),
+  }),
   budget: (i) => ({
     pill: pill('s0', 'Task limit'),
-    main: 'This goal reached its limit of ' + plural(i.budget, 'task'),
+    main: 'This goal reached its limit of ' + plural(i.budget, 'task') + (i.daily ? ' a day' : ''),
     more: plural(i.count, 'proposed task waits', 'proposed tasks wait') + ' for more room.',
     change: i.budget < MOST ? actButton('more-tasks', 'Allow 100 more', 'primary') : '',
     visit: actButton('open', 'Open'),
@@ -646,7 +656,7 @@ const cards = {
   finished: (i) =>
     i.changes
       ? {
-          pill: pill('s2', 'Goal finished'),
+          pill: pill('s2', overview.goals.find((g) => g.id === i.goal)?.watch ? 'Ready to merge' : 'Goal finished'),
           main: changeText(i.changes),
           more: i.text,
           list: assumedLink(i.goal),
@@ -1001,6 +1011,38 @@ const waitPill = (g) =>
         : g.waitingFor
           ? pill('s3', 'Waiting for ' + g.waitingFor)
           : '';
+/* A goal that is kept alive: what the last look found. */
+const watchStates = {
+  '': ['s3', 'Kept alive'],
+  holds: ['s2', 'Holds'],
+  doubt: ['s0', 'Looking again'],
+  fails: ['s4', 'Failing'],
+  merge: ['s0', 'Ready to merge'],
+  stuck: ['s4', 'Needs you'],
+};
+const watchPill = (g) => pill(...watchStates[g.watch.state]);
+const span = (minutes) => {
+  const [n, unit] =
+    minutes % 1440 === 0 ? [minutes / 1440, 'day'] : minutes % 60 === 0 ? [minutes / 60, 'hour'] : [minutes, 'minute'];
+  return n === 1 ? unit : plural(n, unit);
+};
+function watchText(g) {
+  const w = g.watch,
+    busy = g.counts.todo + g.counts.running + g.counts.checking;
+  return [
+    (w.check ? 'Looks every ' : 'An agent looks every ') + span(w.minutes),
+    w.at && 'last ' + ago(w.at),
+    g.state !== 'active'
+      ? ''
+      : busy
+        ? 'next once the work is over'
+        : w.state === 'merge'
+          ? 'next once you merged'
+          : w.next > Date.now() && 'next in ' + ahead(w.next),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
 const live = (g) => g.total - g.counts.cancelled;
 function bar(g) {
   const c = g.counts,
@@ -1030,6 +1072,7 @@ function goalPill(g) {
   if (g.rest && !g.trying) return pill('s0', 'First items tried');
   if (g.held) return pill('s0', 'Task limit');
   if (c.failed) return pill('s0', c.failed + ' failed');
+  if (g.watch) return watchPill(g);
   if (g.merged) return g.finished ? pill('s2', 'Merged') : '';
   return g.finished ? pill('s0', 'Finished') : '';
 }
@@ -1046,14 +1089,16 @@ function goalMarkup(g) {
     waitPill(g) +
     sharePill(g) +
     '</span>' +
-    bar(g) +
-    '<span class="stats"><b>' +
-    g.counts.done +
-    ' of ' +
-    live(g) +
-    ' done' +
-    (busy ? ' · ' + busy + ' running' : '') +
-    '</b>' +
+    (g.watch && !live(g)
+      ? '<span class="stats"><b>' + esc(watchText(g)) + '</b>'
+      : bar(g) +
+        '<span class="stats"><b>' +
+        g.counts.done +
+        ' of ' +
+        live(g) +
+        ' done' +
+        (busy ? ' · ' + busy + ' running' : '') +
+        '</b>') +
     (g.last
       ? '<span class="last"><span class="name">' +
         esc(g.last) +
@@ -1488,7 +1533,7 @@ function renderHead() {
     { ask: '', run: 'starts work by itself', decide: 'decides by itself', custom: 'own rules while you are away' }[
       modeOf(g)
     ],
-    modeOf(g) === 'ask' ? '' : 'at most ' + plural(g.budget, 'task'),
+    modeOf(g) === 'ask' ? '' : 'at most ' + plural(g.budget, 'task') + (g.watch ? ' a day' : ''),
     g.by ? 'suggested by ' + g.by : '',
   ];
   paint(
@@ -1497,6 +1542,7 @@ function renderHead() {
       esc(g.title) +
       '</h1><div class="goalActs">' +
       pill(tone, label) +
+      (g.watch && g.state === 'active' ? watchPill(g) : '') +
       waitPill(g) +
       (changed?.merged ? pill('s2', 'Merged') : '') +
       sharePill(g) +
@@ -1518,12 +1564,8 @@ function renderHead() {
           actButton('add-task', 'Add task', ready || suggested ? '' : 'primary')
         : '') +
       '</div></div>' +
-      bar(g) +
-      '<div class="stats"><b>' +
-      c.done +
-      ' of ' +
-      live(g) +
-      ' done</b><span>' +
+      (g.watch && !live(g) ? '<div class="stats">' : bar(g) + '<div class="stats"><b>' + c.done + ' of ' + live(g) + ' done</b>') +
+      '<span>' +
       c.running +
       ' running of ' +
       g.maxAgents +
@@ -1531,6 +1573,12 @@ function renderHead() {
       (changed?.files ? actButton('diff', changeText(changed), 'quiet') : '') +
       (g.needs ? '<span class="s0">' + plural(g.needs, 'needs you', 'need you') + '</span>' : '') +
       assumedLink(g.id) +
+      (g.watch
+        ? '<span>' +
+          esc(watchText(g)) +
+          '</span>' +
+          (g.state === 'active' && canChange() ? actButton('look', 'Look now', 'quiet') : '')
+        : '') +
       (g.doneHour ? '<span>' + g.doneHour + ' finished in the last hour</span>' : '') +
       '<span>' +
       esc(setup.filter(Boolean).join(' · ')) +
@@ -1540,7 +1588,9 @@ function renderHead() {
         ? '<button class="quiet" id="runsToggle" data-key="runs" aria-expanded="' +
           runsOpen +
           '"><span>' +
-          (g.check ? 'Check: ' + esc(visible(g.check)) : plural(g.commands.length, 'allowed command')) +
+          (g.check || g.watch?.check
+            ? 'Check: ' + esc(visible(g.watch?.check || g.check))
+            : plural(g.commands.length, 'allowed command')) +
           '</span></button>'
         : '') +
       '</div>' +
@@ -1572,6 +1622,11 @@ const leads = {
   'goal.state': (e) => e.text + '.',
   'goal.finished': () => 'Goal finished.',
   'goal.merged': (e) => e.text + '.',
+  'watch.set': (e) => e.text + '.',
+  'watch.ended': (e) => e.text + '.',
+  'watch.holds': (e) => e.text + '.',
+  'watch.fails': (e) => e.text + '.',
+  'watch.stuck': () => 'Needs you.',
   'plan.proposed': () => 'Plan proposed.',
   'plan.approved': () => 'Plan approved.',
   'plan.rejected': () => 'Plan rejected.',
@@ -1620,7 +1675,7 @@ function renderSide() {
     activity
       ? events.map((e) => [
           'e' + e.id,
-          row((leads[e.kind] || (() => e.kind))(e), ['goal.state', 'goal.merged'].includes(e.kind) ? '' : e.text, e.at),
+          row((leads[e.kind] || (() => e.kind))(e), /^(goal\.(state|merged)|watch\.(?!stuck).*)$/.test(e.kind) ? '' : e.text, e.at),
         ])
       : side === 'notes'
         ? notes.map((n, i) => ['n' + i, row(n.task ? '#' + n.task : 'Note', n.text, n.at)]).reverse()
@@ -1890,7 +1945,7 @@ let edited = null,
   before = '',
   reviewTouched = false,
   draft = {};
-const drafted = ['goalName', 'goalBrief', 'goalTasks', 'goalEach', 'goalItems'];
+const drafted = ['goalName', 'goalBrief', 'goalTasks', 'goalEach', 'goalItems', 'aliveCheck', 'aliveTask'];
 const readRunners = () =>
   [...$('runnerRows').querySelectorAll('input')].flatMap((tick, i) => {
     if (!tick.checked || tick.disabled) return [];
@@ -1994,6 +2049,37 @@ function showMode() {
     'A plan: an agent proposes the tasks' + (modes[m]?.approve === 'auto' ? ' and they start at once' : ' and I approve them');
 }
 $('goalMode').onchange = showMode;
+/* Keep alive. */
+const SPANS = [5, 15, 60, 360, 1440, 10080];
+function showAlive() {
+  const on = $('goalAlive').checked,
+    command = !!$('aliveCheck').value.trim();
+  $('aliveFields').hidden = $('noneField').hidden = !on;
+  if (!on && $('startNone').checked) $('startPlan').checked = true;
+  $('aliveHelp').textContent = command
+    ? 'Costs no tokens. If it fails twice in a row, an agent gets its output. ' +
+      ($('goalWrite').checked ? 'After three tries that did not help, Tyrant asks you.' : 'It may not edit, so if that changes nothing, Tyrant asks you.')
+    : 'Costs no tokens. Without one, an agent looks every time.';
+  $('aliveTaskText').textContent = command ? 'What the agent does when it fails' : 'What the agent does each time';
+  $('aliveTask').placeholder = command
+    ? $('goalWrite').checked
+      ? 'Find the cause and fix it'
+      : 'Find the cause and say what would fix it'
+    : 'e.g. Read the new issues and propose a task for each real bug';
+  showStart();
+}
+$('goalAlive').onchange = $('aliveCheck').oninput = showAlive;
+/** What the form says: false for no longer. Without a change, nothing. */
+function readAlive() {
+  if (!$('goalAlive').checked) return edited?.watch ? false : undefined;
+  const watch = {
+    minutes: Number($('aliveEvery').value),
+    check: $('aliveCheck').value.trim(),
+    task: $('aliveTask').value.trim(),
+  };
+  if (!watch.check && !watch.task) throw Error('Enter a command, or what an agent should do each time.');
+  return watch;
+}
 /* What the last new goal was created with: {runners, agents, limit, mode}. */
 function lastUsed() {
   try {
@@ -2039,7 +2125,7 @@ function showEach() {
     n = on ? items().length : 0;
   if (!tryTouched) $('tryFirst').checked = n > 5;
   $('tryField').hidden = n <= FIRST;
-  $('goalWhoField').hidden = !!edited || $('startPlan').checked;
+  $('goalWhoField').hidden = !!edited || $('startPlan').checked || $('startNone').checked;
   $('eachLine').hidden = !n;
   $('eachLine').textContent =
     plural(n, 'task') +
@@ -2188,6 +2274,14 @@ function openGoalDialog(goal = null, from = null) {
   $('goalTrust').checked = !!base.trust;
   $('goalCommands').value = base.commands?.join('\n') || '';
   $('moreOptions').open = false;
+  const alive = base.watch;
+  const spans = [...new Set([...SPANS, alive?.minutes || 60])].sort((a, b) => a - b);
+  $('aliveEvery').replaceChildren(...spans.map((m) => new Option(span(m), m)));
+  $('aliveEvery').value = alive?.minutes || 60;
+  $('aliveCheck').value = alive?.check ?? (goal || from ? '' : draft.aliveCheck || '');
+  $('aliveTask').value = alive?.task ?? (goal || from ? '' : draft.aliveTask || '');
+  $('goalAlive').checked = !!($('aliveCheck').value || $('aliveTask').value);
+  $('aliveField').hidden = goal?.state === 'suggested';
   $('isolateField').hidden = $('isolateHelp').hidden = copiesFixed();
   $('isolateFixed').hidden = !copiesFixed();
   $('isolateFixed').textContent = goal?.isolate
@@ -2200,8 +2294,8 @@ function openGoalDialog(goal = null, from = null) {
   $('goalReview').checked = base.review ?? readRunners().length > 1;
   reviewTouched = base.review !== undefined;
   $('folderField').hidden = $('startField').hidden = !!goal;
-  $(from?.lines?.length ? 'startEach' : from?.tasks?.length ? 'startTasks' : 'startPlan').checked = true;
-  showStart();
+  $(from?.lines?.length ? 'startEach' : from?.tasks?.length ? 'startTasks' : from?.watch && !from.total ? 'startNone' : 'startPlan').checked = true;
+  showAlive();
   if (!goal) {
     loadFolders();
     // A copy keeps the agent that all its tasks had.
@@ -2229,7 +2323,11 @@ function showCopy() {
   $('copyField').hidden = !$('goalWrite').checked || (opensLate() && !repository);
   showAway();
 }
-$('goalWrite').onchange = $('goalIsolate').onchange = showCopy;
+$('goalWrite').onchange = () => {
+  showCopy();
+  showAlive();
+};
+$('goalIsolate').onchange = showCopy;
 let folderTimer;
 $('goalFolder').oninput = () => {
   clearTimeout(folderTimer);
@@ -2239,7 +2337,7 @@ $('goalReview').onchange = () => {
   reviewTouched = true;
   showEach();
 };
-$('startPlan').onchange = $('startTasks').onchange = $('startEach').onchange = showStart;
+$('startNone').onchange = $('startPlan').onchange = $('startTasks').onchange = $('startEach').onchange = showStart;
 $('goalForm').onsubmit = (e) => {
   e.preventDefault();
   submit($('saveGoal'), $('goalError'), async () => {
@@ -2257,6 +2355,7 @@ $('goalForm').onsubmit = (e) => {
       // Rules without a name are kept, also in a copy.
       ...(modes[$('goalMode').value] || (({ decide, follow, approve }) => ({ decide, follow, approve }))(edited || copied)),
       budget: Number($('goalBudget').value),
+      watch: readAlive(),
     };
     // Edits that are allowed later get copies by themselves, if the folder is in a repository.
     if (opensLate()) {
@@ -2276,14 +2375,14 @@ $('goalForm').onsubmit = (e) => {
     const tasks = lines('goalTasks').map((title) => ({ title, agent: $('goalWho').value }));
     if (many && !each.task) throw Error('Enter the task for each item.');
     if (many && !each.items.length) throw Error('Enter at least one item.');
-    if (!plan && !many && !tasks.length) throw Error('Enter at least one task.');
+    if (!plan && !many && !tasks.length && !$('startNone').checked) throw Error('Enter at least one task.');
     if (many && !maySpend(each.items.length)) return;
     const { id } = await goalAction('create', {
       ...data,
       runners,
       cwd: $('goalFolder').value.trim(),
       plan,
-      ...(many ? { each } : { tasks: plan ? [] : tasks }),
+      ...(many ? { each } : { tasks: $('startTasks').checked ? tasks : [] }),
     });
     localStorage.tyrantGoal = JSON.stringify({
       runners,

@@ -1,7 +1,8 @@
 use crate::{
     agents, connect,
     goals::{
-        GONE, Landing, Outcome, Running, Start, Status, Store, Sweep, Task, now, parse_report,
+        Found, GONE, Landing, Look, Outcome, Running, Start, Status, Store, Sweep, Task, now,
+        parse_report,
     },
     host,
     library::{Library, private},
@@ -739,9 +740,53 @@ fn keep(store: &Store, runs: &Path, id: &str) -> Result<()> {
             tidy(store, runs, &s)?
         }
         if next.is_none() {
-            return Ok(());
+            return match store.look(id)? {
+                Some(l) => look_at(store, &l),
+                None => Ok(()),
+            };
         }
     }
+}
+/// Look at a goal that is kept alive.
+fn look_at(store: &Store, l: &Look) -> Result<()> {
+    let found = examine(store, l).unwrap_or_else(|e| Found::Error(e.to_string()));
+    store.looked(l, &found)
+}
+fn examine(store: &Store, l: &Look) -> Result<Found> {
+    let mut trees = l.trees.clone();
+    let mut cwd = trees.repo.clone();
+    if l.isolate {
+        // What the human has now is what has to hold, and where new work begins.
+        let Some(head) = trees.renew(&l.base, l.empty)? else {
+            return Ok(Found::Unmerged);
+        };
+        if head != trees.base || !l.empty {
+            store.renewed(&trees.goal, &head)?
+        }
+        trees.base = head;
+        cwd = trees.work(&trees.goal)
+    }
+    if l.watch.probe.is_empty() {
+        return Ok(Found::Agent);
+    }
+    fs::create_dir_all(&trees.dir)?;
+    let mark = trees.dir.join(format!("{}.check", trees.goal));
+    stop_orphan(&mark);
+    if l.isolate {
+        trees.prepare()?
+    }
+    let log = trees.dir.join(format!("{}.look", trees.goal));
+    let stop = || !store.looks(l);
+    let code = run_check(&cwd, &l.watch.probe, &log, Some(&mark), CHECK_TIME, stop);
+    let text = tail(&log, 1500);
+    let _ = fs::remove_file(log);
+    if l.isolate {
+        trees.settle()?
+    }
+    Ok(match code? {
+        0 => Found::Passed,
+        code => Found::Failed(code, text),
+    })
 }
 fn land(store: &Store, runs: &Path, l: &Landing) -> Result<()> {
     let result = try_land(store, runs, l);
@@ -962,9 +1007,15 @@ pub fn launch(runs: &Path, run: &str, spec: &Value) -> Result<Child> {
 /// Remove the run directories of goals that are done for long. What they led to stays in the database.
 fn clear(store: &Store, runs: &Path) -> Result<()> {
     let old = store.old(KEEP_DAYS)?;
+    // Goals that are kept alive are never done, but most of their tasks are.
+    let bygone = store.bygone(KEEP_DAYS)?;
     for e in fs::read_dir(runs).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        let Some(trees) = name.split_once('-').and_then(|(id, _)| old.get(id)) else {
+        let mut parts = name.split('-');
+        let id = parts.next().unwrap_or("");
+        let n: i64 = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let alive = || bygone.get(id).filter(|(_, ns)| ns.contains(&n));
+        let Some(trees) = old.get(id).or_else(|| alive().map(|(trees, _)| trees)) else {
             continue;
         };
         // A worktree that is left still needs its run.

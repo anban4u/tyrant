@@ -305,8 +305,32 @@
             ><input id="goalBudget" type="number" min="1" max="10000" required /><span>tasks</span></label
           >
         </fieldset>
+        <fieldset id="aliveField">
+          <legend>Keep alive</legend>
+          <label class="check"
+            ><input type="checkbox" id="goalAlive" aria-describedby="aliveHelp" /> Keep looking, and start
+            work when something is wrong</label
+          >
+          <div id="aliveFields" hidden>
+            <label class="inline"><span>Look every</span><select id="aliveEvery"></select></label>
+            <label
+              >Command that passes while all is well<input
+                id="aliveCheck"
+                maxlength="2000"
+                placeholder="e.g. cargo test, or curl -fsS https://example.com/health"
+                aria-describedby="aliveHelp"
+                autocomplete="off"
+                spellcheck="false"
+            /></label>
+            <p class="sub" id="aliveHelp"></p>
+            <label><span id="aliveTaskText"></span><textarea id="aliveTask" rows="3" maxlength="8000"></textarea></label>
+          </div>
+        </fieldset>
         <fieldset id="startField">
           <legend>Start with</legend>
+          <label class="check" id="noneField" hidden
+            ><input type="radio" name="startWith" id="startNone" /> Nothing yet: only look</label
+          >
           <label class="check"
             ><input type="radio" name="startWith" id="startPlan" checked /> <span id="planText"></span></label
           >

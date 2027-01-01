@@ -141,6 +141,33 @@ like, which provider and model it needs. "Add five to start with" gives you
 - In **New agent** they set up a conversation: the instructions follow your task.
 - Only you can change the library. Reviews do not use it yet.
 
+### Goals that stay true
+
+Some goals are never finished: the tests pass, the site answers, the docs match the
+code. Tick **Keep alive** on a goal, new or old, and Tyrant keeps looking at it.
+
+- **With a command**, a look costs no tokens. Tyrant runs it as often as you say. If
+  it fails twice in a row, an agent gets its output and fixes the cause. Once the
+  command passes again, the goal is quiet.
+- **Without one**, an agent does what you wrote at every look, and sees what the
+  last one found. Use this where no command can tell.
+- **It cannot run away.** There is one round of work at a time, and none while
+  earlier work waits for your merge. After three tries that did not help (one, if
+  agents may not edit), you get a card. The limit on tasks counts for each day.
+- It looks at the newest commit of your branch, not at edits you have not
+  committed. A goal without copies for its tasks looks at the folder as it is.
+- Looks happen while `tyrant serve` runs, on this computer. After a break there is
+  one look, not all that were missed.
+
+```sh
+tyrant goal new "The tests pass" --edit --watch "cargo test" --every 6h
+tyrant goal new "Bugs are triaged" --then "Read the new issues and propose a task for each real bug"
+tyrant goal watch ID --now       # or --stop, or --check CMD --every 1d
+```
+
+The command runs with your rights and without a sandbox, like the check after each
+task. Only you can set it: agents cannot, and cannot suggest a goal that has one.
+
 ### Built so that you are not the bottleneck
 
 - **One card per matter.** If 40 agents ask the same question or fail for the same

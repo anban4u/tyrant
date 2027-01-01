@@ -4,6 +4,11 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 08:18 Goals that are kept alive: a command or an agent looks again and again, and
+  work starts only when something is wrong (`src/goals/watch.rs`, **Keep alive**,
+  `tyrant goal watch`, `--watch`, `--then`, `--every`). The card of a goal offers the
+  merge as soon as its last work landed, and a long check no longer makes the page
+  scroll sideways on a phone.
 - 07:59 A library of agents: saved ways of working with a name, instructions,
   provider, model and edit permission, for tasks, plans and New agent, each with its
   record (`src/goals/saved.rs`, `tyrant goal agents`, `--as NAME`).

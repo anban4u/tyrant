@@ -39,6 +39,8 @@ Only you, not agents. Without a terminal they need --yes:
   tyrant goal pause ID             Start no new agents
   tyrant goal resume ID            Go on, or start a goal that an agent suggested
   tyrant goal done ID [--discard]  Put the goal away. --discard deletes work that did not land
+  tyrant goal watch ID [--check CMD] [--then TEXT] [--every TIME]
+                                   Keep a goal alive, see below. --now looks at once, --stop ends it
   tyrant goal merge ID             Merge the work into your branch. --yes skips the question
   tyrant goal share ID EMAIL [--notes] [--changes]
                                    Let someone in your Tailscale network read the goal, its tasks and
@@ -73,6 +75,10 @@ Options of new:
   --mode MODE         While you are away: ask, start (plans and follow-ups) or decide. Default ask
   --limit N           At most this many tasks without you. Default 200
   --wait              Wait as `tyrant goal wait` does
+  --watch CMD         Keep the goal alive: run CMD again and again. It costs no tokens. When it fails
+                      twice in a row, an agent gets to work. Without --task or --plan, nothing else starts
+  --then TEXT         What the agent does then. Without --watch, an agent does this every time
+  --every TIME        How often, for example 15m, 6h or 1d. Default 1h, or 1d without --watch
 
 Every command takes --json (the raw reply), --data-dir DIR and --agent (behave as for an agent).
 An ID may be shortened as long as it is unique.";
@@ -108,6 +114,7 @@ approving and merging are refused for agents.";
 const NOT_RUNNING: &str = "Tyrant is not running. Start it with: tyrant serve";
 const HUMAN: &str = "Only the human can do this. It is waiting in Tyrant's inbox.";
 const RULES: &str = "Only the human can change the rules.";
+const ALIVE: &str = "Only the human can keep a goal alive. Suggest it to them.";
 const SHARING: &str = "Only the human can share a goal.";
 const TERMINAL: &str = "Run this in a terminal, or add --yes.";
 const WORKER: &str = "Put more work under \"tasks\" in your report instead.";
@@ -261,11 +268,11 @@ const fn kind(name: &'static str, usage: &'static str, least: usize, most: usize
         flags: &[],
     }
 }
-const KINDS: [Kind; 23] = [
+const KINDS: [Kind; 24] = [
     Kind {
         values: &[
             "brief", "cwd", "task", "check", "allow", "agents", "with", "mode", "limit", "each",
-            "items", "files", "as",
+            "items", "files", "as", "watch", "then", "every",
         ],
         flags: &[
             "plan",
@@ -317,6 +324,16 @@ const KINDS: [Kind; 23] = [
     },
     kind("merge", "ID [--yes]", 1, 1),
     Kind {
+        values: &["check", "then", "every"],
+        flags: &["now", "stop"],
+        ..kind(
+            "watch",
+            "ID [--check CMD] [--then TEXT] [--every TIME] [--now] [--stop]",
+            1,
+            1,
+        )
+    },
+    Kind {
         flags: &["notes", "changes"],
         ..kind("share", "ID EMAIL [--notes] [--changes]", 2, 2)
     },
@@ -329,9 +346,9 @@ const KINDS: [Kind; 23] = [
     kind("help", "", 0, 0),
 ];
 /// What an agent must leave to the human, like a change of the rules.
-const HUMAN_ONLY: [&str; 11] = [
+const HUMAN_ONLY: [&str; 12] = [
     "answer", "approve", "retry", "cancel", "pause", "resume", "done", "merge", "share", "unshare",
-    "shares",
+    "shares", "watch",
 ];
 /// What agents set for the commands they run. Not what sets them up, which the human may export, and
 /// not what an editor sets for every terminal in it, like CLAUDE_CODE_SSE_PORT.
@@ -503,6 +520,7 @@ fn permit(a: &Args, agent: bool, present: bool) -> Result<()> {
     if agent {
         return Err(match a.command.as_str() {
             "rules" => RULES,
+            "watch" => ALIVE,
             "share" | "unshare" | "shares" => SHARING,
             _ => HUMAN,
         }
@@ -604,6 +622,28 @@ fn new_task(text: &str) -> Value {
     json!({"title":first.trim(),"brief":rest.trim()})
 }
 /// The request for a new goal, with the same defaults as the dialog of the page.
+/// Minutes, from 15m, 6h or 1d.
+fn minutes(text: &str) -> Result<i64> {
+    let unit = [("m", 1), ("h", 60), ("d", 1440)];
+    unit.iter()
+        .find_map(|(end, n)| Some(text.strip_suffix(end)?.parse::<u16>().ok()? as i64 * n))
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("“{text}” is no time. Use for example 15m, 6h or 1d."))
+}
+/// How a goal is kept alive, with `check` as the name of the option for the command.
+fn watch(a: &Args, check: &str) -> Result<Value> {
+    let (check, then) = (a.get(check).unwrap_or(""), a.get("then").unwrap_or(""));
+    if check.is_empty() && then.is_empty() {
+        return match a.get("every") {
+            Some(_) => Err("--every needs a command to run, or --then TEXT.".into()),
+            None => Ok(Value::Null),
+        };
+    }
+    let every = a
+        .get("every")
+        .unwrap_or(if check.is_empty() { "1d" } else { "1h" });
+    Ok(json!({"minutes":minutes(every)?,"check":check,"task":then}))
+}
 fn new_goal(
     a: &Args,
     brief: &str,
@@ -647,14 +687,15 @@ fn new_goal(
             t["agent"] = json!(name)
         }
     }
-    let plan = a.has("plan") || tasks.is_empty() && !a.has("each");
+    let watch = watch(a, "watch")?;
+    let plan = a.has("plan") || tasks.is_empty() && !a.has("each") && watch.is_null();
     let review = a.has("review") || runners.len() > 1 && !a.has("no-review");
     Ok(
         json!({"title":a.words[0],"brief":brief,"cwd":cwd,"write":a.has("edit"),"review":review,
         "maxAgents":a.count("agents")?.unwrap_or(4),"runners":runners,"check":a.get("check").unwrap_or(""),
         "commands":a.all("allow"),"decide":decide,"follow":follow,"approve":approve,
         "budget":a.count("limit")?.unwrap_or(200),"plan":plan,
-        "trust":a.has("trust-project"),
+        "trust":a.has("trust-project"),"watch":watch,
         "tasks":tasks}),
     )
 }
@@ -749,6 +790,9 @@ fn runs(g: &Value) -> Vec<String> {
             "Check once edits are allowed"
         };
         all.push(format!("{when}: {}", visible(check)))
+    }
+    if let Some(check) = g["watch"]["check"].as_str().filter(|c| !c.is_empty()) {
+        all.push(format!("Has to pass: {}", visible(check)))
     }
     let own = list(&g["commands"]).filter_map(Value::as_str);
     all.extend(own.map(|c| format!("May run without asking: {}", visible(c))));
@@ -845,6 +889,17 @@ fn tries(g: &Value) -> bool {
 fn live(g: &Value) -> i64 {
     int(g, "total") - int(&g["counts"], "cancelled")
 }
+/// What the last look at a goal that is kept alive found.
+fn alive(g: &Value) -> &'static str {
+    match g["watch"]["state"].as_str().unwrap_or("") {
+        "holds" => "holds",
+        "doubt" => "failed once, looking again",
+        "fails" => "failing",
+        "merge" => "ready to merge",
+        "stuck" => "still failing",
+        _ => "kept alive",
+    }
+}
 /// What a goal is doing, in a few words.
 fn doing(g: &Value) -> String {
     let c = &g["counts"];
@@ -870,7 +925,9 @@ fn doing(g: &Value) -> String {
         if int(c, "failed") > 0 {
             all.push(format!("{} failed", int(c, "failed")))
         }
-        if g["merged"] == true {
+        if !g["watch"].is_null() {
+            all.push(alive(g).into())
+        } else if g["merged"] == true {
             all.push("merged".into())
         } else if g["finished"] == true {
             all.push("finished".into())
@@ -973,7 +1030,15 @@ fn show_goal(v: &Value, url: &str, look: Look) -> String {
             "The task limit is reached. Raise it in the settings of the goal.",
             "",
         ))
-    } else if g["finished"] == true && g["merged"] != true {
+    } else if g["watch"]["state"] == "stuck" {
+        Some((
+            "It is kept alive, and agents could not solve this. --now tries again.",
+            "watch",
+        ))
+    } else if g["finished"] == true
+        && g["merged"] != true
+        && (g["watch"].is_null() || g["watch"]["state"] == "merge")
+    {
         let work = v["changes"]["files"].as_i64().unwrap_or(0) > 0 && !s(g, "base").is_empty();
         let next = if work { "merge" } else { "done" };
         Some(("All tasks are done.", next))
@@ -988,7 +1053,8 @@ fn show_goal(v: &Value, url: &str, look: Look) -> String {
         };
         let _ = writeln!(out, "\n{}\n  {text}", look.strong(title));
         if !next.is_empty() {
-            look.advice(&mut out, &format!("{next} {id}"))
+            let more = if next == "watch" { " --now" } else { "" };
+            look.advice(&mut out, &format!("{next} {id}{more}"))
         }
     }
     for (name, states) in GROUPS {
@@ -1173,6 +1239,15 @@ fn show_inbox(v: &Value, look: Look) -> String {
                 let text = s(i, "text") + "\nChoose agents in the settings of the goal";
                 (text, format!("done {id}"))
             }
+            "watch" => {
+                head("Kept alive", &place(""));
+                let text = match int(i, "rounds") {
+                    0 => s(i, "text"),
+                    1 => format!("Still failing after 1 try. {}", s(i, "text")),
+                    n => format!("Still failing after {n} tries. {}", s(i, "text")),
+                };
+                (text, format!("watch {id} --now"))
+            }
             "budget" => {
                 head("Task limit", &place(""));
                 (s(i, "text"), String::new())
@@ -1232,8 +1307,11 @@ fn put(text: &str) {
 fn verdict(g: &Value) -> Option<(i32, &'static str)> {
     let c = &g["counts"];
     let busy = int(c, "running") + int(c, "checking") > 0;
-    if g["finished"] == true || g["state"] == "done" {
+    let alive = !g["watch"].is_null();
+    if g["state"] == "done" || g["finished"] == true && !alive {
         Some((0, "Finished."))
+    } else if g["watch"]["state"] == "stuck" {
+        Some((2, "It is kept alive and needs the human."))
     } else if g["state"] == "suggested" {
         Some((2, "The human has not started this goal yet."))
     } else if ["asking", "failed"].iter().any(|k| int(c, k) > 0)
@@ -1244,6 +1322,8 @@ fn verdict(g: &Value) -> Option<(i32, &'static str)> {
         Some((2, "No agent can work on this goal."))
     } else if !busy && g["state"] == "paused" {
         Some((2, "The human paused this goal."))
+    } else if !busy && int(c, "todo") == 0 && alive {
+        Some((0, "Nothing to do now. The goal is kept alive."))
     } else if !busy && int(c, "todo") == 0 {
         Some((2, "There is nothing left to do."))
     } else {
@@ -1471,6 +1551,9 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
                 data["each"] = each
             }
             if let Some(by) = &agent {
+                if !data["watch"].is_null() {
+                    return Err(ALIVE.into());
+                }
                 data["suggested"] = json!(true);
                 data["by"] = json!(by)
             }
@@ -1637,6 +1720,20 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
         "unshare" => {
             let v = act("unshare", json!({"login":a.words[1]}))?;
             (v, format!("No longer shared with {}.", a.words[1].trim()))
+        }
+        "watch" => {
+            let new = watch(a, "check")?;
+            match (a.has("now"), a.has("stop"), new.is_null()) {
+                (true, false, true) => (act("look", json!({}))?, "Looking now.".into()),
+                (false, true, true) => (
+                    act("update", json!({"watch":false}))?,
+                    "No longer kept alive.".into(),
+                ),
+                (false, false, false) => {
+                    (act("update", json!({"watch":new}))?, "Kept alive.".into())
+                }
+                _ => return Err("Use one of --check or --then, --now, or --stop.".into()),
+            }
         }
         "merge" => {
             let v = detail()?;
@@ -1898,6 +1995,32 @@ mod tests {
         assert!(find("claude:own@barn").unwrap_err().contains("barn"));
     }
     #[test]
+    fn a_goal_is_kept_alive_from_a_terminal() {
+        let times = ["15m", "6h", "1d"].map(|t| minutes(t).unwrap());
+        assert_eq!(times, [15, 360, 1440]);
+        for bad in ["", "m", "5", "0h", "-1h", "1w", "1.5h"] {
+            assert!(minutes(bad).is_err(), "{bad}")
+        }
+        let of = |line: &[&str]| watch(&args(line).unwrap(), "watch");
+        assert_eq!(
+            of(&["new", "T", "--watch", "make"]).unwrap(),
+            json!({"minutes":60,"check":"make","task":""})
+        );
+        assert_eq!(
+            of(&["new", "T", "--then", "Read"]).unwrap(),
+            json!({"minutes":1440,"check":"","task":"Read"})
+        );
+        assert!(of(&["new", "T"]).unwrap().is_null());
+        assert!(of(&["new", "T", "--every", "1h"]).is_err());
+        let g = |state: &str, finished| {
+            json!({"state":"active","finished":finished,"counts":{"done":1},"total":1,
+                "watch":{"state":state}})
+        };
+        assert_eq!(verdict(&g("holds", true)).unwrap().0, 0);
+        assert_eq!(verdict(&g("stuck", true)).unwrap().0, 2);
+        assert_eq!(doing(&g("holds", true)), "holds");
+    }
+    #[test]
     fn a_new_goal_has_the_defaults_of_the_dialog() {
         let settings = json!({"profiles":["","/h/.claude-work"]});
         let make = |line: &[&str]| {
@@ -1915,7 +2038,7 @@ mod tests {
             json!({"title":"Ship","brief":"B","cwd":"/w","write":false,"review":true,"maxAgents":4,
                 "runners":[{"agent":"Codex"},{"agent":"Claude Code","profile":""}],
                 "check":"","commands":[],"decide":"ask","follow":"ask","approve":"ask","budget":200,
-                "plan":true,"trust":false,"tasks":[]})
+                "plan":true,"trust":false,"watch":null,"tasks":[]})
         );
         let v = make(&[
             "--with",

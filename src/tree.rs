@@ -598,6 +598,25 @@ impl Trees {
         })
         .map(drop)
     }
+    /// Bring the goal branch to the newest commit of the human's branch, if that has all of its work
+    /// or it is `empty`. Returns that commit, or None if the human has yet to merge.
+    pub fn renew(&self, base: &str, empty: bool) -> Result<Option<String>> {
+        let commit = format!("refs/heads/{base}^{{commit}}");
+        let head = git(&self.repo, &["rev-parse", "-q", "--verify", &commit])
+            .map_err(|_| format!("The branch {base} is missing."))?;
+        let Some(tip) = self.tip(&self.goal).filter(|tip| *tip != head) else {
+            return Ok(Some(head));
+        };
+        if !empty && !is_ancestor(&self.repo, &tip, &head) {
+            return Ok(None);
+        }
+        let _lock = self.lock()?;
+        self.advance(&tip, &head)?;
+        if self.exists(&self.goal) {
+            self.settle()?
+        }
+        Ok(Some(head))
+    }
     pub fn short(&self, commit: &str) -> Result<String> {
         git(&self.repo, &["rev-parse", "--short", commit])
     }
