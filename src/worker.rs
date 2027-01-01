@@ -3,6 +3,7 @@ use crate::{
     goals::{
         GONE, Landing, Outcome, Running, Start, Status, Store, Sweep, Task, now, parse_report,
     },
+    host,
     library::{Library, private},
     machine,
     tree::{GIT_ENV, Merge, Trees},
@@ -35,6 +36,8 @@ const LATE: Duration = Duration::from_secs(30);
 /// How long nothing starts here after an agent could not be started. It doubles each time.
 const REST: Duration = Duration::from_secs(30);
 const LONGEST_REST: Duration = Duration::from_secs(600);
+/// How long an account that was looked up is taken as known.
+const SIGN_INS: Duration = Duration::from_secs(10 * 60);
 const DAY: Duration = Duration::from_secs(24 * 3600);
 /// Run directories of a goal go this many days after it is done.
 const KEEP_DAYS: i64 = 30;
@@ -675,6 +678,24 @@ pub fn watch_codex(store: &Store, hits: &Receiver<()>) {
     }
 }
 
+/// Keep track of the accounts on this computer, once there are other machines to compare them with.
+pub fn watch_sign_ins(store: &Store, profiles: &[String]) {
+    let mut last: Option<Instant> = None;
+    loop {
+        if last.is_none_or(|at| at.elapsed() > SIGN_INS)
+            && store.contacts().is_ok_and(|all| !all.is_empty())
+        {
+            let claude = if host::on_path("claude") {
+                profiles
+            } else {
+                &[]
+            };
+            store.sign(host::identities(host::on_path("codex"), claude));
+            last = Some(Instant::now())
+        }
+        thread::sleep(Duration::from_secs(1))
+    }
+}
 /// Learn Claude's limits from the interactive sessions of the human, whose status lines store them.
 pub fn watch_claude(store: &Store, dir: &Path, lib: &RwLock<Library>) {
     let mut seen = HashMap::new();

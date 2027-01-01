@@ -191,6 +191,11 @@ fn main() -> Result<(), Error> {
             let store = goals.clone();
             thread::spawn(move || worker::watch_codex(&store, &hits));
         }
+        if live {
+            let store = goals.clone();
+            let profiles: Vec<_> = profiles.iter().map(|(p, _)| p.clone()).collect();
+            thread::spawn(move || worker::watch_sign_ins(&store, &profiles));
+        }
         let (store, lib, data) = (goals.clone(), shared.clone(), dir.clone());
         thread::spawn(move || worker::watch_claude(&store, &data, &lib));
     }

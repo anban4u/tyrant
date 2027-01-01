@@ -4,6 +4,9 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 07:55 One account per provider: a goal never spreads its work over two accounts of
+  the same provider, on this computer or others, also not when one is at its limit.
+  Existing goals keep their first account (`src/goals/single.rs`).
 - 01:39 Sessions started with New agent are managed again after a restart, and a
   running Claude Code answer finishes meanwhile. Tried with real Claude Code; the
   Codex call was checked against the schema that Codex 0.180.0 exports.

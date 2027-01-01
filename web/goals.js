@@ -1567,6 +1567,7 @@ function fitBrief() {
 window.addEventListener('resize', fitBrief);
 const leads = {
   'goal.created': () => 'Goal created.',
+  'goal.accounts': (e) => e.text + '.',
   'goal.state': (e) => e.text + '.',
   'goal.finished': () => 'Goal finished.',
   'goal.merged': (e) => e.text + '.',
@@ -1910,6 +1911,16 @@ async function checkFolder(cwd) {
   }
   showCopy();
 }
+const sameKey = (a, b) => a.agent === b.agent && a.profile === b.profile && a.machine === b.machine;
+/** Whether a goal may use both: a provider has one account. Another machine may be signed in to the same. */
+function together(a, b) {
+  if (a.agent !== b.agent || sameKey(a, b)) return true;
+  const id = (r) => overview?.signed.find((s) => sameKey(s, r))?.id;
+  return a.machine !== b.machine && !!id(a) && id(a) === id(b);
+}
+/** The same runners, with only the first account of each provider. */
+const oneEach = (all) =>
+  all?.filter((r) => together(all.find((x) => x.agent === r.agent), { ...r, machine: r.machine || '' }));
 /** Where agents work cannot change once they did, unless they only start to edit now. */
 const copiesFixed = () => !!edited?.started && (edited.write || edited.isolate);
 const opensLate = () => !!edited?.started && !copiesFixed();
@@ -2108,10 +2119,11 @@ function openGoalDialog(goal = null, from = null) {
           [{ agent: '', profile: '', machine: m.name }],
     ),
   ];
-  const inUse = (all, r) =>
-    all?.find((x) => x.agent === r.agent && x.profile === r.profile && x.machine === r.machine);
+  const inUse = (all, r) => all?.find((x) => sameKey(x, r));
   // Agents that are gone since then do not count. Without any, all on this computer are chosen.
-  const known = [base.runners, last.runners].find((all) => goal || options.some((r) => inUse(all, r)));
+  const known =
+    [base.runners, oneEach(last.runners)].find((all) => goal || options.some((r) => inUse(all, r))) ||
+    oneEach(options.filter((r) => !r.machine));
   $('modelRows').innerHTML = options
     .map(
       (r) =>
@@ -2135,7 +2147,7 @@ function openGoalDialog(goal = null, from = null) {
         esc(r.machine) +
         '"' +
         // Work leaves this computer only when it is asked to.
-        ((known ? inUse(known, r) : !r.machine) ? ' checked' : '') +
+        (inUse(known, r) ? ' checked' : '') +
         ' /><span>' +
         esc(name) +
         (r.machine
@@ -2148,6 +2160,7 @@ function openGoalDialog(goal = null, from = null) {
     })
     .join('');
   $('awayHelp').hidden = !machines.length;
+  $('accountHelp').hidden = options.length === new Set(options.map((r) => r.agent)).size;
   $('goalDialogTitle').textContent = goal ? 'Goal settings' : 'New goal';
   $('saveGoal').textContent = goal ? 'Save' : 'Create goal';
   $('goalName').value = goal || from ? base.title : draft.goalName || '';
@@ -2195,7 +2208,11 @@ $('tryExample').onclick = () => openGoalDialog(null, EXAMPLE);
 $('goalDialog').onclose = () => {
   if (!edited && !copied) draft = Object.fromEntries(drafted.map((id) => [id, $(id).value]));
 };
-$('runnerRows').onchange = () => {
+$('runnerRows').onchange = (e) => {
+  // Another account of the same provider comes instead.
+  if (e.target.checked)
+    for (const tick of $('runnerRows').querySelectorAll('input:checked'))
+      if (!together(tick.dataset, e.target.dataset)) tick.checked = false;
   if (!reviewTouched) $('goalReview').checked = readRunners().length > 1;
   showMore();
 };

@@ -1345,7 +1345,7 @@ const width = Number(process.argv[3]);
     await page.fill('#goalAgents', '2');
     await click('#saveGoal');
     await page.waitForSelector('#goalHead :text("of 2 allowed")');
-    assert.equal((await api('goal', { id: made })).goal.runners.length, 3);
+    assert.equal((await api('goal', { id: made })).goal.runners.length, 2);
     await click('#goalHead [data-do=add-task]');
     await page.fill('#taskName', 'Third step');
     await page.fill('#taskAfter', '1, two');

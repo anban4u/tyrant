@@ -47,24 +47,48 @@ pub fn profile_name(path: &str) -> String {
     let short = short.strip_prefix("claude-").unwrap_or(short);
     short.into()
 }
+/// The agent, profile and account of every sign-in on this computer. All are asked at once.
+pub fn identities(codex: bool, profiles: &[String]) -> Vec<(String, String, String)> {
+    let claude = profiles.iter().map(|p| ("Claude Code", p.clone()));
+    let all = codex.then(|| ("Codex", String::new())).into_iter();
+    let asked: Vec<_> = all
+        .chain(claude)
+        .map(|(agent, profile)| {
+            thread::spawn(move || {
+                let id = usage::identity(agent, &profile);
+                (agent.to_owned(), profile, id)
+            })
+        })
+        .collect();
+    asked.into_iter().filter_map(|t| t.join().ok()).collect()
+}
 fn hello(home: &Path) -> Hello {
     let extra = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
     let agents = [("codex", "Codex"), ("claude", "Claude Code")];
+    let agents = agents.into_iter().filter(|(bin, _)| on_path(bin));
+    let agents: Vec<String> = agents.map(|(_, name)| name.into()).collect();
+    let has = |name: &str| agents.iter().any(|a| a == name);
+    let profiles = sources::claude_profiles(home, extra);
+    let profiles: Vec<_> = profiles.into_iter().map(|(path, _)| path).collect();
+    let claude: &[String] = if has("Claude Code") { &profiles } else { &[] };
+    let signed = identities(has("Codex"), claude);
+    let account = |agent: &str, profile: &str| {
+        let found = signed.iter().find(|(a, p, _)| a == agent && p == profile);
+        found.map(|(_, _, id)| id.clone()).unwrap_or_default()
+    };
     Hello {
         protocol: PROTOCOL,
         version: env!("CARGO_PKG_VERSION").into(),
-        agents: agents
-            .into_iter()
-            .filter(|(bin, _)| on_path(bin))
-            .map(|(_, name)| name.into())
-            .collect(),
-        profiles: sources::claude_profiles(home, extra)
-            .into_iter()
-            .map(|(path, _)| Profile {
-                name: profile_name(&path),
-                path,
+        codex: account("Codex", ""),
+        profiles: profiles
+            .iter()
+            .map(|path| Profile {
+                name: profile_name(path),
+                account: account("Claude Code", path),
+                path: path.clone(),
             })
             .collect(),
+        agents,
         git: on_path("git"),
     }
 }

@@ -132,6 +132,16 @@ operator manages; sessions are detail underneath it.
   between goals, up to each goal's own limit and the global `--max-agents`.
   Runners (agent, Claude profile, model) are listed per goal. Work alternates
   between them and a retry moves to the next one.
+- **One account per provider** (`src/goals/single.rs`). Runners of one goal that
+  share a provider must be the same account, so Tyrant never moves work between
+  two accounts of one provider, also not when one is at its limit. This is checked
+  when a goal is saved and again at every start, since a sign-in can change. Two
+  Claude profiles on one computer never count as the same. Across machines the
+  accounts are compared by a hash of the e-mail address and organisation, which
+  each side reads from its own CLIs: a remote machine when it connects, this one
+  every ten minutes. What is not known counts as different. Two goals may still
+  use different accounts, because the human chose them. Goals from before keep
+  the first account they had.
 - **Accounts are budgets.** An account is an agent plus, for Claude Code, a
   profile. Workers report Claude's limit windows as they run; Codex is asked
   every five minutes while an active goal uses it. A worker starts only on an
@@ -271,6 +281,12 @@ Security Policy, no inline script or style, bodies capped at 64 KB (12 MB for
   row. Session IDs are random UUIDs, so this is not expected.
 - Claude limit windows are only known for sessions whose status line runs the
   wrapper, or that Tyrant manages.
+- The same account on two machines has its limits tracked once per machine, so a
+  task may be tried on the second one before both rest.
+- Someone who signs in to another account on a connected machine is noticed at the
+  next connection.
+- With `--no-live` nobody looks up who is signed in, so a goal uses each provider
+  on one machine only.
 
 - Open question: the `machines` smoke test failed once in more than twenty runs,
   on a badly overloaded computer, because of a task's extra attempt, machine or

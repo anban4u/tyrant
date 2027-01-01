@@ -144,6 +144,7 @@ elif tool=='claude':
   print(busy.read_text() if busy.exists() else '[]'); sys.exit()
  if args[:2]==['auth','status']:
   name='second' if 'CLAUDE_CONFIG_DIR' in os.environ else 'default'
+  if (Path.home()/'account').exists():name=(Path.home()/'account').read_text()
   send(loggedIn=True,email=name+'@example.com',subscriptionType='max',authMethod='claude.ai',orgName='org-'+name,orgId='org-'+name)
   sys.exit()
  prompt=sys.stdin.read()
@@ -665,10 +666,11 @@ def basics(root,data):
     with served(root,'--max-agents','64'):
         # Validation, and one request ID works once.
         ok=dict(action='create',title='x',cwd='.',runners=[CODEX])
-        for bad in [dict(title=''),dict(title='x'*161),dict(brief='x'*16001),dict(cwd=str(root)),dict(maxAgents=65),dict(runners=[]),dict(runners=[dict(CODEX,profile='p')]),dict(runners=[dict(CLAUDE,profile='/none')]),dict(runners=[dict(CODEX,model='--flag')]),dict(request='')]:
+        second=until(lambda:api('sessions')['profiles'])[1]
+        for bad in [dict(runners=[CLAUDE,dict(CLAUDE,profile=second)]),dict(title=''),dict(title='x'*161),dict(brief='x'*16001),dict(cwd=str(root)),dict(maxAgents=65),dict(runners=[]),dict(runners=[dict(CODEX,profile='p')]),dict(runners=[dict(CLAUDE,profile='/none')]),dict(runners=[dict(CODEX,model='--flag')]),dict(request='')]:
             goal(400,**dict(ok,**bad))
         assert api('goal',400,id='missing')['error']=='Unknown goal'
-        assert api('overview')==dict(goals=[],inbox=[],inboxTotal=0,inboxTasks=0,running=0,capacity=64,revision=0,accounts=[],machines=[],reserve=10,trouble='')
+        assert api('overview')==dict(goals=[],inbox=[],inboxTotal=0,inboxTasks=0,running=0,capacity=64,revision=0,accounts=[],machines=[],signed=[],reserve=10,trouble='')
         # Nobody else can read what is here, and no other site can load it.
         for path in (data,data/'runs'):
             assert not path.exists() or path.stat().st_mode&0o777==0o700,path
@@ -1283,7 +1285,9 @@ def strangers(root,data):
         for name in ('studio','prod'):
             assert goal(400,action='create',title='x',cwd='far',runners=[on(name,CODEX)])['error']=='Unknown machine'
         meet(mill=2)
-        g=create('Here',*['plain']*3,cwd='far',runners=[CODEX,on('mill',CODEX)])
+        # Nobody looked up who is signed in, so both may be different accounts.
+        assert 'cannot tell yet whether Codex on this computer and on mill' in goal(400,action='create',title='x',cwd='far',runners=[on('mill',CODEX),CODEX])['error']
+        g=create('Here',*['plain']*3,cwd='far',runners=[on('mill',CODEX)])
         settle(g,*['done']*3)
         # An agent that vanished there, and one whose folder is gone too, count as failed attempts.
         h=create('Vanish','[fake:slow]','[fake:slow]',cwd='far',runners=[on('mill',CODEX)])
@@ -1311,8 +1315,9 @@ def reading(root,data):
     """Reading on another machine, and an account at its limit there."""
     look=repository(root,'look')
     mill,barn=machine(root,'mill'),machine(root,'barn')
+    (machine(root,'loan')/'account').write_text('loan')
     with served(root,'--max-agents','64',live=True):
-        meet(mill=4,barn=4)
+        meet(mill=4,barn=4,loan=4)
         # The last commit from when the goal began, in a folder of that machine.
         (look/'app/line.txt').write_text('not committed\n')
         g=create('Read','[fake:read:line.txt]',cwd='look/app',runners=[on('mill',CODEX)])
@@ -1324,6 +1329,14 @@ def reading(root,data):
         goal(action='state',id=g,state='done')
         until(lambda:branches(look)==['main'])
         deserted(mill)
+        # One account per provider, also across machines.
+        both=dict(action='create',title='Both',cwd='look',maxAgents=4,tasks=[dict(title=str(i),brief='[fake:sleep:1]') for i in range(4)])
+        until(lambda:len([s for s in api('overview')['signed'] if not s['machine']])==3)
+        assert goal(400,**both,runners=[on('mill',CLAUDE),on('loan',CLAUDE)])['error']=='Claude Code on mill and on loan are signed in to different accounts. Choose one.'
+        g=goal(**both,runners=[CODEX,on('mill',CODEX)])['id']
+        settle(g,*['done']*4)
+        goal(400,action='update',id=g,runners=[CLAUDE,on('loan',CLAUDE)])
+        goal(action='update',id=g,runners=[CLAUDE,on('mill',CLAUDE)])
         # The limit of an account on one machine leaves the same agent on another one alone.
         (mill/'limited').touch()
         g=create('Limited',*['plain']*4,cwd='look',runners=[on('mill',CLAUDE),on('barn',CLAUDE)])
@@ -1539,7 +1552,7 @@ def cli(root,data):
         g=out.split()[0]
         assert out.splitlines()[0]==f'{g}  {base}/#/goal/{g}' and 'Finished.' in out and 'Done (4)' in out and '4 of 4 done' in out
         v=api('goal',id=g)['goal']
-        assert (v['brief'],v['cwd'],v['isolate'],v['review'],v['state'],v['maxAgents'],v['budget'],len(v['runners']))==('Do it well',str(top.resolve()),True,False,'active',4,200,3)
+        assert (v['brief'],v['cwd'],v['isolate'],v['review'],v['state'],v['maxAgents'],v['budget'],[(r['agent'],r['profile']) for r in v['runners']])==('Do it well',str(top.resolve()),True,False,'active',4,200,[('Codex',''),('Claude Code','')])
         assert 'a.txt' not in tyrant('show',g[:5]) and '#1  First: Finished: First' in tyrant('show',g[:5])
         out=tyrant('task',g,'1')
         assert out.startswith('#1 First\nwork · done · ') and 'Brief\n[fake:write:a.txt:hello]' in out and 'Result\nFinished: First' in out

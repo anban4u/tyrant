@@ -22,6 +22,7 @@ mod each;
 mod rules;
 mod scores;
 mod shares;
+mod single;
 pub use each::Each;
 pub use rules::RuleEdit;
 pub use shares::{Shared, login};
@@ -563,6 +564,8 @@ pub struct Hello {
     pub protocol: i64,
     pub version: String,
     pub agents: Vec<String>,
+    /// The account of Codex, see `usage::identity`.
+    pub codex: String,
     pub profiles: Vec<Profile>,
     pub git: bool,
 }
@@ -570,6 +573,9 @@ pub struct Hello {
 pub struct Profile {
     pub path: String,
     pub name: String,
+    /// Its account, see `usage::identity`.
+    #[serde(default)]
+    pub account: String,
 }
 impl Hello {
     fn has(&self, agent: &str, profile: &str) -> bool {
@@ -638,6 +644,8 @@ pub struct Limits {
     now: i64,
     /// Nothing starts on this computer for now, because the last agent could not.
     rests: bool,
+    /// Which account each sign-in belongs to, as far as that is known.
+    signed: BTreeMap<Key, String>,
 }
 impl Limits {
     fn get(&self, r: &Runner) -> Option<&Account> {
@@ -1151,7 +1159,7 @@ pub fn pick<'a>(
     reviewed: Option<&Runner>,
     limits: &Limits,
 ) -> Option<&'a Runner> {
-    let usable = |r: &&Runner| limits.free(r) == 0 && limits.takes(r);
+    let usable = |r: &&Runner| limits.counts(runners, r) && limits.free(r) == 0 && limits.takes(r);
     let mut open: Vec<_> = runners.iter().filter(usable).collect();
     let failed = |r: &Runner| task.attempts > 0 && task.runner.as_ref() == Some(r);
     if task.kind == "review" {
@@ -1821,6 +1829,7 @@ fn limits(c: &Connection, reserve: f64) -> Result<Limits> {
         reserve,
         now: now(),
         rests: false,
+        signed: BTreeMap::new(),
     })
 }
 /// Add when this goal can go on, if only the limits of its accounts hold it up. Otherwise 0.
@@ -1832,7 +1841,9 @@ fn waiting(c: &Connection, goal: &mut Value, limits: &Limits) -> Result<()> {
     let (mut machine, mut stuck) = (String::new(), String::new());
     let counts = &goal["counts"];
     if goal["state"] == "active" && counts["running"] == 0 && counts["todo"] != 0 {
-        let runners: Vec<Runner> = serde_json::from_value(goal["runners"].clone())?;
+        let all: Vec<Runner> = serde_json::from_value(goal["runners"].clone())?;
+        let mut runners = all.clone();
+        runners.retain(|r| limits.counts(&all, r));
         let (near, far): (Vec<_>, Vec<_>) = runners.into_iter().partition(|r| limits.reaches(r));
         if let Some(next) = near.iter().min_by_key(|r| limits.free(r)) {
             until = limits.free(next);
@@ -1930,6 +1941,8 @@ pub struct Store {
     trouble: Mutex<(String, i64)>,
     /// For how many minutes each run elsewhere has said nothing.
     quiet: Mutex<HashMap<String, u64>>,
+    /// Which accounts are signed in on this computer.
+    signed: Mutex<BTreeMap<Key, String>>,
     /// How long an agent may run.
     pub hours: u32,
 }
@@ -1980,6 +1993,9 @@ impl Store {
         }
         db.execute_batch(EXTRA)?;
         LATER.into_iter().try_for_each(add)?;
+        let tx = db.unchecked_transaction()?;
+        single::settle(&tx)?;
+        tx.commit()?;
         Ok(Self {
             db: Mutex::new(db),
             reserve,
@@ -1987,6 +2003,7 @@ impl Store {
             contacts: Mutex::default(),
             trouble: Mutex::default(),
             quiet: Mutex::default(),
+            signed: Mutex::default(),
             hours: 6,
         })
     }
@@ -2038,6 +2055,7 @@ impl Store {
         let isolate = g.write && place.is_some() && isolate.unwrap_or(true);
         reachable(&g.runners, place.is_some(), g.write, isolate)?;
         let place = place.unwrap_or_default();
+        self.together(&g.runners)?;
         let mut g = g.clone();
         if let Some(each) = each {
             g.budget = g.budget.max(each.budget(g.review))
@@ -2092,6 +2110,9 @@ impl Store {
         let old = goal(&self.db.lock().unwrap(), id)?;
         let runners = e.runners.as_ref().unwrap_or(&old.runners);
         let far = runners.iter().any(|r| !r.machine.is_empty());
+        if let Some(runners) = &e.runners {
+            self.together(runners)?
+        }
         let place = if e.isolate == Some(true) || far && old.base_commit.is_empty() {
             Some(tree::probe(Path::new(&old.cwd)).ok_or(NO_REPOSITORY)?)
         } else if e.write == Some(true) {
@@ -2597,11 +2618,18 @@ impl Store {
         Ok(all)
     }
     fn limits(&self, c: &Connection) -> Result<Limits> {
+        let machines = self.machines(c)?;
         Ok(Limits {
-            machines: self.machines(c)?,
+            signed: self.signed(&machines),
+            machines,
             rests: self.trouble.lock().unwrap().1 > now(),
             ..limits(c, self.reserve.into())?
         })
+    }
+    /// Check that a goal may use all of these.
+    fn together(&self, runners: &[Runner]) -> Result<()> {
+        let limits = self.limits(&self.db.lock().unwrap())?;
+        limits.apart(runners).map_or(Ok(()), |why| Err(why.into()))
     }
     pub fn add_machine(&self, name: &str, slots: i64) -> Result<()> {
         self.write(|tx| {
@@ -3297,6 +3325,10 @@ impl Store {
     pub fn overview(&self, capacity: usize, since: Option<i64>) -> Result<Value> {
         let db = self.db.lock().unwrap();
         let limits = self.limits(&db)?;
+        let signed = limits.signed.iter().filter(|(_, id)| !id.is_empty());
+        let signed: Vec<_> = signed
+            .map(|((machine, agent, profile), id)| json!({"machine":machine,"agent":agent,"profile":profile,"id":id}))
+            .collect();
         let mut goals = collect(
             &db,
             &format!("{VIEW} {ROWS} ORDER BY created DESC,id"),
@@ -3321,7 +3353,7 @@ impl Store {
         let revision: i64 =
             db.query_row("SELECT coalesce(max(id),0) FROM events", [], |r| r.get(0))?;
         let mut out = json!({"goals":goals,"inbox":inbox,"inboxTotal":total,"inboxTasks":behind,"running":running,
-            "capacity":capacity,"revision":revision,"accounts":accounts(&db, &limits)?,
+            "capacity":capacity,"revision":revision,"accounts":accounts(&db, &limits)?,"signed":signed,
             "reserve":self.reserve,"trouble":self.trouble.lock().unwrap().0,
             "machines":limits.machines.iter().map(|m| m.json(limits.now)).collect::<Vec<_>>()});
         if let Some(since) = since {
@@ -3957,7 +3989,7 @@ mod tests {
                 .iter()
                 .map(|m| Runner {
                     machine: (*m).into(),
-                    ..runner("Codex", "")
+                    ..runner(if *m == "barn" { "Claude Code" } else { "Codex" }, "")
                 })
                 .collect();
             let sql = "UPDATE goals SET runners=?";
@@ -4082,6 +4114,7 @@ mod tests {
             reserve: 10.,
             now: 1000,
             rests: false,
+            signed: BTreeMap::new(),
         }
     }
     #[test]
@@ -5897,7 +5930,11 @@ mod tests {
             s.add_machine(name, *slots).unwrap();
             let hello = Hello {
                 agents: vec!["Codex".into(), "Claude Code".into()],
-                profiles: vec![Profile::default()],
+                profiles: vec![Profile {
+                    account: "me".into(),
+                    ..Default::default()
+                }],
+                codex: "me".into(),
                 git: true,
                 ..Default::default()
             };

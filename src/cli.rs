@@ -65,7 +65,8 @@ Options of new:
   --agents N          Agents at once. Default 4
   --review            A second agent reviews each task. Default with two or more agents
   --no-review
-  --with AGENT        Repeatable. Default: every agent on this computer
+  --with AGENT        Repeatable, one account per provider. Default: Codex,
+                      and Claude with the account of this terminal
                       claude[:PROFILE][@MACHINE][=MODEL] or codex[@MACHINE][=MODEL]
   --mode MODE         While you are away: ask, start (plans and follow-ups) or decide. Default ask
   --limit N           At most this many tasks without you. Default 200
@@ -607,7 +608,11 @@ fn new_goal(
     }
     if runners.is_empty() {
         runners.push(json!({"agent":"Codex"}));
-        for p in list(&settings["profiles"]) {
+        // One account per provider: the one of this terminal, if Tyrant knows it.
+        let profiles: Vec<_> = list(&settings["profiles"]).collect();
+        let own = std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default();
+        let here = profiles.iter().find(|p| p.as_str() == Some(&own));
+        if let Some(p) = here.or(profiles.first()) {
             runners.push(json!({"agent":"Claude Code","profile":p}))
         }
     }
@@ -1852,7 +1857,7 @@ mod tests {
         assert_eq!(
             make(&[]).unwrap(),
             json!({"title":"Ship","brief":"B","cwd":"/w","write":false,"review":true,"maxAgents":4,
-                "runners":[{"agent":"Codex"},{"agent":"Claude Code","profile":""},{"agent":"Claude Code","profile":"/h/.claude-work"}],
+                "runners":[{"agent":"Codex"},{"agent":"Claude Code","profile":""}],
                 "check":"","commands":[],"decide":"ask","follow":"ask","approve":"ask","budget":200,
                 "plan":true,"trust":false,"tasks":[]})
         );

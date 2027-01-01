@@ -150,10 +150,13 @@ tyrant goal new "Type hints" --edit --check "mypy src" \
 Each task is a real agent run and uses your plan's limits. Tyrant treats an
 account (Codex, or one Claude Code profile) as a budget:
 
-- Work goes to the account with the most limit left. Accounts that are about
-  equal take turns, so models stay mixed.
+- **One account per provider.** A goal can mix Claude Code and Codex, but never
+  two accounts of the same one. You choose the account, and Tyrant does not
+  switch to another when its limit is reached.
+- Work goes to the provider with the most limit left. If both are about equal
+  they take turns, so models stay mixed.
 - An agent that hits a limit does not use up one of its task's three attempts.
-  The task moves to another account, or waits until the limit resets. You are
+  The task moves to the other provider, or waits until the limit resets. You are
   not asked about it.
 - The last 10% of every account is kept for your own work. Change it with
   `--reserve`.
@@ -311,7 +314,8 @@ rebuild.
 If you run Claude Code under more than one config directory (`~/.claude`,
 `~/.claude-work`, a custom `$CLAUDE_CONFIG_DIR`), Tyrant scans all of them. Each
 session is matched to the account of its own profile, and "New agent" lets you
-choose which profile to start under.
+choose which profile to start under. A goal uses one of them: ticking another
+Claude account replaces the first.
 
 ## Other machines
 
@@ -332,8 +336,10 @@ repository, no configuration.
   edit files must give each task its own copy.
 - If the connection drops, agents there keep working. Tyrant picks up their
   results when it is back and does not start the same run twice.
-- Credentials stay on the machine they belong to, and each machine's accounts
-  have their own limits and reserve.
+- Credentials stay on the machine they belong to.
+- To use the same provider on several machines in one goal, they must be signed in
+  to the same account. Each machine sends a fingerprint of its account when it
+  connects. If Tyrant cannot tell, it uses only one of them.
 - Git LFS files and submodules are not sent.
 
 ### See their history

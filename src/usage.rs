@@ -96,6 +96,19 @@ pub fn codex_windows(info: &Value) -> Vec<Window> {
     }
     out
 }
+impl Account {
+    fn identity(&self) -> String {
+        if self.email.is_empty() {
+            return String::new();
+        }
+        // FNV-1a, which is the same in every build.
+        let text = format!("{}\n{}", self.email.to_lowercase(), self.workspace_id);
+        let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, b| {
+            (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        format!("{hash:016x}")
+    }
+}
 impl History {
     pub fn codex_usage(&mut self, p: &Value, at: &str) {
         let rate = &p["rate_limits"];
@@ -163,6 +176,16 @@ impl History {
 /// The current windows of the Codex account. Empty if the CLI does not tell. Takes seconds.
 pub fn codex_limits() -> Vec<Window> {
     codex_profile().windows
+}
+/// A name for the account that this agent is signed in to, so that two machines can find out whether
+/// they use the same one. Nobody can read the account from it. Empty if there is no sign-in, or one
+/// without an account, such as an API key. Takes seconds.
+pub fn identity(agent: &str, profile: &str) -> String {
+    let a = match agent {
+        "Codex" => codex_profile(),
+        _ => claude_profile(profile),
+    };
+    a.identity()
 }
 fn read_json(p: &Path) -> Option<Value> {
     serde_json::from_reader(fs::File::open(p).ok()?.take(12_000_000)).ok()
