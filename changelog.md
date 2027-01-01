@@ -4,6 +4,12 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 13:37 Visions come first. Command lists them, each with its goals, what agents suggest for
+  it (start or discard it right there) and **Add a goal**. Suggestions are no longer among
+  what needs the human. Every goal leads to a vision: a goal without one is refused, and
+  `tyrant goal new` asks which one if there are several. The column `kind` is gone, since a
+  vision is what has none itself (`src/goals/schema.sql`, version 4). Goals that had no
+  vision move to one called "Earlier goals". A Python cache file left the repository.
 - 13:17 A vision says that it is one, on its page and in the list. The calmer design had
   dropped the word, and its owner could not tell.
 - 12:42 A calmer dashboard (`web/`), drawn first with Claude Design. Of what needs the

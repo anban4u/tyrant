@@ -67,11 +67,10 @@ const LISTED_GOALS: usize = 20;
 const FINISHED_APART: usize = 3;
 pub const INBOX_SIZE: usize = 50;
 const STALE: &str = "Task changed. Reload the goal.";
+const HOMELESS: &str = "Choose the vision that this goal leads to";
 const UNDECIDED: &str = "Start or discard this goal first.";
 /// How many suggested goals may wait for the human, and how many agents each may ask for.
 const MAX_SUGGESTED: i64 = 20;
-/// The kind of a goal that other goals lead to.
-pub const VISION: &str = "vision";
 const SUGGESTED_AGENTS: i64 = 4;
 const NO_REPOSITORY: &str = "This folder is not a Git repository with a commit.";
 const NO_COPIES: &str = "Give each task its own copy to use other machines.";
@@ -262,9 +261,7 @@ pub struct Goal {
     pub theirs: bool,
     /// What done means. None if only the human knows.
     pub watch: Option<Watch>,
-    /// `VISION`, or nothing for a goal,
-    pub kind: String,
-    /// which may belong to this vision.
+    /// The vision that it leads to. A goal without one is a vision itself.
     pub vision: String,
     pub labels: Vec<String>,
 }
@@ -1200,7 +1197,6 @@ fn goal(c: &Connection, id: &str) -> Result<Goal> {
             trust_asked: r.get::<_, String>("trust")? == "asked",
             theirs: r.get("theirs")?,
             watch: None,
-            kind: r.get("kind")?,
             vision: r.get("vision")?,
             labels: decode(r.get("labels")?),
         })
@@ -1574,7 +1570,6 @@ fn goal_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "trust": r.get::<_, String>("trust")? == "yes",
         "shared": r.get::<_, i64>("shared")?,
         "watch": decode::<Value>(r.get::<_, Option<String>>("watch")?.unwrap_or_default()),
-        "kind": r.get::<_, String>("kind")?,
         "vision": r.get::<_, String>("vision")?,
         "labels": decode::<Vec<String>>(r.get("labels")?),
     });
@@ -1761,7 +1756,9 @@ fn cards(c: &Connection, goals: &[Value]) -> Result<(Vec<Value>, usize)> {
         card["title"] = json!(name);
         if ord == 4 {
             let g = self::goal(c, card["goal"].as_str().unwrap_or(""))?;
-            card["text"] = json!(clip(&g.brief, 600));
+            let (brief, why) = g.brief.rsplit_once(visions::WHY).unwrap_or((&g.brief, ""));
+            card["text"] = json!(clip(brief, 600));
+            card["why"] = json!(clip(why, 600));
             card["plan"] = json!(extra > 0);
             card["write"] = json!(g.write);
             card["check"] = json!(g.check);
@@ -1771,10 +1768,8 @@ fn cards(c: &Connection, goals: &[Value]) -> Result<(Vec<Value>, usize)> {
             card["runners"] = json!(g.runners);
             card["aims"] = json!(g.watch.map_or(vec![], |w| w.aims));
             card["labels"] = json!(g.labels);
-            if !g.vision.is_empty() {
-                card["visionTitle"] = json!(self::goal(c, &g.vision)?.title);
-                card["vision"] = json!(g.vision)
-            }
+            card["visionTitle"] = json!(self::goal(c, &g.vision)?.title);
+            card["vision"] = json!(g.vision);
             card["trustAsked"] = json!(g.trust_asked);
             card["by"] = json!(g.by)
         } else if ord == 3 {
@@ -1974,6 +1969,19 @@ UPDATE tasks SET phase=CASE o.state WHEN 'checking' THEN CASE o.land WHEN 1 THEN
   WHEN 'cancelled' THEN iif(o.gone,'gone','') ELSE '' END
  FROM old_tasks o WHERE o.goal=tasks.goal AND o.n=tasks.n;
 UPDATE outcomes SET session=coalesce((SELECT session FROM tasks WHERE run=outcomes.run),'') WHERE session='';";
+/// Before version 4 a goal could be without a vision. Those get one together, which the human judges.
+const LOST: &str = "UPDATE old_goals SET vision='e0e0e0e0' WHERE kind!='vision'
+  AND vision NOT IN (SELECT id FROM old_goals WHERE kind='vision');
+UPDATE old_goals SET write=0 WHERE kind='vision';";
+const HOME: &str = r#"
+INSERT INTO goals(id,title,brief,cwd,state,write,max_agents,review,runners,created)
+ SELECT 'e0e0e0e0','Earlier goals','Goals from before every goal had a vision.',cwd,
+  iif(EXISTS(SELECT 1 FROM goals WHERE vision='e0e0e0e0' AND state!='done'),'active','done'),
+  0,max_agents,review,runners,created
+ FROM goals WHERE vision='e0e0e0e0' ORDER BY created DESC LIMIT 1;
+INSERT INTO watches(goal,minutes,task,aims)
+ SELECT id,0,'','[{"text":"These goals gave you what you wanted","command":"","taste":true,"live":false}]'
+ FROM goals WHERE id='e0e0e0e0';"#;
 /// Bring an older database here: new tables, and into each what the old one had of its columns.
 fn upgrade(db: &Connection, version: i64) -> Result<()> {
     // The last column that version 1 got.
@@ -1994,7 +2002,10 @@ fn upgrade(db: &Connection, version: i64) -> Result<()> {
     for t in &tables {
         tx.execute_batch(&format!("ALTER TABLE {t} RENAME TO old_{t}"))?
     }
-    tx.execute_batch(FIT)?;
+    if version < 3 {
+        tx.execute_batch(FIT)?
+    }
+    tx.execute_batch(LOST)?;
     tx.execute_batch(SCHEMA)?;
     for t in &tables {
         let both = list(&format!(
@@ -2008,7 +2019,10 @@ fn upgrade(db: &Connection, version: i64) -> Result<()> {
             ))?
         }
     }
-    tx.execute_batch(FILL)?;
+    if version < 3 {
+        tx.execute_batch(FILL)?
+    }
+    tx.execute_batch(HOME)?;
     for t in &tables {
         tx.execute_batch(&format!("DROP TABLE old_{t}"))?
     }
@@ -2053,8 +2067,8 @@ impl Store {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA trusted_schema=OFF;")?;
         match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
             0 => db.execute_batch(&format!("BEGIN;{SCHEMA}COMMIT;"))?,
-            old @ (1 | 2) => upgrade(&db, old)?,
-            3 => (),
+            old @ (1..=3) => upgrade(&db, old)?,
+            4 => (),
             _ => return Err("tyrant.db was written by a newer version of Tyrant".into()),
         }
         Ok(Self {
@@ -2093,7 +2107,19 @@ impl Store {
         plan: bool,
         tasks: &[NewTask],
     ) -> Result<String> {
-        self.create_with(g, isolate, plan, tasks, None)
+        self.create_with(&self.housed(g), isolate, plan, tasks, None)
+    }
+    /// `g`, which leads to a paused vision if the test names none. Aims alone make a vision.
+    #[cfg(test)]
+    fn housed(&self, g: &Goal) -> Goal {
+        let mut g = g.clone();
+        if g.vision.is_empty() {
+            let sql = "INSERT OR IGNORE INTO goals(id,title,brief,cwd,state,write,max_agents,review,runners,created)
+                VALUES('home','Home','','/work','paused',0,1,0,'[]',0)";
+            self.db.lock().unwrap().execute(sql, []).unwrap();
+            g.vision = "home".into()
+        }
+        g
     }
     /// Tasks get their own worktrees where that is possible, unless `isolate` says otherwise. `each`
     /// comes instead of a plan and tasks.
@@ -2107,6 +2133,11 @@ impl Store {
     ) -> Result<String> {
         if each.is_some() && (plan || !tasks.is_empty()) {
             return Err("A task for each item needs no plan and no other tasks".into());
+        }
+        let works = g.write || plan || !tasks.is_empty() || each.is_some();
+        let aims = g.watch.as_ref().is_some_and(|w| !w.aims.is_empty());
+        if g.vision.is_empty() && (works || g.suggested || !aims) {
+            return Err(HOMELESS.into());
         }
         let id = random_id()?[..8].to_owned();
         let place = tree::probe(Path::new(&g.cwd));
@@ -2204,10 +2235,15 @@ impl Store {
                 let mut new = goal(tx, id)?;
                 new.vision = e.vision.clone().unwrap_or(new.vision);
                 new.labels = e.labels.as_deref().map_or(new.labels, labels);
-                visions::check(tx, &new)?;
+                if new.vision != old.vision {
+                    if old.vision.is_empty() {
+                        return Err("A vision cannot be part of another one".into());
+                    }
+                    visions::check(tx, &new.vision)?
+                }
                 let sql = "UPDATE goals SET vision=?,labels=? WHERE id=?";
                 tx.execute(sql, params![new.vision, json!(new.labels).to_string(), id])?;
-                if new.vision != old.vision && !new.vision.is_empty() {
+                if new.vision != old.vision {
                     watch::again(tx, &new.vision, 0, true)?;
                 }
             }
@@ -2271,9 +2307,7 @@ impl Store {
                 let p = place.unwrap_or_default();
                 let sql = "UPDATE goals SET base=?,base_commit=?,folder=? WHERE id=?";
                 tx.execute(sql, params![p.branch, p.commit, p.folder, id])?;
-                if !old.vision.is_empty() {
-                    watch::again(tx, &old.vision, 0, true)?;
-                }
+                watch::again(tx, &old.vision, 0, true)?;
             }
             put_state(tx, id, state)?;
             if state != "done" {
@@ -2294,10 +2328,8 @@ impl Store {
             if !g.suggested {
                 return Err("Only a suggested goal can be discarded.".into());
             }
-            if !g.vision.is_empty() {
-                let sql = "INSERT INTO discarded VALUES(?,?)";
-                tx.execute(sql, [&g.vision, &g.title])?;
-            }
+            let sql = "INSERT INTO discarded VALUES(?,?)";
+            tx.execute(sql, [&g.vision, &g.title])?;
             for table in [
                 "tasks", "notes", "events", "answers", "away", "homes", "shares", "watches",
             ] {
@@ -3024,7 +3056,7 @@ impl Store {
                 if !done.is_empty() && matches!(t.kind.as_str(), "work" | "plan") {
                     done += "\n\nTyrant tests this itself once all tasks are over. Do not add tasks that only check it."
                 }
-                let name = if g.kind == VISION {
+                let name = if g.vision.is_empty() {
                     "The vision is reached when"
                 } else {
                     "The goal is done when"
@@ -3487,7 +3519,11 @@ impl Store {
             let rests = g["state"] == "paused" || waits;
             (g["state"] == "done", g["needs"] == 0, rests)
         });
-        let (mut inbox, behind) = cards(&db, &goals)?;
+        let (inbox, mut behind) = cards(&db, &goals)?;
+        // What agents suggest is listed with its vision. It can wait, and nothing waits for it.
+        let (suggested, mut inbox): (Vec<_>, Vec<_>) =
+            inbox.into_iter().partition(|i| i["kind"] == "goal");
+        behind -= suggested.len();
         let total = inbox.len();
         inbox.truncate(INBOX_SIZE);
         let sum =
@@ -3495,7 +3531,7 @@ impl Store {
         let running = sum(&|g| &g["counts"]["running"]);
         let revision: i64 =
             db.query_row("SELECT coalesce(max(id),0) FROM events", [], |r| r.get(0))?;
-        let mut out = json!({"goals":goals,"inbox":inbox,"inboxTotal":total,"inboxTasks":behind,"running":running,
+        let mut out = json!({"goals":goals,"inbox":inbox,"suggested":suggested,"inboxTotal":total,"inboxTasks":behind,"running":running,
             "capacity":capacity,"revision":revision,"accounts":accounts(&db, &limits)?,"signed":signed,
             "reserve":self.reserve,"trouble":self.trouble.lock().unwrap().0,
             "machines":limits.machines.iter().map(|m| m.json(limits.now)).collect::<Vec<_>>()});
@@ -3784,17 +3820,36 @@ fn create(
     tx.execute(
         "INSERT INTO goals(id,title,brief,cwd,state,write,max_agents,review,runners,created,
          isolate,\"check\",commands,base,base_commit,folder,mode,budget,author,
-         trust,kind,vision,labels)
-         VALUES(?1,?2,?3,?4,?18,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?19,?20,?21,?22,?23)",
-        params![id, g.title, g.brief, g.cwd, g.write, g.max_agents, g.review, json!(g.runners).to_string(), at,
-            isolate, g.check, json!(g.commands).to_string(), place.branch, place.commit, place.folder,
-            g.mode.name(), g.budget, state, g.by,
-            trust(g.trust, g.trust_asked), g.kind, g.vision, json!(g.labels).to_string()],
+         trust,vision,labels)
+         VALUES(?1,?2,?3,?4,?18,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?19,?20,?21,?22)",
+        params![
+            id,
+            g.title,
+            g.brief,
+            g.cwd,
+            g.write,
+            g.max_agents,
+            g.review,
+            json!(g.runners).to_string(),
+            at,
+            isolate,
+            g.check,
+            json!(g.commands).to_string(),
+            place.branch,
+            place.commit,
+            place.folder,
+            g.mode.name(),
+            g.budget,
+            state,
+            g.by,
+            trust(g.trust, g.trust_asked),
+            g.vision,
+            json!(g.labels).to_string()
+        ],
     )?;
     event(tx, id, 0, "goal.created", &g.title)?;
-    visions::check(tx, g)?;
-    if g.kind == VISION && g.watch.is_none() {
-        return Err("A vision needs a definition of done".into());
+    if !g.vision.is_empty() {
+        visions::check(tx, &g.vision)?
     }
     watch::set(tx, id, g.watch.as_ref())?;
     if !g.vision.is_empty() && !g.suggested {
@@ -5685,7 +5740,12 @@ mod tests {
                 &g["watch"]["aims"][0]["text"],
                 &g["vision"]
             ),
-            (&json!("Old"), &json!(9), &json!("It works"), &json!("v"))
+            (
+                &json!("Old"),
+                &json!(9),
+                &json!("It works"),
+                &json!("e0e0e0e0")
+            )
         );
         let machines = v["machines"].as_array().unwrap().iter();
         assert_eq!(
@@ -5776,11 +5836,11 @@ mod tests {
         let db = s.db.lock().unwrap();
         let list = |sql: &str| -> Vec<String> { collect(&db, sql, [], |r| r.get(0)).unwrap() };
         assert_eq!(
-            list("SELECT mode||' '||trust||' '||discard FROM goals ORDER BY id"),
+            list("SELECT mode||' '||trust||' '||discard FROM goals WHERE vision!='' ORDER BY id"),
             ["decide no 0", "start yes 0", "ask asked 0", "ask no 1"]
         );
         assert_eq!(list("SELECT state FROM drafts"), ["made", "over", "over"]);
-        assert_eq!(list("SELECT state FROM watches"), ["doubt"]);
+        assert_eq!(list("SELECT state FROM watches WHERE goal='g1'"), ["doubt"]);
         assert_eq!(list("SELECT reason FROM accounts"), [""]);
         drop(db);
         // Nothing else can be written.
@@ -5797,7 +5857,9 @@ mod tests {
             "goals SET isolate=1 WHERE id='g1'",
             "goals SET merged='c' WHERE id='g1'",
             "goals SET mode='run' WHERE id='g1'",
-            "goals SET kind='vision',vision='g2' WHERE id='g1'",
+            "goals SET vision='g1' WHERE id='g1'",
+            "goals SET vision='' WHERE id='g3'",
+            "goals SET write=1 WHERE vision=''",
             "watches SET aims='[]'",
             "drafts SET how='' WHERE state='made'",
             "accounts SET absent=1",
@@ -5806,6 +5868,43 @@ mod tests {
             let error = error.expect_err(bad).to_string();
             assert!(error.contains("CHECK"), "{bad}: {error}")
         }
+    }
+    #[test]
+    fn a_database_of_version_3_gives_every_goal_a_vision() {
+        let open = |goals: &[(&str, &str, &str, &str)]| {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(include_str!("goals/v3.sql")).unwrap();
+            for (i, (id, kind, vision, state)) in goals.iter().enumerate() {
+                let sql = "INSERT INTO goals(id,kind,vision,title,brief,cwd,state,created,runners,max_agents,write,review,trust)
+                    VALUES(?1,?2,?3,?1,'','/'||?1,?4,?5,'[]',3,0,0,iif(?4='suggested','asked','yes'))";
+                db.execute(sql, params![id, kind, vision, state, i as i64])
+                    .unwrap();
+            }
+            let s = Store::init(db, "/trees".into(), 10).unwrap();
+            let sql = "SELECT id||' '||vision||' '||state||' '||cwd||' '||trust FROM goals ORDER BY created,id";
+            let all: Vec<String> = collect(&s.db.lock().unwrap(), sql, [], |r| r.get(0)).unwrap();
+            (s, all)
+        };
+        let (s, all) = open(&[
+            ("v", "vision", "", "active"),
+            ("a", "", "v", "active"),
+            ("b", "", "", "suggested"),
+            ("c", "", "", "done"),
+        ]);
+        let expected = [
+            "v  active /v yes",
+            "a v active /a yes",
+            "b e0e0e0e0 suggested /b asked",
+            "c e0e0e0e0 done /c yes",
+            "e0e0e0e0  active /c no",
+        ];
+        assert_eq!(all, expected);
+        // It is a vision like any other, and what it waits for is the human.
+        s.set_state("b", "active", false).unwrap();
+        let v = s.detail("e0e0e0e0").unwrap()["goal"].clone();
+        assert_eq!(v["watch"]["aims"][0]["taste"], true);
+        assert_eq!(open(&[("c", "", "", "done")]).1[1], "e0e0e0e0  done /c no");
+        assert_eq!(open(&[("v", "vision", "", "paused")]).1.len(), 1);
     }
     #[test]
     fn a_database_from_before_version_1_was_complete_is_left_alone() {
@@ -5822,8 +5921,7 @@ mod tests {
     /// A goal that is isolated, without a repository behind it.
     fn apart(review: bool) -> (Store, String) {
         let (s, id) = setup(review, false, &[new("a", &[])]);
-        let sql =
-            "UPDATE goals SET isolate=1,base_commit='c0',write=1,folder='app',\"check\"='make'";
+        let sql = "UPDATE goals SET isolate=1,base_commit='c0',write=1,folder='app',\"check\"='make' WHERE vision!=''";
         s.write(|tx| Ok(tx.execute(sql, [])?)).unwrap();
         (s, id)
     }
@@ -5969,12 +6067,12 @@ mod tests {
         s.set_state(&own, "done", false).unwrap();
         let after = s.overview(8, None).unwrap();
         assert_eq!(after["accounts"], json!([]));
-        let card = &v["inbox"][0];
+        let card = &v["suggested"][0];
+        assert_eq!((&v["inboxTotal"], &v["inboxTasks"]), (&json!(0), &json!(0)));
         assert_eq!(
-            (v["inboxTotal"].as_i64(), &card["kind"]),
-            (Some(1), &json!("goal"))
+            (&card["title"], &card["visionTitle"]),
+            (&json!("An agent suggests a goal"), &json!("Home"))
         );
-        assert_eq!(card["title"], "An agent suggests a goal");
         assert_eq!(card["text"].as_str().unwrap().chars().count(), 601);
         assert_eq!(
             [&card["count"], &card["plan"], &card["write"], &card["by"]],
@@ -5998,7 +6096,7 @@ mod tests {
         }
         s.set_state(&id, "active", false).unwrap();
         assert_eq!(begin(&s, &id).n, 1);
-        assert_eq!(s.overview(8, None).unwrap()["inboxTotal"], 0);
+        assert_eq!(s.overview(8, None).unwrap()["suggested"], json!([]));
     }
     #[test]
     fn only_a_suggested_goal_can_be_discarded() {
@@ -6056,7 +6154,7 @@ mod tests {
         let id = make(true);
         assert_eq!(trust(&id), false);
         let v = s.overview(8, None).unwrap();
-        assert_eq!(v["inbox"][0]["trustAsked"], true);
+        assert_eq!(v["suggested"][0]["trustAsked"], true);
         s.set_state(&id, "active", false).unwrap();
         let spec = begin(&s, &id).spec;
         assert_eq!((&spec["trust"], &spec["hours"]), (&json!(false), &json!(6)));
@@ -6235,7 +6333,7 @@ mod tests {
             .iter()
             .map(|g| g["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, [&needs, &last, &first, &paused]);
+        assert_eq!(ids, [&needs, &last, &first, &paused, "home"]);
     }
 
     fn meet(s: &Store, all: &[(&str, i64)]) {
@@ -6266,7 +6364,7 @@ mod tests {
         let tasks: Vec<_> = (0..tasks).map(|i| new(&format!("t{i}"), &[])).collect();
         let (s, id) = setup(false, false, &tasks);
         let sql = "UPDATE goals SET isolate=?1,write=?1,folder='app',base_commit='c0',runners=?2,
-            max_agents=9";
+            max_agents=9 WHERE vision!=''";
         s.write(|tx| Ok(tx.execute(sql, params![isolate, json!(runners).to_string()])?))
             .unwrap();
         (s, id)
@@ -6495,8 +6593,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s.update(&id, &edit).unwrap_err().to_string(), NO_REPOSITORY);
-        s.write(|tx| Ok(tx.execute("UPDATE goals SET base_commit='c0',write=1", [])?))
-            .unwrap();
+        s.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE goals SET base_commit='c0',write=1 WHERE vision!=''",
+                [],
+            )?)
+        })
+        .unwrap();
         assert_eq!(s.update(&id, &edit).unwrap_err().to_string(), NO_COPIES);
         let g = Goal {
             runners: all.to_vec(),
@@ -6664,7 +6767,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            3
+            4
         );
     }
     #[test]
@@ -6803,13 +6906,8 @@ mod tests {
     fn a_suggested_trial_waits_for_the_human() {
         let (s, id) = many(10, None, |g| g.suggested = true);
         assert!(s.start(&id).unwrap().is_none() && tried(&s).is_empty());
-        assert_eq!(
-            s.overview(8, None).unwrap()["inbox"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
+        let v = s.overview(8, None).unwrap();
+        assert_eq!(v["suggested"].as_array().unwrap().len(), 1);
         s.set_state(&id, "active", false).unwrap();
         finish_all(&s, &id);
         assert_eq!(tried(&s)[0]["count"], 7);
@@ -6999,7 +7097,8 @@ mod tests {
         begin(&s, &id);
         end(&s, &id, 1, json!({"status":"done","notes":["Rules: none"]}));
         let p = begin(&s, &id).spec["prompt"].as_str().unwrap().to_owned();
-        assert!(p.contains("\n## Rules from the human\n\n- Use tabs\n\n## Shared notes\n"));
+        assert!(p.contains("\n## Rules from the human\n\n- Use tabs\n\n## "));
+        assert!(p.find("## Rules") < p.find("## Shared notes"));
         assert!(
             p.contains("\n- Follow the rules from the human. If one") && !p.contains("Not here")
         );

@@ -5,6 +5,8 @@ use super::*;
 /// How many suggestions of one vision may wait.
 const OPEN: i64 = 8;
 const LABELS: usize = 8;
+/// Between the brief of a suggestion and the reason for it.
+pub(super) const WHY: &str = "\n\nWhy: ";
 /// A goal that an agent found.
 #[derive(Clone, Debug, Default)]
 pub struct Found {
@@ -33,7 +35,7 @@ pub(super) fn parse(v: &Value) -> Vec<Found> {
         let aims = done.as_array().map_or(&single[..], |all| all);
         let why = st(&v["why"], 600);
         if !why.is_empty() {
-            brief = format!("{brief}\n\nWhy: {why}").trim().into()
+            brief = format!("{brief}{WHY}{why}").trim().into()
         }
         let found = Found {
             title: line(&st(&v["title"], 160)),
@@ -58,16 +60,13 @@ pub fn labels(all: &[String]) -> Vec<String> {
         .take(LABELS)
         .collect()
 }
-/// The vision that a goal names has to be one, and has none itself.
-pub(super) fn check(c: &Connection, g: &Goal) -> Result<()> {
-    if g.vision.is_empty() {
-        return Ok(());
+/// What a goal leads to has to be a vision, and not another goal.
+pub(super) fn check(c: &Connection, vision: &str) -> Result<()> {
+    if vision.is_empty() {
+        return Err(HOMELESS.into());
     }
-    if g.kind == VISION {
-        return Err("A vision cannot be part of another one".into());
-    }
-    match goal(c, &g.vision) {
-        Ok(v) if v.kind == VISION => Ok(()),
+    match goal(c, vision) {
+        Ok(v) if v.vision.is_empty() => Ok(()),
         _ => Err("Unknown vision".into()),
     }
 }
@@ -75,8 +74,9 @@ pub(super) fn check(c: &Connection, g: &Goal) -> Result<()> {
 /// are new.
 pub(super) fn suggest(tx: &Transaction, from: &str, all: &[Found], n: i64) -> Result<usize> {
     let g = goal(tx, from)?;
-    let vision = if g.kind == VISION { from } else { &g.vision };
-    if vision.is_empty() || all.is_empty() {
+    let own = g.vision.is_empty();
+    let vision = if own { from } else { &g.vision };
+    if all.is_empty() {
         return Ok(0);
     }
     let v = goal(tx, vision)?;
@@ -90,7 +90,7 @@ pub(super) fn suggest(tx: &Transaction, from: &str, all: &[Found], n: i64) -> Re
         if tx.query_row(sql, row, |r| r.get(0))? {
             continue;
         }
-        let by = if g.kind == VISION {
+        let by = if own {
             "the vision".into()
         } else {
             format!("task {n} of “{}”", clip(&line(&g.title), 60))
@@ -183,12 +183,11 @@ mod tests {
     fn setup() -> (Store, String) {
         let s = Store::init(Connection::open_in_memory().unwrap(), "/trees".into(), 10).unwrap();
         let v = Goal {
-            kind: VISION.into(),
             brief: "People trust it.".into(),
             watch: words("Ten people use it every week."),
             ..goal("A tool people love")
         };
-        let id = s.create(&v, None, false, &[]).unwrap();
+        let id = s.create_with(&v, None, false, &[], None).unwrap();
         (s, id)
     }
     /// The test of a goal is due, and an agent gets it.
@@ -217,8 +216,9 @@ mod tests {
         s.overview(8, None).unwrap()
     }
     fn cards(s: &Store, kind: &str) -> Vec<Value> {
-        let all = overview(s)["inbox"].clone();
-        let all = all.as_array().unwrap().iter();
+        let v = overview(s);
+        let all = [&v["inbox"], &v["suggested"]];
+        let all = all.iter().flat_map(|l| l.as_array().unwrap());
         all.filter(|i| i["kind"] == kind).cloned().collect()
     }
 
@@ -348,26 +348,36 @@ mod tests {
     #[test]
     fn visions_have_rules() {
         let (s, v) = setup();
-        let bad = |g: Goal| s.create(&g, None, false, &[]).is_err();
-        assert!(bad(Goal {
-            kind: VISION.into(),
-            ..goal("No definition")
-        }));
-        assert!(bad(Goal {
-            kind: VISION.into(),
-            vision: v.clone(),
+        let add = |g: &Goal, tasks: &[NewTask]| s.create_with(g, None, false, tasks, None);
+        // Nothing but a definition of done makes a vision, and only the human has any.
+        let one = Goal {
             watch: words("x"),
-            ..goal("Inside")
-        }));
-        assert!(bad(Goal {
-            vision: "none".into(),
-            ..goal("Lost")
-        }));
-        let g = s.create(&goal("Alone"), None, false, &[]).unwrap();
-        assert!(bad(Goal {
+            ..goal("One more")
+        };
+        let task = NewTask {
+            title: "t".into(),
+            ..Default::default()
+        };
+        assert!(add(&goal("No definition"), &[]).is_err() && add(&one, &[task]).is_err());
+        for change in [
+            |g: &mut Goal| g.suggested = true,
+            |g: &mut Goal| g.write = true,
+        ] {
+            let mut g = one.clone();
+            change(&mut g);
+            assert_eq!(add(&g, &[]).unwrap_err().to_string(), HOMELESS)
+        }
+        let second = add(&one, &[]).unwrap();
+        let mut g = goal("A goal");
+        g.vision = "none".into();
+        assert!(add(&g, &[]).is_err());
+        g.vision = second;
+        let g = add(&g, &[]).unwrap();
+        let below = Goal {
             vision: g.clone(),
             ..goal("Below a goal")
-        }));
+        };
+        assert!(add(&below, &[]).is_err());
         let edit = |vision: &str| Edit {
             vision: Some(vision.into()),
             labels: Some(vec!["a,b".into(), " A B ".into()]),
@@ -379,8 +389,9 @@ mod tests {
             (&now["vision"], &now["labels"]),
             (&json!(v), &json!(["a b"]))
         );
-        assert!(s.update(&v, &edit(&v)).is_err());
-        s.update(&g, &edit("")).unwrap();
+        for (id, to) in [(&v, &g), (&v, &v), (&g, &g), (&g, &String::new())] {
+            assert!(s.update(id, &edit(to)).is_err(), "{id} to {to}")
+        }
         assert!(
             s.update(
                 &v,

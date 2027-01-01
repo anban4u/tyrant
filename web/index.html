@@ -40,8 +40,8 @@
         <details class="menu" id="newMenu" hidden>
           <summary class="primary">New</summary>
           <div class="menuBody">
-            <button id="newGoal">Goal <small>Something to get done</small></button>
-            <button id="newVision">Vision <small>Where many goals lead</small></button>
+            <button id="newVision">Vision <small>What should be true in the end</small></button>
+            <button id="newGoal">Goal <small>A step towards a vision</small></button>
             <button id="new">Session <small>Talk to one agent</small></button>
           </div>
         </details>
@@ -51,59 +51,59 @@
       <div id="digest" role="status" hidden></div>
       <p class="error" id="trouble" role="alert"></p>
       <div class="columns">
-        <section id="needs" aria-labelledby="needsTitle">
-          <div class="columnHead">
-            <h1 id="needsTitle">Needs you</h1>
-            <span id="needsCount"></span>
-          </div>
-          <div id="inbox"></div>
-          <div id="inboxNote"></div>
-        </section>
         <section id="goals" aria-labelledby="goalsTitle">
+          <button id="needsJump" hidden></button>
           <div class="columnHead">
-            <h2 id="goalsTitle">Goals</h2>
+            <h1 id="goalsTitle">Visions</h1>
+            <button id="addVision">New vision</button>
           </div>
           <div id="goalFind" class="find" hidden>
             <input
               id="goalFilter"
               type="search"
               aria-label="Find a goal"
-              placeholder="Find a goal or a label"
+              placeholder="Find a vision, a goal or a label"
               autocomplete="off"
             />
             <small id="goalShown" role="status"></small>
           </div>
           <div id="goalRows"></div>
-          <button id="moreGoals" class="bare" hidden></button>
           <div id="noGoals" hidden>
-            <strong>No goals yet</strong>
+            <strong>Start with a vision</strong>
             <ol>
-              <li>Say what is true once it is done. An agent splits it into tasks, or you list them.</li>
-              <li>Agents work side by side. Only their questions and results reach you.</li>
-              <li>Your own branch changes only when you press Merge.</li>
+              <li>Say what should be true in the end, like “Anyone can install it in a minute”.</li>
+              <li>Agents suggest goals that lead there. You start the good ones and add your own.</li>
+              <li>Only questions and results reach you. Your own branch changes when you press Merge.</li>
             </ol>
             <div class="row" id="firstSteps">
-              <button class="primary" id="firstGoal">New goal</button>
+              <button class="primary" id="firstVision">New vision</button>
               <button id="tryExample">Try an example</button>
             </div>
           </div>
           <button id="doneToggle" class="bare" aria-expanded="false" aria-controls="doneRows" hidden></button>
           <div id="doneRows" hidden></div>
         </section>
+        <section id="needs" aria-labelledby="needsTitle">
+          <div class="columnHead">
+            <h2 id="needsTitle">Needs you</h2>
+            <span id="needsCount"></span>
+          </div>
+          <div id="inbox"></div>
+          <div id="inboxNote"></div>
+        </section>
       </div>
     </section>
     <section id="goalView" role="main" aria-label="Goal" tabindex="-1" hidden>
       <div id="goalGone" hidden>
         <strong>This goal no longer exists.</strong>
-        <a href="#/command">Back to all goals</a>
+        <a href="#/command">Back to your visions</a>
       </div>
       <div id="goalBody" hidden>
         <div id="goalHead"></div>
         <section id="leading" aria-labelledby="leadingTitle" hidden>
           <div class="columnHead">
-            <h2 id="leadingTitle">Goals that lead there</h2>
-            <button id="lookGoals" class="quiet" data-do="look">Look for more</button>
-            <button id="addGoal">Add goal</button>
+            <h2 id="leadingTitle">Goals</h2>
+            <button id="addGoal" class="primary">Add a goal</button>
           </div>
           <div id="leadingRows"></div>
         </section>
@@ -242,7 +242,8 @@
     <dialog id="goalDialog" aria-labelledby="goalDialogTitle">
       <form id="goalForm">
         <h1 id="goalDialogTitle">New goal</h1>
-        <label><span id="nameLabel"></span><input id="goalName" required maxlength="160" /></label>
+        <label class="goalOnly">Vision it leads to<select id="goalVision" required></select></label>
+        <label><span id="nameLabel"></span><input id="goalName" required maxlength="160" autofocus /></label>
         <label
           ><span id="briefLabel"></span><textarea
             id="goalBrief"
@@ -278,8 +279,7 @@
               <path d="M3.5 2l3 3-3 3" />
             </svg>
           </summary>
-        <div id="visionField" class="goalOnly">
-          <label>Leads to the vision<select id="goalVision"></select></label>
+        <div class="goalOnly">
           <label
             >Labels<input
               id="goalLabels"

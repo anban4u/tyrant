@@ -5,11 +5,10 @@
 
 -- GOALS AND TASKS
 
--- A goal, or a vision that goals lead to.
+-- A goal, or a vision that goals lead to: the only ones without a vision are visions.
 CREATE TABLE goals(
  id TEXT PRIMARY KEY,
- kind TEXT NOT NULL DEFAULT '',             -- 'vision', or '' for a goal
- vision TEXT NOT NULL DEFAULT '',           -- the vision it belongs to
+ vision TEXT NOT NULL DEFAULT '',           -- the vision it leads to, or '' for a vision
  labels TEXT NOT NULL DEFAULT '[]',
  title TEXT NOT NULL,
  brief TEXT NOT NULL,
@@ -44,7 +43,8 @@ CREATE TABLE goals(
  -- For the page.
  each_task TEXT NOT NULL DEFAULT '',        -- the instruction for every `item`
  seen_assumptions INTEGER NOT NULL DEFAULT 0, -- when the human last read them
- CHECK(kind='' OR kind='vision' AND vision=''), -- a vision is part of none
+ CHECK(vision!='' OR state!='suggested' AND NOT write), -- only the human has visions, and goals do the work
+ CHECK(vision!=id),
  CHECK(trust!='asked' OR state='suggested'),
  CHECK(NOT discard OR state='done'),
  CHECK(NOT isolate OR base_commit!=''),
@@ -270,4 +270,4 @@ CREATE TABLE managed(
  error TEXT NOT NULL,
  PRIMARY KEY(agent,native));
 
-PRAGMA user_version=3;
+PRAGMA user_version=4;

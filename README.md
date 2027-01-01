@@ -12,15 +12,16 @@ machine in one place.
 
 One Rust binary, one page in your browser. No account, no server, no telemetry.
 
-![The Command page: decisions on the left, visions and goals on the right (test data)](docs/command.png)
+![The Command page: visions with their goals and what agents suggest, and what needs you (test data)](docs/command.png)
 
 ## The idea
 
 ![A vision finds goals, a goal starts tasks, and what is not met yet starts more of them](docs/idea.svg)
 
-- A **goal** is one outcome. Agents work on its **tasks**, many at a time.
-- A **vision** is where you want to get. Agents find the goals that lead there, and you
-  decide which ones start. You can begin with a single goal and no vision.
+- A **vision** is where you want to get. Everything starts with one.
+- A **goal** is a step towards it. Agents suggest goals and you decide which ones start,
+  or you add your own. Every goal belongs to one vision.
+- Agents work on the **tasks** of a goal, many at a time.
 - Both are done when their **aims** are met. That is the only thing Tyrant chases.
 
 ## Quick start
@@ -37,13 +38,18 @@ cargo build --release
 Open `http://127.0.0.1:4317/`. Ctrl-C stops Tyrant; closing the tab stops nothing. For
 `tyrant` on your `PATH`, run `cargo install --path .`.
 
-## Your first goal
+## Your first vision
 
-1. Press **New goal** and give it a title, such as "A stranger can set this up".
-2. Under **Done when**, add an aim or two.
-3. Pick the folder, which is best a Git repository, and allow edits if agents should
-   change files.
-4. Press **Create goal**. An agent plans the tasks, and you approve them.
+1. Press **New vision** and say what you want to be true, such as "A tool that strangers
+   love". Add an aim or two, and pick the folder, which is best a Git repository.
+2. An agent compares the aims with what is there and suggests goals. They appear in the
+   vision: read one, then press **Start** or discard it.
+3. Press **Add a goal** for what you already know. An agent plans its tasks, and you
+   approve them. Allow edits if agents should change files.
+
+When its goals are reached, an agent looks again, until the vision is.
+
+![A vision: its aims, its goals grouped by label, and what agents suggest (test data)](docs/vision.png)
 
 Each task works in its own copy of the repository. Your branch changes only when you
 press **Merge**.
@@ -65,18 +71,10 @@ they ask you.
 Some things should stay true. Choose **Test it again every …**, and Tyrant keeps an eye
 on them and starts work only when they break.
 
-## Let a vision find the goals
-
-Press **New**, then **Vision**, say why it matters and add its aims. An agent compares them with
-what is there and suggests goals, each with aims of its own. No goal starts until you
-press **Start**. When those goals are reached, it looks again, until the vision is.
-
-![A vision: its aims, and the goals that lead there, grouped by label (test data)](docs/vision.png)
-
 ## What reaches you
 
 Everything that needs you is in **Needs you**, one decision open at a time, and the rest
-stays out of your way.
+stays out of your way. What agents suggest waits in its vision instead: it is never urgent.
 
 - **One card per matter.** If 40 agents ask the same question, you answer once, and
   that answer can become a standing rule.

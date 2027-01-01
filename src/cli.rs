@@ -21,6 +21,7 @@ use std::{
 const HELP: &str = "Tyrant goals · work for many agents, from a terminal
 
   tyrant goal new TITLE [options]  Create a goal. From an agent it is a suggestion that waits for you
+                                   in its vision
   tyrant goal list [--all] [--vision ID] [--label TEXT]
                                    Open goals. --all adds those that are done
   tyrant goal show ID              State, tasks, what needs you and the latest notes
@@ -28,7 +29,7 @@ const HELP: &str = "Tyrant goals · work for many agents, from a terminal
   tyrant goal add ID TITLE [--brief TEXT|-] [--after N,...] [--as NAME]
                                    One more task, once the tasks N are done. From an agent it is a proposal
   tyrant goal agents               The library: agents you saved, for --as
-  tyrant goal inbox                Everything that waits for you
+  tyrant goal inbox                Everything that waits for you, and what agents suggest
   tyrant goal wait ID [--timeout SECONDS]
                                    Exits with 0 finished, 2 needs you, 3 timeout, 1 error
   tyrant goal diff ID [N]          What the goal or one of its tasks changed
@@ -45,14 +46,15 @@ Only you, not agents. Without a terminal they need --yes:
   tyrant goal resume ID            Go on, or start a goal that an agent suggested
   tyrant goal done ID [--discard]  Put the goal away. --discard deletes work that did not land
   tyrant goal vision TITLE --aim TEXT [options]
-                                   What goals lead to. Agents find them, and you decide which start
+                                   What goals lead to, and the first thing to create: every goal has
+                                   one. Agents find goals for it, and you decide which start
   tyrant goal aims ID [--aim TEXT] [--test CMD] [--taste TEXT] [--every TIME|never]
                                    Say anew what done means, see below. --now tests it at once
   tyrant goal confirm ID           The aims that only you can judge are met
   tyrant goal confirm ID --missing [N:]TEXT
                                    Aim N is not met yet. Agents get to work on what you say is missing
   tyrant goal label ID [TEXT...]   Replace its labels
-  tyrant goal move ID [VISION]     Make it part of a vision, or of none
+  tyrant goal move ID VISION       Make it lead to another vision
   tyrant goal merge ID             Merge the work into your branch. --yes skips the question
   tyrant goal share ID EMAIL [--notes] [--changes]
                                    Let someone in your Tailscale network read the goal, its tasks and
@@ -72,7 +74,7 @@ Options of new:
   --every TIME        Keep the goal alive: test it again and again, for example every 15m, 6h or 1d.
                       Without --task or --plan, work starts only once an aim is not met
   --repeat TEXT       Instead of aims: an agent does this every time. Default every 1d
-  --vision ID         The vision that it leads to
+  --vision ID         The vision that it leads to. Needed once you have more than one
   --label TEXT        Groups goals. Repeatable
   --cwd DIR           Where the work is. Defaults to the current directory
   --task TEXT         A task: its first line is the title. Repeatable. Without any, a plan is made
@@ -119,11 +121,11 @@ For one instruction and many items: --each \"Fix {item}\" --files 'src/**/*.py' 
 Leave out --task to have an agent plan the work. --brief - reads a long brief from stdin.
 --edit lets agents change files. The command prints the ID of the goal.
 Always say what done means: --test CMD if a command can tell, --aim TEXT if an agent can, and
---taste TEXT if only the human can. If `tyrant goal list` shows a vision that it serves, add --vision ID.
+--taste TEXT if only the human can. Every goal leads to a vision of the human: `tyrant goal list` shows them, and --vision ID names it.
 If `tyrant goal agents` lists one that suits the work, name it with --as.
 
-A suggested goal waits for the human, who starts it in Tyrant's inbox. Tell them so, and do not do
-the same work meanwhile. Then:
+A suggested goal waits for the human, who starts it in its vision. Tell them so, and do not do the
+same work meanwhile. Then:
 
     tyrant goal wait ID --timeout 600   # 0: finished, 2: the human is needed, 3: not finished yet
     tyrant goal show ID                 # state, tasks and notes
@@ -137,6 +139,7 @@ const HUMAN: &str = "Only the human can do this. It is waiting in Tyrant's inbox
 const RULES: &str = "Only the human can change the rules.";
 const ALIVE: &str = "Only the human can keep a goal alive. Suggest it to them.";
 const OWN: &str = "Only the human has visions. Suggest goals for one with --vision ID.";
+const FIRST: &str = "Every goal leads to a vision, and there is none yet. Create one first: tyrant goal vision TITLE --aim TEXT";
 const SHARING: &str = "Only the human can share a goal.";
 const TERMINAL: &str = "Run this in a terminal, or add --yes.";
 const WORKER: &str = "Put more work under \"tasks\" in your report instead.";
@@ -371,7 +374,7 @@ const KINDS: [Kind; 28] = [
         ..kind("confirm", "ID [--missing [N:]TEXT]", 1, 1)
     },
     kind("label", "ID [TEXT...]", 1, 9),
-    kind("move", "ID [VISION]", 1, 2),
+    kind("move", "ID VISION", 2, 2),
     Kind {
         flags: &["notes", "changes"],
         ..kind("share", "ID EMAIL [--notes] [--changes]", 2, 2)
@@ -772,7 +775,7 @@ fn new_goal(
         "commands":a.all("allow"),"mode":mode,
         "budget":a.count("limit")?.unwrap_or(200),"plan":plan,
         "trust":a.has("trust-project"),"watch":watch,
-        "kind":if vision { "vision" } else { "" },"vision":a.get("vision").unwrap_or(""),
+        "vision":a.get("vision").unwrap_or(""),
         "labels":a.all("label"),"tasks":tasks}),
     )
 }
@@ -1080,6 +1083,24 @@ fn doing(g: &Value) -> String {
     }
     all.join(", ")
 }
+/// The vision that a goal leads to if none is named. With more than one, nothing is guessed.
+fn only(v: &Value) -> Result<String> {
+    let all = list(&v["goals"]).filter(|g| g["vision"] == "" && g["state"] != "done");
+    let all: Vec<_> = all
+        .map(|g| (s(g, "id"), short(&s(g, "title"), 60)))
+        .collect();
+    match &all[..] {
+        [] => Err(FIRST.into()),
+        [(id, _)] => Ok(id.clone()),
+        _ => {
+            let names: Vec<_> = all.iter().map(|(id, t)| format!("\n{id}  {t}")).collect();
+            Err(format!(
+                "Name the vision that it leads to with --vision ID:{}",
+                names.concat()
+            ))
+        }
+    }
+}
 /// Each vision comes before its goals. `vision` and `label` choose some of them.
 fn show_list(v: &Value, all: bool, vision: &str, label: &str, look: Look) -> String {
     let mut rows = vec![];
@@ -1089,7 +1110,7 @@ fn show_list(v: &Value, all: bool, vision: &str, label: &str, look: Look) -> Str
             && (label.is_empty() || labels.any(|l| l.to_lowercase() == label.to_lowercase()))
     };
     let mut row = |g: &Value, below: &str| {
-        let done = match g["kind"] == "vision" {
+        let done = match g["vision"] == "" {
             true => "vision".into(),
             false => format!("{}/{}", int(&g["counts"], "done"), live(g)),
         };
@@ -1101,7 +1122,7 @@ fn show_list(v: &Value, all: bool, vision: &str, label: &str, look: Look) -> Str
         rows.push(vec![s(g, "id"), done, title, doing(g)])
     };
     let goals = || list(&v["goals"]);
-    for top in goals().filter(|g| g["kind"] == "vision") {
+    for top in goals().filter(|g| g["vision"] == "") {
         if !vision.is_empty() && top["id"] != vision {
             continue;
         }
@@ -1112,10 +1133,6 @@ fn show_list(v: &Value, all: bool, vision: &str, label: &str, look: Look) -> Str
             row(top, "");
             below.into_iter().for_each(|g| row(g, "  "))
         }
-    }
-    if vision.is_empty() {
-        let alone = goals().filter(|g| g["kind"] != "vision" && g["vision"] == "");
-        alone.filter(|g| fits(g)).for_each(|g| row(g, ""))
     }
     if rows.is_empty() {
         return "No goals.\n".into();
@@ -1326,7 +1343,8 @@ fn show_task(t: &Value, look: Look) -> String {
 }
 fn show_inbox(v: &Value, look: Look) -> String {
     let mut out = String::new();
-    for i in list(&v["inbox"]) {
+    // What agents suggest can wait, so it comes last.
+    for i in list(&v["inbox"]).chain(list(&v["suggested"])) {
         if !out.is_empty() {
             out.push('\n')
         }
@@ -1368,7 +1386,8 @@ fn show_inbox(v: &Value, look: Look) -> String {
             }
             "goal" => {
                 head("Suggested goal", &place(""));
-                let mut facts = vec![plural(count, "task")];
+                let mut facts = vec![format!("for “{}”", s(i, "visionTitle"))];
+                facts.push(plural(count, "task"));
                 facts.push(match access(i) {
                     "edits files" => "wants to edit files".into(),
                     other => other.into(),
@@ -1752,7 +1771,12 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             if !each.is_null() {
                 data["each"] = each
             }
-            data["vision"] = json!(vision()?);
+            if a.command == "new" {
+                data["vision"] = json!(match a.get("vision") {
+                    Some(id) => server.goal(id)?,
+                    None => only(&server.ask("overview", json!({}))?)?,
+                })
+            }
             if let Some(by) = &agent {
                 if int(&data["watch"], "minutes") > 0 {
                     return Err(ALIVE.into());
@@ -1766,7 +1790,7 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             if !raw || !wait {
                 say(&v, &|| {
                     let more = match agent {
-                        Some(_) => "Suggested. The human starts it in Tyrant's inbox.\n",
+                        Some(_) => "Suggested. The human starts it in its vision.\n",
                         None => "",
                     };
                     format!("{id}  {}\n{more}", url(&id))
@@ -1961,10 +1985,7 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             (v, "Saved.".into())
         }
         "move" => {
-            let to = match a.words.get(1) {
-                Some(id) => server.goal(id)?,
-                None => String::new(),
-            };
+            let to = server.goal(&a.words[1])?;
             (act("update", json!({"vision":to}))?, "Saved.".into())
         }
         "merge" => {
@@ -2310,7 +2331,7 @@ mod tests {
             json!({"title":"Ship","brief":"B","cwd":"/w","write":false,"review":true,"maxAgents":4,
                 "runners":[{"agent":"Codex"},{"agent":"Claude Code","profile":""}],
                 "check":"","commands":[],"mode":"ask","budget":200,
-                "plan":true,"trust":false,"watch":null,"kind":"","vision":"","labels":[],"tasks":[]})
+                "plan":true,"trust":false,"watch":null,"vision":"","labels":[],"tasks":[]})
         );
         let v = make(&[
             "--with",

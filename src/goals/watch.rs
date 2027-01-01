@@ -77,7 +77,7 @@ const MERGED: i64 = 5;
 /// the human wants more of them now.
 const OPEN: &str = "(EXISTS(SELECT 1 FROM tasks WHERE goal=g.id
     AND state IN ('proposed','todo','running','asking','checking','failed'))
-    OR g.kind='vision' AND w.next>=0 AND EXISTS(SELECT 1 FROM goals k LEFT JOIN watches x ON x.goal=k.id
+    OR g.vision='' AND w.next>=0 AND EXISTS(SELECT 1 FROM goals k LEFT JOIN watches x ON x.goal=k.id
      WHERE k.vision=g.id AND k.state!='done' AND coalesce(x.state,'')!='holds'))";
 /// The goals of a vision that are reached.
 const MET: &str = "SELECT count(*) FROM goals k LEFT JOIN watches x ON x.goal=k.id
@@ -197,14 +197,14 @@ pub(super) fn set(tx: &Transaction, id: &str, watch: Option<&Watch>) -> Result<(
         return Ok(());
     }
     let Some(w) = watch else {
-        if g.kind == VISION {
+        if g.vision.is_empty() {
             return Err("A vision needs a definition of done".into());
         }
         tx.execute("DELETE FROM watches WHERE goal=?", [id])?;
         return event(tx, id, 0, "watch.ended", "Done when you say so");
     };
     w.check()?;
-    if g.kind == VISION && w.aims.is_empty() {
+    if g.vision.is_empty() && w.aims.is_empty() {
         return Err("A vision needs a definition of done".into());
     }
     if g.isolate && g.base.is_empty() {
@@ -327,7 +327,11 @@ fn goals(c: &Connection, id: &str) -> Result<String> {
 }
 /// What an agent needs to judge whether a goal or a vision is done.
 fn question(c: &Connection, id: &str, g: &Goal, w: &Watch) -> Result<String> {
-    let kind = if g.kind == VISION { "vision" } else { "goal" };
+    let kind = if g.vision.is_empty() {
+        "vision"
+    } else {
+        "goal"
+    };
     let mut rows = String::new();
     for (i, a) in w.aims.iter().enumerate() {
         if a.command.is_empty() && !a.taste {
@@ -337,10 +341,10 @@ fn question(c: &Connection, id: &str, g: &Goal, w: &Watch) -> Result<String> {
     let mut text = format!(
         "Find out whether this {kind} is done. These are its aims, written or approved by the human:\n\n{rows}\n{JUDGE}"
     );
-    if g.kind == VISION {
+    if g.vision.is_empty() {
         text += &format!("\n\n{}", goals(c, id)?)
     }
-    if g.isolate && g.kind != VISION {
+    if g.isolate && !g.vision.is_empty() {
         text += &format!(
             "\n\nYour folder has the work of its tasks. See it with: git diff {}...HEAD",
             g.base_commit
@@ -412,7 +416,7 @@ pub(super) fn settle(tx: &Transaction, id: &str, found: &Found) -> Result<()> {
             r.get(5)?,
         ))
     })?;
-    let vision = g.kind == VISION;
+    let vision = g.vision.is_empty();
     let at = now();
     let later = if w.minutes > 0 {
         at + w.minutes * 60_000
@@ -709,7 +713,7 @@ impl Store {
     /// others are open.
     pub fn look_now(&self, id: &str) -> Result<()> {
         self.write(|tx| {
-            let vision = goal(tx, id)?.kind == VISION;
+            let vision = goal(tx, id)?.vision.is_empty();
             match again(tx, id, if vision { -1 } else { 0 }, false)? {
                 true => Ok(()),
                 false => Err("This goal is done when you say so".into()),

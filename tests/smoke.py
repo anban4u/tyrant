@@ -363,8 +363,17 @@ def until(test,seconds=30):
         time.sleep(.1)
     raise AssertionError('timed out')
 
+def elsewhere():
+    """A paused vision for the goals of tests that are not about visions."""
+    title='Everything else'
+    found=[g['id'] for g in api('overview')['goals'] if not g['vision'] and g['title']==title]
+    if found:return found[0]
+    v=goal(action='create',title=title,cwd='.',runners=[CODEX,CLAUDE],vision='',watch=dict(aims=[dict(text='It is good',taste=True)]))['id']
+    goal(action='state',id=v,state='paused')
+    return v
 def goal(expected=200,**data):
     data=dict(dict(request=str(uuid.uuid4())),**data)
+    if data['action']=='create' and 'vision' not in data:data['vision']=elsewhere()
     return api('goal-action',expected,**data)
 
 CODEX=dict(agent='Codex',profile='',model='')
@@ -386,7 +395,8 @@ def settle(id_,*want,seconds=30):
     except AssertionError:raise AssertionError((want,api('goal',id=id_)))
 def inbox(id_):
     """The cards about a goal. One that shares its card with other finished goals counts as finished."""
-    all_=api('overview')['inbox']
+    v=api('overview')
+    all_=v['inbox']+v['suggested']
     return [i for i in all_ if i.get('goal')==id_]+[dict(kind='finished') for i in all_ if id_ in i.get('ids',[])]
 
 def git(folder,*args):
@@ -680,12 +690,12 @@ def basics(root,data):
     data.chmod(0o755)
     with served(root,'--max-agents','64'):
         # Validation, and one request ID works once.
-        ok=dict(action='create',title='x',cwd='.',runners=[CODEX])
+        ok=dict(action='create',title='x',cwd='.',runners=[CODEX],vision='',watch=dict(aims=[dict(text='y')]))
         second=until(lambda:api('sessions')['profiles'])[1]
         for bad in [dict(runners=[CLAUDE,dict(CLAUDE,profile=second)]),dict(title=''),dict(title='x'*161),dict(brief='x'*16001),dict(cwd=str(root)),dict(maxAgents=65),dict(runners=[]),dict(runners=[dict(CODEX,profile='p')]),dict(runners=[dict(CLAUDE,profile='/none')]),dict(runners=[dict(CODEX,model='--flag')]),dict(request='')]:
             goal(400,**dict(ok,**bad))
         assert api('goal',400,id='missing')['error']=='Unknown goal'
-        assert api('overview')==dict(goals=[],inbox=[],inboxTotal=0,inboxTasks=0,running=0,capacity=64,revision=0,accounts=[],machines=[],signed=[],reserve=10,trouble='')
+        assert api('overview')==dict(goals=[],inbox=[],suggested=[],inboxTotal=0,inboxTasks=0,running=0,capacity=64,revision=0,accounts=[],machines=[],signed=[],reserve=10,trouble='')
         # Nobody else can read what is here, and no other site can load it.
         for path in (data,data/'runs'):
             assert not path.exists() or path.stat().st_mode&0o777==0o700,path
@@ -1339,6 +1349,7 @@ def library(root,data):
         assert 'already in the library' in goal(400,**dict(ok,name='CHECK claims'))['error']
         assert goal(**dict(ok,agentId=a,good='Whether a text\u2014any text\u2014is true'))['agentId']==a
         goal(400,**dict(ok,agentId=99,name='New'))
+        elsewhere()
         g=json.loads(tyrant('new','Two','--task','Old','--task','New','--as','check claims','--no-review','--json'))['id']
         settle(g,'done','done')
         assert [(t['who'],t['runner']['agent'],t['runner']['model']) for t in tasks(g)]==[('Check claims','Claude Code','opus')]*2
@@ -1532,7 +1543,7 @@ def aimed(root,data):
 
         # A vision finds its goals, one after another, and starts none by itself.
         v=json.loads(tyrant('vision','A shop people love','--brief','For everyone','--aim','It is fast [fake:needs:fast.txt]','--aim','It is clear [fake:needs:clear.txt]','--cwd','shop','--with','codex','--yes','--json'))['id']
-        found=until(lambda:[i for i in api('overview')['inbox'] if i['kind']=='goal' and i.get('vision')==v])
+        found=until(lambda:[i for i in api('overview')['suggested'] if i['vision']==v])
         assert sorted(i['goalTitle'] for i in found)==['Make clear.txt','Make fast.txt'] and found[0]['labels']==['files'] and [t['kind'] for t in tasks(v)]==['judge','discover']
         assert 'vision' in tyrant('list') and '[files]' in tyrant('list','--vision',v) and not any('Nice' in l for l in tyrant('list','--label','Files').splitlines())
         fast,clear=[next(i['goal'] for i in found if i['goalTitle']==f'Make {n}.txt') for n in ('fast','clear')]
@@ -1550,11 +1561,19 @@ def aimed(root,data):
         assert api('goal',id=mine)['goal']['labels']==['Own','files']
         seen(v,'holds')
         assert [i['kind'] for i in inbox(v)]==['finished']
-        assert tyrant('label',mine,'later','--yes')=='Saved.' and tyrant('move',mine,'--yes')=='Saved.'
+        other=elsewhere()
+        assert tyrant('label',mine,'later','--yes')=='Saved.' and tyrant('move',mine,other,'--yes')=='Saved.'
         m=api('goal',id=mine)['goal']
-        assert (m['labels'],m['vision'])==(['later'],'')
+        assert (m['labels'],m['vision'])==(['later'],other)
+        # Every goal leads to a vision, and with more than one nothing is guessed.
+        assert 'ID VISION' in tyrant('move',mine,'--yes',code=1)
+        assert goal(400,action='update',id=mine,vision='')['error']=='Choose the vision that this goal leads to'
+        lost=tyrant('new','Lost','--cwd','shop',code=1)
+        assert '--vision ID' in lost and v in lost and other in lost,lost
+        assert json.loads(tyrant('new','Found','--cwd','shop','--vision',v[:6],'--task','plain','--json'))['id']
         assert 'Only the human has visions' in tyrant('vision','x','--aim','y','--agent',code=1)
-        goal(400,action='create',title='No aims',cwd='shop',runners=[CODEX],kind='vision')
+        goal(400,action='create',title='No aims',cwd='shop',runners=[CODEX],vision='')
+        goal(400,action='create',title='With work',cwd='shop',runners=[CODEX],vision='',watch=dict(aims=[dict(text='x')]),write=True)
 
 def improved(width,root):
     """Two proposals for saved agents, for the browser check."""
@@ -1585,8 +1604,8 @@ def envisioned(width,root):
     """A vision with goals in all states, and a goal that waits for the human's taste."""
     repository(root,'shop'+width)
     place=dict(cwd='shop'+width)
-    v=create(f'A shop that people love {width}',kind='vision',brief='Small shops should be able to sell without a manual.',tasks=[],watch=dict(aims=[dict(text='A new owner sells something within ten minutes [fake:needs:sell.txt]'),dict(text='The checks pass',command='test -d app'),dict(text='It feels friendly',taste=True)]),**place)
-    until(lambda:any(i['kind']=='goal' and i.get('vision')==v for i in api('overview')['inbox']))
+    v=create(f'A shop that people love {width}',vision='',brief='Small shops should be able to sell without a manual.',tasks=[],watch=dict(aims=[dict(text='A new owner sells something within ten minutes [fake:needs:sell.txt]'),dict(text='The checks pass',command='test -d app'),dict(text='It feels friendly',taste=True)]),**place)
+    until(lambda:any(i['vision']==v for i in api('overview')['suggested']))
     done=create(f'Write the guide {width}','plain',vision=v,labels=['first use'],**place)
     settle(done,'done')
     goal(action='state',id=done,state='done')
@@ -1609,7 +1628,7 @@ def reading(root,data):
         assert tasks(g)[0]['result']=='Finished: Read 1: one' and branches(look)==['main','tyrant/'+g]
         assert launches(mill)[0][2]==str((mill/'.tyrant/trees').resolve()/(g+'-1-1')/'app')
         # Codex there is asked for its limits.
-        until(lambda:[(a['machine'],[w['left'] for w in a['windows']]) for a in api('overview')['accounts'] if a['agent']=='Codex']==[('mill',[75,40])])
+        until(lambda:[(a['machine'],[w['left'] for w in a['windows']]) for a in api('overview')['accounts'] if a['agent']=='Codex' and a['machine']]==[('mill',[75,40])])
         goal(action='state',id=g,state='done')
         until(lambda:branches(look)==['main'])
         deserted(mill)
@@ -1830,6 +1849,8 @@ def cli(root,data):
         assert file.stat().st_mode&0o777==0o600 and told['url']==base and told['token']==token and alive(told['pid']) and not (data/'server.json.tmp').exists()
         until(lambda:api('folders')['folders']==[str(f.resolve()) for f in reversed(folders)])
         assert tyrant('list')=='No goals.' and tyrant('inbox')=='Nothing needs you.'
+        assert 'Create one first: tyrant goal vision' in tyrant('new','Early',code=1)
+        elsewhere()
         # Everything about one goal, in a copy of the repository per task.
         big='x'*14000
         out=tyrant('new','Ship it','--edit','--check','test -d app','--brief','-','--task','First\n[fake:write:a.txt:hello]','--task',f'Second\n[fake:write:b.txt:{big}]','--task',f'Third\n[fake:write:c.txt:{big}]','--task',f'Fourth\n[fake:write:d.txt:{big}]','--no-review','--wait',cwd=top,stdin='Do it well')
@@ -1860,7 +1881,7 @@ def cli(root,data):
         assert api('goal',id=lost)['goal']['trust']
         assert tyrant('done',lost,code=1)=='1 task has work that did not land. Add --discard to delete it.'
         assert tyrant('done',lost,'--discard')=='Done.'
-        assert tyrant('done',g)=='Done.' and tyrant('list')=='No goals.' and g in tyrant('list','--all')
+        assert tyrant('done',g)=='Done.' and g not in tyrant('list') and g in tyrant('list','--all')
         # One answer for all that ask the same, as in the inbox.
         g=json.loads(tyrant('new','Ask','--task','[fake:ask]','--task','[fake:ask]','--task','Fail\n[fake:fail]','--with','codex','--with','claude:second','--json'))['id']
         assert api('goal',id=g)['goal']['runners'][1]['profile'].endswith('.claude-second') and api('goal',id=g)['goal']['review']
@@ -1924,7 +1945,7 @@ def cli(root,data):
         before=len(list((data/'runs').iterdir()))
         out=tyrant('new','Port the tests','--brief','All of them','--edit','--check','test -d .','--allow','make fmt','--allow','git log\u202e --all','--mode','decide','--agents','9','--task','a','--task','b',CLAUDECODE='1',CLAUDE_CODE_SESSION_ID=A)
         g=out.split()[0]
-        assert "Suggested. The human starts it in Tyrant's inbox." in out
+        assert "Suggested. The human starts it in its vision." in out
         i=card(g,'goal')
         assert (i['title'],i['goalTitle'],i['text'],i['count'],i['write'],i['plan'],i['by'])==('An agent suggests a goal','Port the tests','All of them',2,True,False,'Claude Code session '+A)
         v=api('goal',id=g)['goal']
@@ -2290,10 +2311,23 @@ def demo(port):
         p=start(root,'--max-agents','64','--port',str(port))
         try:
             print('Seeding the demo goals…',flush=True)
+            # What all of it leads to. Agents tested each once, and suggest what is missing.
+            def lead(title,about,cwd,aims,missing,idea,**more):
+                script['Test: '+title]=dict(summary='Not every aim is met.',aims=[dict(aim=i,met=not m,proof=m or 'Checked by hand.') for i,m in enumerate(missing,1)])
+                script['Discover: '+title]=dict(summary='One gap is left.',goals=[dict(dict(title=idea,write=True),**more)])
+                v=add(title,about,[],cwd=cwd,write=False,vision='',watch=dict(aims=[dict(text=a) for a in aims]))
+                until(lambda:any(i['vision']==v for i in api('overview')['suggested']))
+                return v
+            release=lead('Releases that take no work','A release costs two days of checking today. It should cost a click.','.',['The whole test suite runs in under five minutes','A release needs one command','Users learn what changed without asking'],['It takes 26 minutes.','Nine steps are done by hand.',''],
+                'Sign the release files',brief='Sign each file while it is built, and publish the key.',why='Two users asked how to tell that a download is genuine.',done=[dict(aim='Every file has a signature that the docs explain how to check')])
+            shop=lead('A shop that works in every city','We open in eight cities this year. Nothing in the shop may assume the first one.','.',['Each city has its own pages','Customers read everything in their language'],['No city has a page yet.','Only English is there.'],
+                'Show opening hours in the local time',brief='The pages show the time zone of the head office.',why='Customers in two cities came to a closed shop.',done=[dict(aim='Each page shows the hours of its own city')])
+            code=lead('Code that is easy to change','A new colleague should be able to change anything in their first week.','.',['Every public function has types','No module depends on an unmaintained library'],['Types are missing in 42 files.','The date library is no longer maintained.'],
+                'Explain each module in one paragraph',brief='Add a short text at the top of each module: what it is for and what it is not.',why='New people ask the same five questions.',done=[dict(aim='Each module starts with such a text')],labels=['docs'])
             # Finished and put away.
             g=add('Publish the changelog feed','Offer the changelog as an Atom feed next to the page.',[
                 job('Generate the feed at build time','The build now writes changelog.xml with the latest 30 entries.'),
-                job('Link the feed from the page','Added the alternate link and a visible subscribe link.')])
+                job('Link the feed from the page','Added the alternate link and a visible subscribe link.')],vision=release)
             reach(g,lambda s:set(s)=={'done'})
             goal(action='state',id=g,state='done')
             # Finished, waiting to be closed.
@@ -2301,18 +2335,18 @@ def demo(port):
             g=add('Handle rate limits in the client','The client fails on the first refused request. It should wait and try again, and the docs should say so.',[
                 job('Describe the limits','The page now names the status code and the Retry-After header.'),
                 job('Wait and try again','The client waits as long as the server asks, up to three times.'),
-                job('Test the retries','Added a test with one refused and one accepted request.')],cwd='client',check='test -f app/client.py')
+                job('Test the retries','Added a test with one refused and one accepted request.')],cwd='client',check='test -f app/client.py',vision=code)
             reach(g,lambda s:set(s)=={'done'})
             g=add('Write the HTTP API reference','Every public endpoint needs a description, its parameters and one working example.',[
                 job('List the public endpoints','Found 34 public endpoints. Six had no description at all.',notes=['Endpoints under /internal are not public and must stay out of the reference.']),
                 job('Document the search endpoints','Described 9 endpoints with one tested example each.'),
                 job('Document the export endpoints','Described 12 endpoints. The CSV example uses the sample data set.'),
-                job('Document the account endpoints','Described 13 endpoints and their error codes.')])
+                job('Document the account endpoints','Described 13 endpoints and their error codes.')],vision=code)
             reach(g,lambda s:set(s)=={'done'})
             # Paused half way.
             g=add('Rename the invoices module to billing','Move the module without breaking existing imports. Keep the old name working for one release.',[
                 job('Find every import of the old module','Found 61 imports in 23 files. Four are built from strings.',notes=['Four imports are built from strings. A plain search and replace misses them.']),
-                job('Add the new module with a compatibility alias','The new module is in place. The old name forwards to it and warns once.')])
+                job('Add the new module with a compatibility alias','The new module is in place. The old name forwards to it and warns once.')],vision=code)
             reach(g,lambda s:set(s)=={'done'})
             goal(action='state',id=g,state='paused')
             for title in ['Update imports in the web client','Update imports in the background jobs','Rename the database views','Remove the old name from the docs']:
@@ -2327,8 +2361,8 @@ def demo(port):
             script['Discover: '+trust]=dict(summary='Two gaps are left.',goals=[
                 dict(title='Search without a connection',brief='Search asks the server for every word. Keep an index on the device and use it when there is no connection.',why='Search is the part that people miss most when they are offline.',done=[dict(aim='Search finds the same notes with and without a connection',command='./tools/check_sync search'),dict(aim='The index is updated when a note changes on another device')],labels=['offline'],write=True),
                 dict(title='Show images without a connection',brief='Images are loaded from the server every time. Keep those of recent notes on the device.',why='A note without its images looks broken.',done=[dict(aim='Images of the last 200 notes open without a connection')],labels=['offline'],write=True)])
-            v=add(trust,'People lose notes in other apps and stop trusting them. Ours has to work everywhere, always. No accounts, no cloud lock-in.',[],cwd='notes',write=False,kind='vision',watch=dict(aims=[dict(text='A new person writes a note and finds it again within a minute'),dict(text='No note is lost when two devices change it',command='./tools/check_sync'),dict(text='Everything works without a connection'),dict(text='It feels calm and instant',taste=True)]))
-            until(lambda:sum(i['kind']=='goal' for i in api('overview')['inbox'])==2)
+            v=add(trust,'People lose notes in other apps and stop trusting them. Ours has to work everywhere, always. No accounts, no cloud lock-in.',[],cwd='notes',write=False,vision='',watch=dict(aims=[dict(text='A new person writes a note and finds it again within a minute'),dict(text='No note is lost when two devices change it',command='./tools/check_sync'),dict(text='Everything works without a connection'),dict(text='It feels calm and instant',taste=True)]))
+            until(lambda:len(api('overview')['suggested'])==5)
             part=dict(cwd='notes',vision=v)
             g=add('Open any note in under a second','Large notes take four seconds.',[job('Load the text before the images','The text is there after 0.3 seconds.')],labels=['speed'],**part)
             reach(g,lambda s:set(s)=={'done'})
@@ -2351,7 +2385,7 @@ def demo(port):
             g=add('Prepare version 2.0 of the command line tool','Collect the breaking changes, write the upgrade guide and build the release.',[
                 job('Collect the breaking changes','Seven breaking changes since 1.8. Two affect the configuration file.',notes=['The configuration key "output" was renamed to "format".']),
                 job('Decide how old configuration files are read',status='blocked',ask=dict(question='Version 1 configuration files no longer parse. Should 2.0 convert them automatically or stop with instructions?',options=['Convert automatically','Stop with instructions'])),
-                job('Choose the minimum supported system version',status='blocked',ask=dict(question='Dropping the two oldest system versions makes the binary 40% smaller, but 6% of installs still use them. Drop them in 2.0?',options=['Drop them','Keep them until 3.0']))])
+                job('Choose the minimum supported system version',status='blocked',ask=dict(question='Dropping the two oldest system versions makes the binary 40% smaller, but 6% of installs still use them. Drop them in 2.0?',options=['Drop them','Keep them until 3.0']))],vision=release)
             goal(action='add-task',id=g,title='Write the upgrade guide',brief='One section per breaking change, with before and after.',after=[1,2])
             goal(action='add-task',id=g,title='Build the release binaries',brief='All supported platforms, with checksums.',after=[3])
             goal(action='add-task',id=g,title='Test an upgrade from 1.8',brief='Upgrade a real 1.8 setup and run the main commands.',after=[2,3])
@@ -2360,19 +2394,19 @@ def demo(port):
             ask=dict(question='The old price list has no currency. Which one should the new pages show?',options=['Euro','The currency of the visitor'])
             add('Rebuild the store pages','Each city gets a new page with prices, opening hours and a map.',[
                 *[job(f'Build the page for {p}',status='blocked',ask=ask) for p in ports],
-                *[job(f'Load the map of {p}',f'Loaded the map of {p}.',brief='[fake:error:The map server refused request {n}: quota exceeded]') for p in ports[:5]]],maxAgents=16)
+                *[job(f'Load the map of {p}',f'Loaded the map of {p}.',brief='[fake:error:The map server refused request {n}: quota exceeded]') for p in ports[:5]]],maxAgents=16,vision=shop)
             # A goal that decides by itself.
             g=add('Translate the help pages','All 40 help pages in German, with the same structure.',[
                 job('Translate the glossary first','Translated 64 terms. The other pages use them.',notes=['Assumption: product names stay in English, because the logo and the menus do too.']),
                 job('Translate the setup pages','Translated 12 pages.',notes=['Assumption: readers are addressed formally ("Sie"), as on the current German home page.']),
-                job('Translate the billing pages','Translated 9 pages.',notes=['Assumption: amounts keep the English number format until the shop itself changes.'])],mode='decide')
+                job('Translate the billing pages','Translated 9 pages.',notes=['Assumption: amounts keep the English number format until the shop itself changes.'])],mode='decide',vision=shop)
             reach(g,lambda s:set(s)=={'done'})
             # A task that gave up.
             add('Cut the nightly build time in half','The nightly build takes 48 minutes. Find where the time goes and bring it under 24.',[
                 job('Measure each build stage','Linking takes 19 of 48 minutes. Tests take 14, packaging 6.',notes=['Linking is the slowest stage: 19 of 48 minutes.']),
                 job('Cache compiled dependencies','A warm cache saves 8 minutes per build.'),
                 job('Switch to the faster linker',status='failed',summary='The faster linker is not installed on the build machine and I have no permission to add it.'),
-                job('Split the test stage into four shards','Measuring how evenly the shards divide.',sleep=2400)])
+                job('Split the test stage into four shards','Measuring how evenly the shards divide.',sleep=2400)],vision=release)
             # Reviewed work: accepted, sent back, and being checked right now.
             script['Review: Reject files with a false extension']=dict(sleep=1800)
             script['Review: Limit the upload size']=dict(verdict='pass',summary='The limit holds for chunked uploads too.')
@@ -2381,22 +2415,22 @@ def demo(port):
                 job('Limit the upload size','Requests over 20 MB are refused before the body is read.'),
                 job('Store uploads outside the web root','Files now live in a private folder and are served through a signed link.'),
                 job('Reject files with a false extension','The content type is read from the file itself and must match the extension.'),
-                job('Limit uploads per user and hour','Adding a counter per user.',sleep=3000)],review=True)
+                job('Limit uploads per user and hour','Adding a counter per user.',sleep=3000)],review=True,vision=shop)
             # What an agent asked for, from a terminal.
             add('Replace the date library','The date library is no longer maintained and is used in 41 files. Move them to the built-in functions, module by module, and compare the output before and after.',[
-                dict(title=t,brief='Keep the format of every date that users see.') for t in ('Replace it in the reports','Replace it in the calendar','Replace it in the exports','Remove the library')],suggested=True,by='Claude Code session 5b1f0c2e',check='pytest -q tests && python3 tools/compare_dates.py',commands=['pytest','python3 tools/compare_dates.py'])
+                dict(title=t,brief='Keep the format of every date that users see.') for t in ('Replace it in the reports','Replace it in the calendar','Replace it in the exports','Remove the library')],suggested=True,by='Claude Code session 5b1f0c2e',check='pytest -q tests && python3 tools/compare_dates.py',commands=['pytest','python3 tools/compare_dates.py'],vision=code)
             # A large goal in full swing.
             parts='accounts alerts archive audit backup calendar cache comments contacts dashboards drafts editor exports filters forms gallery history imports inbox labels layouts maps metrics payments profiles queue reports search settings themes'.split()
             kinds='unit integration permission migration rendering keyboard error-handling pagination time-zone concurrency'.split()
             jobs=[job(f'Port the {k} tests of {m}',f'Ported {rng.randint(4,38)} {k} tests of {m}. All pass, {rng.uniform(.4,9):.1f} s in parallel.',f'Move the {k} tests of the {m} module to the parallel runner. Remove shared state.',sleep=0 if i<236 else rng.randint(120,3600)) for i,(m,k) in enumerate((m,k) for m in parts for k in kinds)]
-            g=add('Move the test suite to the parallel runner','The suite takes 26 minutes because tests share state. Port every module so its tests run in parallel.',jobs,maxAgents=40)
+            g=add('Move the test suite to the parallel runner','The suite takes 26 minutes because tests share state. Port every module so its tests run in parallel.',jobs,maxAgents=40,vision=release)
             until(lambda:counts(g).get('done',0)>=236,90)
             # The same task for many files, after the first three, and rules for all goals.
             pages=[f'src/{m}/{f}.py' for m in 'billing catalog checkout profile search shipping'.split() for f in 'api forms models queries signals tasks views'.split()]
             script['Add type hints to src/billing/api.py']=dict(summary='Typed 14 functions. The type checker finds nothing.')
             script['Add type hints to src/billing/forms.py']=dict(summary='Typed 6 classes. One field may be None, which the old code did not say.')
             script['Add type hints to src/billing/models.py']=dict(summary='Typed 9 models. Two return types are Any, because the library has no types.')
-            g=add('Type the whole shop','Every module has type hints that the type checker accepts.',None,each=dict(task='Add type hints to {item}\nChange nothing else. Run the type checker on the file.',items=pages))
+            g=add('Type the whole shop','Every module has type hints that the type checker accepts.',None,each=dict(task='Add type hints to {item}\nChange nothing else. Run the type checker on the file.',items=pages),vision=code)
             reach(g,lambda s:s.count('done')==3)
             goal(action='add-rule',text='Write every text that users see in plain English, without exclamation marks.')
             (root/'workspace/shop').mkdir()
@@ -2409,7 +2443,7 @@ def demo(port):
             add('Make the exporter resumable','A broken export starts again from the first row. It should go on where it stopped.',[
                 job('Record the last exported row','The position is saved after every batch.'),
                 job('Continue from the saved position','Checking the first batch after a restart.',sleep=2400),
-                job('Compare two exports row by row','Comparing 40 million rows.',sleep=2400)],cwd='exporter',runners=[on('build-box',CODEX),on('attic',CLAUDE),on('build-box',CLAUDE)])
+                job('Compare two exports row by row','Comparing 40 million rows.',sleep=2400)],cwd='exporter',runners=[on('build-box',CODEX),on('attic',CLAUDE),on('build-box',CLAUDE)],vision=shop)
             until(lambda:len(launches(root/'machines/build-box',root/'machines/attic'))==3)
             (root/'ssh-down-attic').touch()
             limit(root/'.tyrant','Codex',machine='build-box',Weekly=(77,80),**{'5_hour':(92,4)})
@@ -2452,7 +2486,7 @@ def browser(width,part,*command):
                 # A folder for the suggestions of the dialog.
                 (root/'workspace/lately').mkdir()
                 (root/'.codex/sessions'/f'rollout-{B[:-1]}3.jsonl').write_text(json.dumps(dict(type='session_meta',timestamp='2020-01-01T10:00:00Z',payload=dict(id=B[:-1]+'3',cwd=str(root/'workspace/lately'))))+'\n'+json.dumps(dict(type='response_item',timestamp='2020-01-01T10:00:00Z',payload=dict(type='message',role='user',content='Look at the invoices')))+'\n')
-            seeds=json.dumps(dict(root=str(root)) if part in ('machines','library') else matters(width) if part=='attention' else lists(width,root) if part=='each' else shared(root) if part=='share' else living(width,root) if part=='kept' else envisioned(width,root) if part=='vision' else improved(width,root) if part=='better' else dict(board(width,root/'.tyrant'),root=str(root)))
+            seeds=json.dumps(dict(root=str(root)) if part=='machines' else dict(root=str(root),vision=elsewhere()) if part=='library' else matters(width) if part=='attention' else lists(width,root) if part=='each' else shared(root) if part=='share' else living(width,root) if part=='kept' else envisioned(width,root) if part=='vision' else improved(width,root) if part=='better' else dict(board(width,root/'.tyrant'),root=str(root)))
             p=subprocess.Popen([*command,base,width,part],env=dict(os.environ,TYRANT_GOALS=seeds))
             try:
                 while p.poll() is None:

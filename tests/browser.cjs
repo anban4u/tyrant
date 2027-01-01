@@ -122,9 +122,22 @@ const width = Number(process.argv[3]);
       await page.evaluate(() => window.eval('loadOverview')());
     };
     const honest = () => page.unroute('**/api/overview');
-    const suggest = (title, more = {}) =>
+    const create = (data) =>
       page.evaluate(
-        (data) => window.eval('goalAction')('create', data).then((v) => v.id),
+        (data) =>
+          window
+            .eval('goalAction')('create', { vision: window.eval('overview').goals.find((g) => !g.vision)?.id, ...data })
+            .then((v) => v.id),
+        data,
+      );
+    // A vision shows only some of its goals at first.
+    const allGoals = async () => {
+      await page.waitForSelector('#goalRows .vision');
+      while (await page.locator('#goalRows [data-all]').count()) await click('#goalRows [data-all]');
+    };
+    const idea = (id) => page.locator('#goalRows .suggestion[data-goal="' + id + '"]');
+    const suggest = (title, more = {}) =>
+      create(
         {
           title,
           brief: 'Every test runs in parallel.\nNothing else changes.',
@@ -162,15 +175,28 @@ const width = Number(process.argv[3]);
       await shot('empty');
       await honest();
       await click('#tryExample');
-      assert.equal(await page.inputValue('#goalName'), 'Find what to improve first');
-      assert.match(await page.inputValue('#goalBrief'), /^Look through the projects .* with evidence\.$/);
+      assert.equal(await page.innerText('#goalDialogTitle'), 'New vision');
+      assert.equal(await page.inputValue('#goalName'), 'Projects that are easy to pick up again');
+      assert.equal(await page.locator('.aimText').count(), 2);
       assert.match(await page.inputValue('#goalFolder'), /\/workspace$/);
-      assert.ok((await page.isChecked('#startPlan')) && !(await page.isChecked('#goalWrite')));
+      assert.ok(!(await page.locator('#goalVision').isVisible()));
       assert.match(await page.innerText('#moreLine'), /^4 agents at once · no allowed commands · default models$/);
       await click('#goalDialog [data-close]');
-      await click('#firstGoal');
+      await click('#firstVision');
       assert.equal(await page.inputValue('#goalName'), '');
       await click('#goalDialog [data-close]');
+      // A goal needs a vision to lead to.
+      assert.ok(await page.evaluate(() => document.querySelector('#newGoal').hidden));
+      const top = await create({
+        title: 'A tidy loft',
+        vision: '',
+        cwd: '.',
+        runners: [{ agent: 'Codex', profile: '', model: '' }],
+        watch: { minutes: 0, task: '', aims: [{ text: 'It is tidy', command: '', taste: true, live: false }] },
+      });
+      await page.evaluate((id) => window.eval('goalAction')('state', { id, state: 'paused' }), top);
+      await page.waitForSelector('#goalRows .vision:has-text("A tidy loft")');
+      assert.ok(!(await page.locator('#noGoals').isVisible()));
       await hosts();
       await click('#addMachine');
       await targets('#machineDialog');
@@ -282,8 +308,7 @@ const width = Number(process.argv[3]);
     // Work that did not land or was not reviewed, edits that are allowed later, and agents in trouble.
     async function guards() {
       const make = (title, briefs, more) =>
-        page.evaluate(
-          (data) => window.eval('goalAction')('create', data).then((v) => v.id),
+        create(
           {
             title: title + ' ' + width,
             brief: '',
@@ -622,7 +647,7 @@ const width = Number(process.argv[3]);
       await many.locator('.cardTitle span:text("8 goals are finished")').waitFor();
       await many.locator('[data-do=finish]').click();
       await gone(many);
-      await page.waitForSelector('#doneToggle:text(" done")');
+      await page.waitForSelector('#goalRows .foot a:text(" done")');
     }
     // One instruction for many items, long lists of tasks, rules and the scorecard.
     async function each() {
@@ -930,27 +955,53 @@ const width = Number(process.argv[3]);
     // A vision, the goals that lead there, and what only the human can judge.
     async function envisioned() {
       await page.goto(process.argv[2] + '/#/command');
-      const row = (id) => page.locator('#goalRows [href="#/goal/' + id + '"]');
-      await row(ids.vision).waitFor();
-      const order = await page.locator('#goalRows a').evaluateAll((all) => all.map((a) => a.className));
-      assert.match(order[0], /vision/);
-      assert.ok(order.filter((c) => /below/.test(c)).length >= 2);
-      assert.match(await row(ids.vision).innerText(), /Vision\s+1 of 3 aims/);
-      const found = page.locator('#inbox .card', { hasText: 'Suggested goal' }).filter({ hasText: 'A shop that people love ' + width });
-      assert.match(await found.innerText(), /Make sell\.txt[\s\S]*Done when[\s\S]*test -f sell\.txt/);
+      // The vision comes first, with its goals and what agents suggest for it.
+      const vision = page.locator('#goalRows .vision');
+      await vision.waitFor();
+      assert.equal(await page.locator('#goalRows > *').count(), 1);
+      assert.match(await vision.locator('h2').innerText(), /^A shop that people love \d+\s+1 of 3 aims met$/);
+      assert.equal(await vision.locator('.goalRow').count(), 2);
+      assert.equal(await vision.locator('.foot a').innerText(), '1 done');
+      const found = vision.locator('.suggestion');
+      assert.match(await found.innerText(), /^Make sell\.txt\s+The vision needs/);
+      assert.ok(!/Done when/.test(await found.innerText()));
+      await found.locator('.what').click();
+      assert.match(await found.innerText(), /Done when[\s\S]*test -f sell\.txt[\s\S]*wants to edit files/);
+      assert.equal(await page.evaluate(() => document.activeElement.className), 'what');
       const taste = card('taste', ids.taste);
       assert.match(await taste.innerText(), /Your judgment[\s\S]*The colours are calm[\s\S]*The icons fit together/);
       assert.ok(!/contrast/.test(await taste.innerText()));
       await fitsIn('#inbox');
       await targets('#inbox');
       await fitsIn('#goals');
+      await targets('#goals');
       await shot('vision');
-      // Labels choose goals, and keep the vision above them.
-      await pretend((v) => ({ ...v, goals: [...v.goals, ...Array.from({ length: 12 }, (_, i) => ({ ...v.goals.find((g) => g.id === ids.taste), vision: '', labels: [], id: 'more' + i, title: 'More ' + i }))] }));
+      await found.locator('.what').click();
+      assert.equal(await page.locator('#needsJump').isVisible(), width <= 920);
+      if (width <= 920) {
+        await click('#needsJump');
+        assert.ok(await page.evaluate(() => document.activeElement.matches('.card')));
+      }
+      // Labels choose goals, and keep the vision above them. What does not fit at first is one click away.
+      await pretend((v) => ({ ...v, goals: [...v.goals, ...Array.from({ length: 12 }, (_, i) => ({ ...v.goals.find((g) => g.id === ids.taste), labels: [], id: 'more' + i, title: 'More ' + i }))] }));
+      await page.locator('[data-all]:text-is("Show all 14")').waitFor();
+      assert.equal(await vision.locator('.goalRow').count(), 8);
       await page.fill('#goalFilter', 'speed');
-      await until(async () => (await page.locator('#goalRows a').count()) === 2);
+      await until(async () => (await vision.locator('.goalRow').count()) === 1);
+      assert.ok(!(await found.count()));
+      await page.waitForSelector('#goalShown:text-is("1 of 14 goals")');
+      await page.fill('#goalFilter', 'people love');
+      await until(async () => (await vision.locator('.goalRow').count()) === 14);
       await page.fill('#goalFilter', '');
+      await allGoals();
+      assert.equal(await vision.locator('.goalRow').count(), 14);
       await honest();
+      // A goal by hand, from the vision itself.
+      await vision.locator('[data-add]').click();
+      assert.equal(await page.inputValue('#goalVision'), ids.vision);
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'goalName');
+      assert.match(await page.inputValue('#goalFolder'), new RegExp('/' + folder + '$'));
+      await click('#goalDialog [data-close]');
 
       await taste.locator('[data-do=short]').click();
       await page.waitForSelector('#toast:has-text("Say what is missing first")');
@@ -972,11 +1023,17 @@ const width = Number(process.argv[3]);
       await page.waitForSelector('#goalHead .pill:text("All aims met")');
       await click('.crumb [data-key=vision]');
 
-      await page.waitForSelector('#leadingRows h3:text("speed")');
+      await page.waitForSelector('#leadingRows h3 > span:text("speed")');
       assert.match(await page.innerText('#goalHead .stats'), /^Vision\s/);
-      assert.deepEqual(await page.locator('#leadingRows h3').allInnerTexts(), ['files', 'first use', 'speed']);
+      assert.deepEqual(await page.locator('#leadingRows h3 > span').allInnerTexts(), ['first use', 'speed', 'Suggested by agents', 'Done']);
+      assert.equal(await page.locator('#leadingRows .suggestion').count(), 1);
       await fitsIn('#goalView');
       await targets('#goalView');
+      // The title stands over both columns.
+      if (width > 860) {
+        const wide = (sel) => page.$eval(sel, (el) => el.getBoundingClientRect().width);
+        assert.ok((await wide('.goalTop')) > 1.5 * (await wide('#leading')));
+      }
       await shot('visionpage');
       await click('#addGoal');
       assert.equal(await page.inputValue('#goalVision'), ids.vision);
@@ -1296,6 +1353,7 @@ const width = Number(process.argv[3]);
     await page.goto(process.argv[2]);
     await page.waitForSelector('#command .goalRow');
     assert.equal(new URL(page.url()).hash, '');
+    await allGoals();
     for (const id of Object.values(ids)) await page.waitForSelector('.goalRow[href="#/goal/' + id + '"]');
     for (const [kind, key] of [
       ['ask', 'ask'],
@@ -1318,7 +1376,7 @@ const width = Number(process.argv[3]);
     assert.equal(await page.locator('.card').count(), Math.min(50, view.inboxTotal));
     assert.equal(
       await page.locator('.goalRow').count(),
-      view.goals.filter((g) => g.state !== 'done').length,
+      view.goals.filter((g) => g.vision && g.state !== 'done').length,
     );
     assert.equal(await page.locator('#command :is(.task, .agent, .kid)').count(), 0);
     const nodes = await page.evaluate(() => document.querySelectorAll('#command *').length);
@@ -1370,38 +1428,41 @@ const width = Number(process.argv[3]);
     await honest();
 
     // Many goals: a filter, and the rest on demand.
-    const open = view.goals.filter((g) => g.state !== 'done').length;
+    const open = view.goals.filter((g) => g.vision && g.state !== 'done').length;
     await page.fill('#goalFilter', ' sCale 1');
-    await page.waitForSelector('#goalShown:text-is("11 of ' + open + '")');
+    await page.waitForSelector('#goalShown:text-is("11 of ' + open + ' goals")');
     assert.equal(await page.locator('.goalRow').count(), 11);
     await page.fill('#goalFilter', 'nothing like it');
-    await page.waitForSelector('#goalShown:text-is("0 of ' + open + '")');
+    await page.waitForSelector('#goalShown:text-is("0 of ' + open + ' goals")');
     await page.fill('#goalFilter', '');
     await page.locator('.goalRow').nth(open - 1).waitFor();
     await pretend((v) => {
-      const [g] = v.goals;
-      return { ...v, goals: Array.from({ length: 70 }, (_, i) => ({ ...g, id: 'g' + i, title: 'Goal ' + i })) };
+      const g = v.goals.find((g) => g.vision),
+        top = { ...v.goals.find((g) => !g.vision), id: 'top' };
+      return { ...v, goals: [top, ...Array.from({ length: 70 }, (_, i) => ({ ...g, vision: 'top', id: 'g' + i, title: 'Goal ' + i }))] };
     });
-    await click('#moreGoals:text-is("Show all 70")');
+    await click('[data-all]:text-is("Show all 70")');
     await page.locator('.goalRow').nth(69).waitFor();
-    assert.ok(!(await page.locator('#moreGoals').isVisible()));
+    assert.equal(await page.locator('[data-all]').count(), 0);
     await honest();
-    await pretend((v) => ({ ...v, goals: v.goals.slice(0, 12) }));
+    await pretend((v) => ({ ...v, goals: v.goals.filter((g) => !g.vision).concat(v.goals.filter((g) => g.vision).slice(0, 12)) }));
     await page.waitForSelector('#goalFind', { state: 'hidden' });
     await honest();
     await page.evaluate(() => window.eval('loadOverview')());
 
-    // What an agent suggests waits in the inbox, and nowhere else.
+    // What an agent suggests waits in its vision, and nowhere else.
     const long = 'npm run test -- ' + 'x'.repeat(170);
-    const idea = await suggest('Speed up the tests ' + width, {
+    const fast = await suggest('Speed up the tests ' + width, {
       write: true,
       plan: true,
       check: 'test -d . && echo \u202eko',
       commands: ['npm run lint', long],
     });
-    await card('goal', idea).waitFor();
-    const said = await card('goal', idea).innerText();
-    for (const text of ['Speed up the tests', 'Suggested goal', 'Every test runs', 'In workspace · Codex · An agent plans the work · wants to edit files', 'Claude Code session 7f3a'])
+    await idea(fast).waitFor();
+    assert.equal(await card('goal', fast).count(), 0);
+    await idea(fast).locator('.what').click();
+    const said = await idea(fast).innerText();
+    for (const text of ['Speed up the tests', 'Every test runs', 'In workspace · Codex · An agent plans the work · wants to edit files', 'Claude Code session 7f3a'])
       assert.ok(said.includes(text), said);
     // Everything it would run can be read, whatever it hides.
     const shows = async (box, ...all) => {
@@ -1410,11 +1471,13 @@ const width = Number(process.argv[3]);
         assert.ok(await code.evaluate((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight + 1));
     };
     const seen = ['test -d . && echo ⟨U+202E⟩ko', 'npm run lint', long];
-    await shows(card('goal', idea), ...seen);
-    assert.equal(await page.locator('#goalRows [href="#/goal/' + idea + '"]').count(), 0);
-    await card('goal', idea).scrollIntoViewIfNeeded();
+    await shows(idea(fast), ...seen);
+    assert.equal(await page.locator('.goalRow[href="#/goal/' + fast + '"]').count(), 0);
+    await idea(fast).scrollIntoViewIfNeeded();
+    await fitsIn('#goals');
+    await targets('#goalRows');
     await shot('suggested');
-    await card('goal', idea).locator('[data-do=open]').click();
+    await idea(fast).locator('.more a').click();
     await page.waitForSelector('#goalHead .pill:text-is("Suggested")');
     assert.equal(await page.locator('#goalHead :is([data-do=paused], [data-do=done])').count(), 0);
     await fitsIn('#goalView');
@@ -1440,11 +1503,11 @@ const width = Number(process.argv[3]);
     // Read-only is not all that is said where commands may run.
     const look = await suggest('Only look ' + width, { commands: ['make probe'] });
     await page.evaluate(() => window.eval('go')('#/command'));
-    await card('goal', look).waitFor();
-    assert.match(await card('goal', look).innerText(), /Read-only, but may run:\s+make probe[^]*read-only, but may run commands/);
+    await idea(look).locator('.what').click();
+    assert.match(await idea(look).innerText(), /Read-only, but may run:\s+make probe[^]*read-only, but may run commands/);
     confirmed.length = 0;
-    await card('goal', look).locator('[data-do=active]').click();
-    await gone(card('goal', look));
+    await idea(look).locator('[data-do=active]').click();
+    await gone(idea(look));
     assert.match(confirmed.join(), /make probe/);
     await click('#goalRows [href="#/goal/' + look + '"]');
     await click('#runsToggle');
@@ -1453,16 +1516,18 @@ const width = Number(process.argv[3]);
     await click('#goalHead [data-do=done]');
     await page.waitForSelector('#goalHead [data-do=active]:text("Reopen")', { state: 'attached' });
     confirmed.length = 0;
-    for (const where of ['card', 'page']) {
+    for (const where of ['list', 'page']) {
       const id = await suggest('Not this one');
       await page.evaluate(() => window.eval('go')('#/command'));
-      const own = card('goal', id);
+      const own = idea(id);
       await own.waitFor();
-      if (where === 'card') await own.locator('[data-do=discard]').click();
+      if (where === 'list') await own.locator('[data-do=discard]').click();
       else {
-        await own.locator('[data-do=open]').click();
+        await own.locator('.what').click();
+        await own.locator('.more a').click();
         await click('#goalHead [data-do=discard]');
-        await at('#/command');
+        await at('#/goal/' + view.goals.find((g) => !g.vision).id);
+        await page.evaluate(() => window.eval('go')('#/command'));
       }
       await gone(own);
     }
@@ -1475,6 +1540,7 @@ const width = Number(process.argv[3]);
 
     // An account at its limit, and the goal that waits for it until the human says "try now".
     await page.reload();
+    await allGoals();
     await hosts();
     const account = page.locator('.account').filter({ hasText: 'second' });
     assert.match(await account.locator('.pill').innerText(), /back in 2h/);
@@ -1529,9 +1595,9 @@ const width = Number(process.argv[3]);
     await card('finished', ids.finished).locator('[data-do=done]').click();
     await gone(card('finished', ids.finished));
     await gone(page.locator('#goalRows [href="#/goal/' + ids.finished + '"]'));
-    await click('#doneToggle');
-    await page.waitForSelector('#doneRows [href="#/goal/' + ids.finished + '"]');
-    await click('#doneToggle');
+    await click('#goalRows .foot a');
+    await page.waitForSelector('#leadingRows [href="#/goal/' + ids.finished + '"]');
+    await click('.crumb a');
     await card('plan', ids.plan).locator('[data-do=approve-plan]').click();
     await gone(card('plan', ids.plan));
 

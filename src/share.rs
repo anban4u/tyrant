@@ -698,7 +698,11 @@ mod tests {
         assert_eq!(p.door.answer(&Method::Head, &own, &who).status, 200);
         assert_eq!(p.door.answer(&Method::Get, "/share.js", &[]).status, 403);
         // A goal that has not started stays with the human, even if it was shared.
-        let state = |s: &str| p.sql().execute("UPDATE goals SET state=?", [s]).unwrap();
+        let state = |s: &str| {
+            p.sql()
+                .execute("UPDATE goals SET state=? WHERE vision!=''", [s])
+                .unwrap()
+        };
         state("suggested");
         hidden(alice);
         assert!(store.share(&p.id, alice, true, true).is_err());

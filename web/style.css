@@ -1298,10 +1298,10 @@ summary.cap {
 .columns {
   max-width: 1200px;
   margin: 0 auto;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 40px 64px;
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1.1fr);
+  align-items: start;
+  gap: 40px 56px;
   padding: 36px 28px 48px;
 }
 #needs,
@@ -1311,32 +1311,12 @@ summary.cap {
   flex-direction: column;
   gap: 12px;
 }
-#needs {
-  flex: 1 1 400px;
-}
-#goals {
-  flex: 1.2 1 440px;
-}
 /* What waits for the human: one card is open, the others are a line each. */
-#inbox {
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  box-shadow: var(--lift);
-}
 .card {
   display: flex;
   flex-direction: column;
-  padding: 12px 18px;
-  outline-offset: -2px;
-}
-.card:first-child {
-  border-radius: 14px 14px 0 0;
-}
-.card:last-child {
-  border-radius: 0 0 14px 14px;
-}
-.card:only-child {
-  border-radius: 14px;
+  padding: 12px 0;
+  outline-offset: 4px;
 }
 .card + .card {
   border-top: 1px solid var(--line);
@@ -1344,11 +1324,17 @@ summary.cap {
 .card:not(.open) {
   position: relative;
 }
-.card:not(.open):hover {
-  background: var(--canvas);
+.card:not(.open):hover .cardTitle {
+  color: var(--blue);
+}
+.card:first-child {
+  padding-top: 4px;
 }
 .card.open {
-  padding: 16px 18px 18px;
+  padding-block: 4px 18px;
+}
+.card + .card.open {
+  padding-top: 16px;
 }
 .card h3 {
   display: flex;
@@ -1632,16 +1618,6 @@ summary.cap {
   font-weight: 450;
   overflow-wrap: anywhere;
 }
-.goalRow.vision {
-  border-bottom-color: var(--edge);
-}
-.goalRow:not(.vision) + .goalRow.vision {
-  margin-top: 24px;
-}
-.goalRow.vision strong {
-  font-size: 15px;
-  font-weight: 650;
-}
 .goalRow .bar {
   width: 72px;
 }
@@ -1669,22 +1645,163 @@ summary.cap {
 .steps .met {
   background: #1f9254;
 }
-:is(#goalRows, #leadingRows) h3 {
-  margin-top: 28px;
-  padding: 0 2px 6px;
-  border-bottom: 1px solid var(--edge);
-  font-size: 15px;
-  font-weight: 650;
+/* A vision with its goals, and what agents suggest for it. */
+#goalRows {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
-#leadingRows h3 {
-  margin-top: 20px;
-  border-bottom-color: var(--line);
+#addVision,
+#addGoal {
+  margin-left: auto;
+}
+#goalRows > .vision {
+  padding: 8px 22px 4px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 1px 2px #14161a0a;
+}
+#goalRows > .vision h2 {
+  min-height: 48px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  padding: 6px 2px;
+  border-bottom: 1px solid var(--line);
+  font-size: 17px;
+  line-height: 1.35;
+  letter-spacing: -0.2px;
+}
+#goalRows > .vision h2 > a {
+  flex: 1;
+  padding-block: 9px;
+  min-width: 0;
+  color: inherit;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+#goalRows > .vision h2 > a:hover,
+.what:hover span {
+  color: var(--blue);
+}
+#goalRows > .vision h2 > :is(.pill, .count) {
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+#goalRows > .vision h2 > .count {
+  color: var(--mute);
+}
+:is(#goalRows, #leadingRows) h3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 32px;
+  margin-top: 14px;
+  padding: 0 2px;
+  border-bottom: 1px solid var(--line);
   font-size: 13px;
   font-weight: 600;
   color: var(--mute);
 }
 #leadingRows h3:first-child {
   margin-top: 0;
+}
+.suggestion {
+  border-bottom: 1px solid var(--line);
+}
+.suggestion > div:first-child {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 0 6px 2px;
+}
+.suggestion .what {
+  flex: 1;
+  min-width: 0;
+  display: block;
+  padding: 4px 12px 4px 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  text-align: left;
+  font-weight: 450;
+  white-space: normal;
+}
+.what :is(span, small) {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.what[aria-expanded='false'] small {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.suggestion .drop {
+  width: max(32px, var(--hit));
+  flex: none;
+  justify-content: center;
+  padding: 0;
+  color: var(--mute);
+}
+.drop svg,
+.add svg {
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+}
+.suggestion .more {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 2px 2px 16px;
+}
+.suggestion .more > a {
+  color: var(--blue);
+  align-self: flex-start;
+  line-height: var(--hit);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.suggestion h4 {
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+.suggestion .soft {
+  color: var(--soft);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+#goalRows > .vision .foot {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+#goalRows > .vision .foot .add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 0 2px;
+  color: var(--blue);
+  font-weight: 600;
+}
+.foot > a {
+  margin-left: auto;
+  padding: 0 2px;
+  line-height: var(--hit);
+  font-size: 13px;
+  color: var(--mute);
+  text-decoration: none;
+}
+.foot > a:hover {
+  color: var(--blue);
+}
+#needsJump {
+  display: none;
 }
 .aims {
   margin: 0;
@@ -1799,13 +1916,13 @@ summary.cap {
   gap: 32px 56px;
   align-items: start;
 }
-.vision #goalHead {
+#goalBody.vision #goalHead {
   display: contents;
 }
-.vision :is(.goalTop, #workToggle, #work) {
+#goalBody.vision :is(.goalTop, #workToggle, #work) {
   grid-column: 1 / -1;
 }
-.vision #workToggle {
+#goalBody.vision #workToggle {
   justify-self: start;
 }
 .crumb {
@@ -1945,9 +2062,6 @@ summary.cap {
   display: flex;
   flex-direction: column;
   gap: 12px;
-}
-#lookGoals {
-  margin-left: auto;
 }
 #work {
   min-width: 0;
@@ -2903,6 +3017,23 @@ dialog .inline > :is(#goalAgents, #goalBudget, #machineSlots) {
     box-shadow: -8px 0 32px #14161a26;
   }
 }
+@media (max-width: 920px) {
+  .columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  /* What waits for the human is further down. */
+  #needsJump:not([hidden]) {
+    min-height: 48px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 12px;
+    background: #fff4df;
+    font-weight: 650;
+  }
+}
 @media (max-width: 860px) {
   #goalBody.vision {
     grid-template-columns: minmax(0, 1fr);
@@ -3000,9 +3131,14 @@ dialog .inline > :is(#goalAgents, #goalBudget, #machineSlots) {
   .goalActs .menu {
     margin-left: auto;
   }
-  .goalRow .bar,
-  .steps {
+  .goalRow .bar {
     display: none;
+  }
+  #goalRows > .vision {
+    padding: 8px 16px 4px;
+  }
+  #goalRows > .vision h2 > a {
+    flex-basis: 100%;
   }
   .goalRow > :is(.pill, .count) {
     min-width: 0;

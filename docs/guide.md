@@ -2,7 +2,7 @@
 
 Everything in detail. New here? Start with the [README](../README.md).
 
-**Steer:** [Goals](#goals) · [Definition of done](#definition-of-done) · [Visions](#visions) ·
+**Steer:** [Visions](#visions) · [Goals](#goals) · [Definition of done](#definition-of-done) ·
 [Many agents, one repository](#many-agents-one-repository) ·
 [One instruction, hundreds of items](#one-instruction-hundreds-of-items) ·
 [A library of agents](#a-library-of-agents) · [Your attention](#your-attention) · [Limits](#limits)
@@ -14,6 +14,32 @@ Everything in detail. New here? Start with the [README](../README.md).
 **Look up:** [Options](#options) · [Where it looks](#where-it-looks) ·
 [Claude Code usage limits](#claude-code-usage-limits) · [Privacy and safety](#privacy-and-safety) ·
 [Troubleshooting](#troubleshooting)
+
+## Visions
+
+Everything starts with a vision, such as "A tool people love", and every goal leads to
+one. A vision has a brief that every agent on its goals reads, and a definition of done
+with the same [kinds of aims](#definition-of-done) as a goal. Press **New vision**, or:
+
+```sh
+tyrant goal vision "A tool people love" --aim "A stranger is productive in ten minutes" --taste "It feels fast"
+tyrant goal new "Fast start" --vision ID --label "first use"   # --vision only if you have several
+tyrant goal move ID VISION      # a goal that fits another vision better
+```
+
+- **Goals are found on the way.** While an aim of the vision is not met and none of
+  its goals is open, an agent looks at what is there and suggests up to five goals,
+  each with its own aims. Agents that work on a goal can suggest others too.
+- **You decide.** A goal that was found is listed in its vision. Click it to see all it
+  would do, then press **Start**, or discard it, and it is not suggested again.
+- **You add your own** with **Add a goal** in the vision.
+- **It stops by itself.** If no goal was reached since the last look, or no agent finds
+  another one, you get a card. **Look for more** looks again at any time.
+- **Labels** group goals: a goal can have several, and agents reuse those that exist.
+  The page of a vision is grouped by them, and the search on Command finds them.
+
+Goals do not nest further. A vision has goals, and a goal has tasks. Goals from before
+every goal had a vision are in one called **Earlier goals**: move them, or judge it done.
 
 ## Goals
 
@@ -86,29 +112,6 @@ tyrant goal confirm ID --missing "3: too loud"  # or without --missing, if all i
   you have not committed. A goal without copies for its tasks tests the folder as it is.
 - It tests while `tyrant serve` runs, on this computer. After a break there is one
   test, not all that were missed.
-
-## Visions
-
-A vision is one level up: "A tool people love". It has a brief that every agent on its
-goals reads, and a definition of done of its own, with the same kinds of aims. Press
-**New**, then **Vision**, or:
-
-```sh
-tyrant goal vision "A tool people love" --aim "A stranger is productive in ten minutes" --taste "It feels fast"
-tyrant goal new "Fast start" --vision ID --label "first use"
-```
-
-- **Goals are found on the way.** While an aim of the vision is not met and none of
-  its goals is open, an agent looks at what is there and suggests up to five goals,
-  each with its own aims. Agents that work on a goal can suggest others too.
-- **You decide.** A goal that was found waits in the inbox until you press Start. One
-  that you discard is not suggested again.
-- **It stops by itself.** If no goal was reached since the last look, or no agent finds
-  another one, you get a card. **Look for more** looks again at any time.
-- **Labels** group goals: a goal can have several, and agents reuse those that exist.
-  The page of a vision is grouped by them, and Command can be filtered.
-
-Goals do not nest further. A vision has goals, and a goal has tasks.
 
 ## Many agents, one repository
 
@@ -257,8 +260,8 @@ Your agents can use it too. `tyrant goal help-agent` prints a short text for you
 `CLAUDE.md` or `AGENTS.md`, so that an agent in any terminal can hand large work
 to Tyrant and pick up the result.
 
-What an agent hands over is a **suggestion**: it waits in your inbox and nothing
-runs until you press Start. The card shows every command the goal would run. The
+What an agent hands over is a **suggestion**: it waits in its vision and nothing
+runs until you press Start. There you see every command the goal would run. The
 command refuses to let agents answer, approve, retry, cancel or merge; for you,
 those need a terminal or `--yes`. This prevents mistakes; it is not a security
 boundary, because any program you run could call Tyrant's local API.

@@ -2,8 +2,8 @@ use crate::{
     agents::{self, Jobs},
     connect, files,
     goals::{
-        self, Aim, Decided, Each, Edit, Goal, Mode, NewTask, RuleEdit, Runner, Saved, Seen, VISION,
-        View, Watch, Which, labels,
+        self, Aim, Decided, Each, Edit, Goal, Mode, NewTask, RuleEdit, Runner, Saved, Seen, View,
+        Watch, Which, labels,
     },
     library::{self, Library, Organization, Session},
     tree::Stat,
@@ -841,10 +841,6 @@ impl App {
                     watch: e.watch.flatten(),
                     vision: e.vision.unwrap_or_default(),
                     labels: e.labels.unwrap_or_default(),
-                    kind: match string(b, "kind") {
-                        kind @ ("" | VISION) => kind.into(),
-                        _ => return Err("Unknown kind of goal".into()),
-                    },
                     by: text(&b["by"], 0, 80, "Use a name of up to 80 characters")?,
                     ..Default::default()
                 };
@@ -859,8 +855,8 @@ impl App {
                 };
                 let plan = flag(&b["plan"])?.unwrap_or(false);
                 let lasts = goal.watch.as_ref().is_some_and(|w| w.minutes > 0);
-                if goal.suggested && (lasts || goal.kind == VISION) {
-                    return Err("Only the human can keep a goal alive or have a vision".into());
+                if goal.suggested && lasts {
+                    return Err("Only the human can keep a goal alive".into());
                 }
                 let each = Some(&b["each"]).filter(|v| !v.is_null()).map(each);
                 let each = each.transpose()?;
