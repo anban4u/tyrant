@@ -657,7 +657,8 @@ const memberList = (i, label) =>
     : '';
 /** A link to what a goal assumed, if the human has not looked yet. */
 function assumedLink(id, key = '') {
-  const n = overview.goals.find((g) => g.id === id)?.assumptions;
+  // A goal that is opened by its link can come before the overview.
+  const n = overview?.goals.find((g) => g.id === id)?.assumptions;
   return n
     ? '<a class="assumed" data-key="assumed' +
         key +
@@ -3134,7 +3135,7 @@ function openShareDialog() {
   $('shareLogin').focus();
   loadShareStatus();
 }
-$('shareStatus').onclick = async (e) => {
+$('phoneStatus').onclick = $('shareStatus').onclick = async (e) => {
   if (e.target.id === 'shareAgain') {
     e.target.disabled = true;
     return loadShareStatus(true);
@@ -3415,6 +3416,35 @@ function editRule(rule = null) {
   $('ruleError').textContent = '';
   if (rule) $(asks ? 'ruleAnswer' : 'ruleText').focus();
 }
+/* The same page on the human's own devices */
+async function loadPhone(refresh) {
+  const box = $('phoneStatus'),
+    step = (text, code) => copyRow([text, code]);
+  box.innerHTML = '<p class="sub">Looking at Tailscale…</p>';
+  try {
+    const s = await api('phone-status', { refresh });
+    box.innerHTML = !s.installed
+      ? step('Install Tailscale on this computer and on your phone, and sign in to the same account on both.')
+      : !s.connected
+        ? step('Turn on Tailscale on this computer.')
+        : !s.listening
+          ? step('Start Tyrant with one more option:', '--phone 4319')
+          : s.url?.startsWith('https:')
+            ? step('Turn on Tailscale on your phone and open this address. Your browser can add it to the home screen.', s.url)
+            : step('Run this once in a terminal on this computer:', 'tailscale serve --bg --https=8443 ' + s.listening);
+    if (s.raw)
+      box.innerHTML = step('Tailscale passes connections on as they are, so nobody can be recognized and Tyrant lets nobody in. Turn it off:', 'tailscale serve reset');
+    else if (s.funnel)
+      box.innerHTML += step('This address is also reachable from the internet. Visitors from there are refused, but turn it off:', 'tailscale funnel reset');
+  } catch (e) {
+    box.textContent = e.message;
+  }
+}
+$('openPhone').onclick = () => {
+  $('phoneDialog').showModal();
+  loadPhone(false);
+};
+$('phoneAgain').onclick = () => loadPhone(true);
 $('openRules').onclick = async () => {
   await loadRules();
   editRule();

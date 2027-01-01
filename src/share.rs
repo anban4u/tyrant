@@ -52,7 +52,7 @@ fn say(status: u16, text: &str) -> Reply {
 }
 
 /// Whether this is a name that only Tailscale gives out.
-fn is_ts(name: &str) -> bool {
+pub fn is_ts(name: &str) -> bool {
     let good = |part: &str| {
         !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     };
@@ -306,7 +306,7 @@ fn entries<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = (&'a String, &'a
 /// `own` and `serve` are what the two commands printed, in which nothing can be relied on.
 /// `served` says that Serve leads here, `funnel` that the internet does too. With `raw` somebody passes
 /// on the connection as it is, with whatever name a visitor gives.
-fn status(port: Option<u16>, installed: bool, own: &Value, serve: &Value) -> Value {
+pub fn status(port: Option<u16>, installed: bool, own: &Value, serve: &Value) -> Value {
     let here = |v: &Value| {
         let target = v.as_str().unwrap_or("");
         let target = target.split_once("://").map_or(target, |(_, rest)| rest);

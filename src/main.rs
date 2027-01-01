@@ -8,6 +8,7 @@ mod host;
 mod library;
 mod machine;
 mod permit;
+mod phone;
 mod share;
 mod sources;
 mod tree;
@@ -26,7 +27,7 @@ const HELP: &str = "Tyrant · local session dashboard
 
   tyrant [serve] [--port 4317] [--data-dir DIR] [--workspace DIR] [--read-only]
                 [--rex] [--peer SSH_ALIAS] [--no-live] [--max-agents 8]
-                [--reserve 10] [--max-hours 6] [--share PORT]
+                [--reserve 10] [--max-hours 6] [--share PORT] [--phone PORT]
   tyrant goal ...    Create, watch and decide goals from a terminal. See: tyrant goal --help
   tyrant claude-usage  Read a Claude status-line event on stdin and store just its limits
   tyrant check       Count local conversations without printing their contents
@@ -41,7 +42,10 @@ directory and its descendants (defaults to the current directory).
 --reserve keeps that percentage of every account's limit for you (0 to 90).
 --max-hours stops an agent that works on one task for longer (1 to 72).
 --share opens a second, read-only port on this computer, for example 4318. It shows
-others the goals you share with them, once you run: tailscale serve --bg 4318";
+others the goals you share with them, once you run: tailscale serve --bg 4318
+--phone opens a port for your own devices, for example 4319, with everything that is here,
+once you run: tailscale serve --bg --https=8443 4319
+Only the Tailscale account that this computer is signed in with gets in.";
 fn main() -> Result<(), Error> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("Missing HOME")?);
     let mut dir = home.join(".tyrant");
@@ -54,6 +58,7 @@ fn main() -> Result<(), Error> {
     let mut capacity: usize = 8;
     let mut reserve: u8 = 10;
     let mut hours: u32 = 6;
+    let mut own = None;
     let mut share: Option<u16> = None;
     let mut run = PathBuf::new();
     let mut mode = "serve";
@@ -92,6 +97,7 @@ fn main() -> Result<(), Error> {
             "--data-dir" => dir = PathBuf::from(args.next().ok_or("Expected data directory")?),
             "--port" => port = args.next().ok_or("Missing port")?.parse()?,
             "--share" => share = Some(args.next().ok_or("Missing port")?.parse()?),
+            "--phone" => own = Some(args.next().ok_or("Missing port")?.parse()?),
             "--workspace" => workspace = PathBuf::from(args.next().ok_or("Expected workspace")?),
             "--read-only" => read_only = true,
             "--rex" => rex = true,
@@ -190,6 +196,13 @@ fn main() -> Result<(), Error> {
     let share = front
         .as_ref()
         .and_then(|s| Some(s.server_addr().to_ip()?.port()));
+    // The human's own devices get here.
+    let pocket = own
+        .map(|port: u16| tiny_http::Server::http(("127.0.0.1", port)))
+        .transpose()?;
+    let own = pocket
+        .as_ref()
+        .and_then(|s| Some(s.server_addr().to_ip()?.port()));
     if !read_only {
         let (hit, hits) = std::sync::mpsc::channel();
         let dispatcher = worker::Dispatcher::new(goals.clone(), &dir, capacity, hit, live);
@@ -226,6 +239,8 @@ fn main() -> Result<(), Error> {
         changes: Default::default(),
         share,
         sharing: Default::default(),
+        phone: own,
+        phoning: Default::default(),
     });
     cli::announce(&dir, &host, &nonce)?;
     println!("Tyrant is listening at http://{host}/");
@@ -237,6 +252,13 @@ fn main() -> Result<(), Error> {
             port,
         });
         thread::spawn(move || door.serve(&front));
+    }
+    if let (Some(pocket), Some(port)) = (pocket, own) {
+        println!(
+            "Your own devices get in at http://127.0.0.1:{port}/ through Tailscale Serve only."
+        );
+        let app = app.clone();
+        thread::spawn(move || Arc::new(phone::Phone::default()).serve(&pocket, port, &app));
     }
     println!("History stays local. Press Ctrl+C to stop.");
     for peer in peers {

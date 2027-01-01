@@ -1,5 +1,5 @@
 /* Run with python3 tests/smoke.py node tests/browser.cjs, with Playwright on NODE_PATH.
-   Arguments: the address, the width and the part: all, machines, attention, each, library or share. */
+   Arguments: the address, the width and the part: all, machines, attention, each, library, share or phone. */
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -1184,6 +1184,60 @@ const width = Number(process.argv[3]);
       assert.match(sent, /^The parser\n\nWork like this:\nFind what would break/);
       errors.length = 0;
     }
+    // The same page on the human's own phone: how to get there, and a decision made from there.
+    async function phone() {
+      const http = require('node:http');
+      const at = 'https://mac.tail1.ts.net/';
+      const tailscale = (state) => {
+        if (state === 'absent') return fs.rmSync(root + '/tailscale', { force: true });
+        fs.copyFileSync(root + '/tailscale-' + state, root + '/tailscale.new');
+        fs.renameSync(root + '/tailscale.new', root + '/tailscale');
+      };
+      await page.goto(process.argv[2] + '/#/command');
+      tailscale('absent');
+      await click('#openPhone');
+      const status = page.locator('#phoneStatus');
+      for (const [state, text, code] of [
+        ['absent', 'Install Tailscale', []],
+        ['stopped', 'Turn on Tailscale on this computer', []],
+        ['idle', 'Run this once', ['tailscale serve --bg --https=8443 ' + port]],
+        ['raw', 'lets nobody in', ['tailscale serve reset']],
+        ['funnel', 'reachable from the internet', [at, 'tailscale funnel reset']],
+        ['served', 'open this address', [at]],
+      ]) {
+        tailscale(state);
+        await click('#phoneAgain');
+        await until(async () => (await status.innerText()).includes(text) && (await status.locator('code').allInnerTexts()).join() === code.join());
+        await fitsIn('#phoneDialog');
+        await targets('#phoneDialog');
+      }
+      await shot('phone');
+      await click('#phoneDialog [data-close]');
+      // What Tailscale Serve does with a request of its owner.
+      await page.route(at + '**', async (route) => {
+        const asked = route.request();
+        const headers = { ...(await asked.allHeaders()), host: 'mac.tail1.ts.net', 'tailscale-user-login': 'me@example.com' };
+        for (const k of Object.keys(headers)) if (k[0] === ':' || k === 'accept-encoding') delete headers[k];
+        const body = asked.postData() || '';
+        if (body) headers['content-length'] = Buffer.byteLength(body);
+        const got = await new Promise((done, fail) => {
+          const to = http.request({ host: '127.0.0.1', port, method: asked.method(), path: new URL(asked.url()).pathname, headers }, (r) => {
+            const parts = [];
+            r.on('data', (d) => parts.push(d));
+            r.on('end', () => done({ status: r.statusCode, headers: r.headers, body: Buffer.concat(parts) }));
+          });
+          to.on('error', fail);
+          to.end(body);
+        });
+        await route.fulfill(got).catch(() => {});
+      });
+      await page.goto(at + '#/goal/' + ids.asks);
+      await page.waitForSelector('#goalHead h1:text("Pick a region")');
+      await fits();
+      await page.locator('.task[data-key="1"] button:text("eu")').click();
+      await until(async () => (await api('goal', { id: ids.asks })).tasks[0].state !== 'asking');
+      await shot('phonegoal');
+    }
     // A goal that someone else may read: the dialog with every state of Tailscale, and their page.
     async function share() {
       const tailscale = (state) => {
@@ -1355,7 +1409,7 @@ const width = Number(process.argv[3]);
       await fitsIn('#command');
     }
     // Checked against servers of their own, at the same time as the rest.
-    const own = { machines, attention, each, library, kept: living, vision: envisioned, better, share }[process.argv[4]];
+    const own = { machines, attention, each, library, kept: living, vision: envisioned, better, share, phone }[process.argv[4]];
     if (own) {
       await own();
       assert.deepEqual(errors, []);

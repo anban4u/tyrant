@@ -4,6 +4,8 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 16:33 Tyrant on your own phone: `--phone PORT` serves the whole page over Tailscale, only to the
+  account that this computer is signed in with. "Use on your phone" in the menu says how.
 - 15:09 "Continue in …" also works while an agent is at work: the copied command stops it
   (`tyrant goal take ID N`) and goes on in its copy of the files. Then "Use my work" or
   "Give it back to an agent". Database version 6.

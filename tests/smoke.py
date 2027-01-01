@@ -2092,7 +2092,7 @@ def tailscale(root,state,port=0):
     if state=='absent':return tool.unlink(missing_ok=True)
     web={TAILNET+':443':dict(Handlers={'/':dict(Proxy=f'http://127.0.0.1:{port}')})}
     serve=dict(served=dict(TCP={'443':dict(HTTPS=True)},Web=web),funnel=dict(TCP={'443':dict(HTTPS=True)},Web=web,AllowFunnel={TAILNET+':443':True}),raw=dict(TCP={'443':dict(TCPForward=f'127.0.0.1:{port}')})).get(state,{})
-    own=dict(BackendState='Stopped' if state=='stopped' else 'Running',Self=dict(DNSName=TAILNET+'.'))
+    own=dict(BackendState='Stopped' if state=='stopped' else 'Running',Self=dict(DNSName=TAILNET+'.',UserID=7),User={'7':dict(LoginName='Me@example.com')})
     # Replaced in one step, because the server may be about to run it.
     new=root/'tailscale.new'
     new.write_text(f'''#!{sys.executable} -IS
@@ -2118,6 +2118,35 @@ def visit(port,path,*who,host=None,method='GET',body=None,**headers):
     out=r.status,r.headers,r.read().decode()
     c.close()
     return out
+def phone(root,data):
+    """The human's own devices get everything, and nobody else gets anything."""
+    with socket.socket() as s:
+        s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+    tailscale(root,'served',port)
+    me,at='me@example.com',TAILNET+':8443'
+    with served(root,'--phone',str(port)):
+        s,h,page=visit(port,'/',me,host=at)
+        assert s==200 and token in page and "default-src 'self'" in h['Content-Security-Policy']
+        for path in ('/app.js','/goals.js','/text.js','/style.css','/logo.svg','/manifest.json'):assert visit(port,path,me,host=at)[0]==200,path
+        def post(*who,host=at,name='overview',**more):
+            head={'Origin':'https://'+at,'X-Tyrant':token,'Content-Type':'application/json',**more}
+            return visit(port,'/api/'+name,*who,host=host,method='POST',body=b'{}',**head)
+        assert post(me)[0]==200 and json.loads(post('ME@Example.com')[2])
+        # A page elsewhere, or without the key of this run, does nothing even for the human.
+        for more in ({'Origin':'https://evil.example'},{'Origin':'http://'+at},{'Origin':base},{'X-Tyrant':'x'},{'Content-Type':'text/plain'},{'Sec-Fetch-Site':'cross-site'}):
+            assert post(me,**more)[0]==403,more
+        for who,more in [((),{}),(('bob@example.com',),{}),((me,'bob@example.com'),{}),((me,me),{}),((me,),{'Tailscale-Funnel-Request':'?1'}),((me,),dict(host=f'127.0.0.1:{port}')),((me,),dict(host='evil.example')),((me,),dict(host='other.tail1.ts.net'))]:
+            host=more.pop('host',at)
+            for s,_,text in (visit(port,'/',*who,host=host,**more),post(*who,host=host,**more)):
+                assert s==403 and token not in text,(who,more)
+        # The page of this computer does not take names from Tailscale.
+        assert visit(int(base.rsplit(':',1)[1]),'/',me,host=at)[0]==403
+        assert api('phone-status')['url']==f'https://{TAILNET}/' and api('phone-status')['listening']==port
+    # Where a visitor can say who they are, nobody gets in. The same without Tailscale.
+    for state in ('raw','stopped','idle','absent'):
+        tailscale(root,state,port)
+        with served(root,'--phone',str(port)):assert visit(port,'/',me,host=at)[0]==403,state
+    looked(root)
 def share(root,data):
     """What others may read, and that nobody gets further."""
     alice,bob='alice@example.com','bob@example.com'
@@ -2576,19 +2605,29 @@ def shared(root):
     until(lambda:states(g)==['done','done','asking','running'] and states(other)==['done'])
     return dict(ids=dict(shop=g,other=other),root=str(root),port=port)
 
+def pocket(root):
+    """Tailscale in every state for the page on the human's own devices, and a question to answer there."""
+    port=api('phone-status')['listening']
+    for state in ('stopped','idle','served','funnel','raw'):
+        tailscale(root,state,port)
+        (root/'tailscale').rename(root/('tailscale-'+state))
+    g=create('Pick a region','[fake:ask]')
+    settle(g,'asking')
+    return dict(ids=dict(asks=g),root=str(root),port=port)
+
 def browser(width,part,*command):
     with home() as root:
         usage(root)
         for name in ('loft','barn'):machine(root,name)
         (root/'machines/loft/.claude-work/projects').mkdir(parents=True)
-        with served(root,'--max-agents','64',*(['--share','0'] if part=='share' else []),live=True) as up:
+        with served(root,'--max-agents','64',*(['--share','0'] if part=='share' else ['--phone','0'] if part=='phone' else []),live=True) as up:
             indexed()
             if part=='machines':guided(root)
             if part=='all':
                 # A folder for the suggestions of the dialog.
                 (root/'workspace/lately').mkdir()
                 (root/'.codex/sessions'/f'rollout-{B[:-1]}3.jsonl').write_text(json.dumps(dict(type='session_meta',timestamp='2020-01-01T10:00:00Z',payload=dict(id=B[:-1]+'3',cwd=str(root/'workspace/lately'))))+'\n'+json.dumps(dict(type='response_item',timestamp='2020-01-01T10:00:00Z',payload=dict(type='message',role='user',content='Look at the invoices')))+'\n')
-            seeds=json.dumps(dict(root=str(root)) if part=='machines' else dict(root=str(root),vision=elsewhere()) if part=='library' else matters(width) if part=='attention' else lists(width,root) if part=='each' else shared(root) if part=='share' else living(width,root) if part=='kept' else envisioned(width,root) if part=='vision' else improved(width,root) if part=='better' else dict(board(width,root/'.tyrant'),root=str(root)))
+            seeds=json.dumps(dict(root=str(root)) if part=='machines' else dict(root=str(root),vision=elsewhere()) if part=='library' else matters(width) if part=='attention' else lists(width,root) if part=='each' else shared(root) if part=='share' else pocket(root) if part=='phone' else living(width,root) if part=='kept' else envisioned(width,root) if part=='vision' else improved(width,root) if part=='better' else dict(board(width,root/'.tyrant'),root=str(root)))
             p=subprocess.Popen([*command,base,width,part],env=dict(os.environ,TYRANT_GOALS=seeds))
             try:
                 while p.poll() is None:
@@ -2634,7 +2673,7 @@ def leave(*_):
     sys.exit(1)
 
 # The longest first, so that none of them is left to run alone at the end.
-PARTS=dict(taken=taken,cli=cli,library=library,better=better,kept=kept,aimed=aimed,share=share,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,again=again,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
+PARTS=dict(phone=phone,taken=taken,cli=cli,library=library,better=better,kept=kept,aimed=aimed,share=share,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,again=again,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
 def main():
     args=sys.argv[1:]
     if args[:1]==['demo']:return demo(int((args[1:] or [4318])[0]))
@@ -2642,7 +2681,7 @@ def main():
     if args[:1]==['browser']:browser(*args[1:])
     elif args and args[0] in PARTS:
         with home() as root:PARTS[args[0]](root,root/'.tyrant')
-    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Attention at','attention'),('Width','all'),('Machines at','machines'),('Items at','each'),('Library at','library'),('Kept alive at','kept'),('Vision at','vision'),('Better at','better'),('Sharing at','share')) for w in ('1360','768','390')})
+    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Attention at','attention'),('Width','all'),('Machines at','machines'),('Items at','each'),('Library at','library'),('Kept alive at','kept'),('Vision at','vision'),('Better at','better'),('Sharing at','share'),('Phone at','phone')) for w in ('1360','768','390')})
     else:
         together({name:[name] for name in PARTS})
         print('Tyrant smoke checks passed')

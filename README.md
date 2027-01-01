@@ -99,6 +99,7 @@ stays out of your way. What agents suggest waits in its vision instead: it is ne
 | Keep agents that work the way you like, and improve | [A library of agents](docs/guide.md#a-library-of-agents) |
 | Use more machines over SSH | [Other machines](docs/guide.md#other-machines) |
 | Do all of this from a terminal, or let your agents hand over work | [From a terminal](docs/guide.md#from-a-terminal-and-from-other-agents) |
+| Use Tyrant on your own phone | [Use it on your phone](docs/guide.md#use-it-on-your-phone) |
 | Let someone follow a goal over your private network | [Share a goal](docs/guide.md#share-a-goal) |
 | Find and read any Codex, Claude Code, Gemini CLI or OpenCode conversation | [Browsing sessions](docs/guide.md#browsing-sessions) |
 | Change a setting, or fix a problem | [Options](docs/guide.md#options), [Troubleshooting](docs/guide.md#troubleshooting) |
@@ -124,7 +125,7 @@ The [guide](docs/guide.md) has every detail.
 An early personal tool, developed on macOS. The tests use fake agents, including a
 run of 1,000 tasks. With real agents, goals and a vision were tried on small repositories
 with Claude Code only. Linux should work but is untested, and so is Windows. Other
-machines and sharing were tested only with a simulated SSH and Tailscale.
+machines, sharing and the phone were tested only with a simulated SSH and Tailscale.
 
 ## Development
 

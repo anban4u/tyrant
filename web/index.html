@@ -6,6 +6,7 @@
     <meta name="tyrant" content="__NONCE__" />
     <title>Tyrant</title>
     <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <link rel="manifest" href="/manifest.json" />
     <link rel="stylesheet" href="/style.css" />
     <script defer src="/text.js"></script>
     <script defer src="/app.js"></script>
@@ -33,6 +34,7 @@
             <button id="openLibrary">Saved agents</button>
             <button id="openRules">Rules</button>
             <button id="openScores">Scorecard</button>
+            <button id="openPhone">Use on your phone</button>
             <button id="rex" hidden>Rex panes</button>
             <button id="bell" aria-pressed="false">Notify me <small id="bellState"></small></button>
             <p id="keys">J K move · 1–9 choose</p>
@@ -655,6 +657,20 @@
         <p class="error" id="shareError" role="alert"></p>
         <div class="row actions"><button class="primary" id="saveShare">Share</button></div>
       </form>
+    </dialog>
+    <dialog id="phoneDialog" aria-labelledby="phoneTitle">
+      <div class="spread">
+        <h1 id="phoneTitle">Use on your phone</h1>
+        <button type="button" class="close" data-close aria-label="Close">
+          <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><path d="M2 2l8 8M10 2l-8 8" /></svg>
+        </button>
+      </div>
+      <p class="sub">
+        Over your private Tailscale network, with everything that is here. Only the account that this
+        computer is signed in with gets in.
+      </p>
+      <div id="phoneStatus" role="status"></div>
+      <div class="row actions"><button id="phoneAgain">Check again</button></div>
     </dialog>
     <dialog id="scoresDialog" aria-labelledby="scoresTitle">
       <div class="spread">

@@ -251,6 +251,28 @@ Do not publish the share port in any other way: Tyrant trusts the name that
 Tailscale puts on each request. Visitors from the public internet (Tailscale
 Funnel) are refused.
 
+## Use it on your phone
+
+You get the whole page on your own phone, over your private
+[Tailscale](https://tailscale.com) network. Nothing is opened to the internet.
+
+1. Install Tailscale on the phone and sign in to the same account as on this
+   computer.
+2. Start Tyrant with `--phone 4319`.
+3. Run `tailscale serve --bg --https=8443 4319` once. Tyrant never changes your
+   Tailscale settings itself. Tailscale may ask you to turn on HTTPS for your
+   network first.
+4. Open **More → Use on your phone** in Tyrant. It shows the address. Your browser
+   can add it to the home screen.
+
+Whoever gets in can do all that you can, so Tyrant lets in only the account that
+this computer is signed in to Tailscale with. Everyone else in your network, and
+visitors from the public internet (Tailscale Funnel), are refused. So is everybody
+while Tailscale forwards plain TCP to this port, because names could then be made
+up. A lost phone stays signed in: remove it in the Tailscale admin console.
+
+To turn it off: `tailscale serve --https=8443 off`.
+
 ## From a terminal, and from other agents
 
 While `tyrant serve` runs, `tyrant goal` does the same from a shell:
@@ -345,7 +367,7 @@ program, Tyrant says so and asks before it uses it.
 ```text
 tyrant [serve] [--port 4317] [--data-dir DIR] [--workspace DIR] [--read-only]
               [--rex] [--peer SSH_ALIAS] [--no-live] [--max-agents N]
-              [--max-hours N] [--share PORT]
+              [--max-hours N] [--share PORT] [--phone PORT]
               [--reserve PERCENT]
 tyrant goal           Create, watch and answer goals. See tyrant goal --help
 tyrant check          Count local conversations without printing their contents
@@ -361,6 +383,7 @@ tyrant claude-usage   Read a Claude status-line event on stdin and store just it
 | `--max-hours N` | An agent that works longer than this on one task is stopped. 1 to 72, default 6 |
 | `--reserve P` | Goal agents leave this percentage of every account's limit for you. 0 to 90, default 10 |
 | `--share PORT` | Serves shared goals, read-only, for Tailscale to pass on. Off by default. See [Share a goal](#share-a-goal) |
+| `--phone PORT` | Serves the whole page to your own devices, for Tailscale to pass on. Off by default. See [Use it on your phone](#use-it-on-your-phone) |
 | `--read-only` | Disables every agent action. Organization edits still work |
 | `--no-live` | Skips live status and account checks. History scanning stays on |
 | `--data-dir DIR` | Where Tyrant keeps its own files. Defaults to `~/.tyrant` |

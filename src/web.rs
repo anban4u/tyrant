@@ -38,6 +38,9 @@ pub struct App {
     /// Where others may read goals, if anywhere.
     pub share: Option<u16>,
     pub sharing: crate::share::Status,
+    /// Where Serve finds the page for the human's own devices, if anywhere.
+    pub phone: Option<u16>,
+    pub phoning: crate::share::Status,
 }
 /// What a goal branch holds, as of `at`.
 pub struct Changes {
@@ -283,8 +286,12 @@ impl App {
             j.look_around(&lib)
         }
     }
-    pub fn handle(&self, mut req: Request) {
-        if field(&req, "Host") != Some(&self.host)
+    pub fn handle(&self, req: Request) {
+        self.serve(req, &self.host, &format!("http://{}", self.host))
+    }
+    /// Answer a request that has to be for `host`, from a page of `origin`. Who sent it is known.
+    pub fn serve(&self, mut req: Request, host: &str, origin: &str) {
+        if field(&req, "Host") != Some(host)
             || field(&req, "Sec-Fetch-Site").is_some_and(|v| !matches!(v, "none" | "same-origin"))
         {
             return respond(req, 403, "text/plain", "Access denied");
@@ -321,6 +328,13 @@ impl App {
                     "text/css; charset=utf-8",
                     include_str!("../web/style.css"),
                 ),
+                // For the home screen of a phone.
+                "/manifest.json" => respond(
+                    req,
+                    200,
+                    "application/manifest+json",
+                    include_str!("../web/manifest.json"),
+                ),
                 "/logo.svg" | "/favicon.ico" => {
                     respond(req, 200, "image/svg+xml", include_str!("../web/logo.svg"))
                 }
@@ -328,7 +342,7 @@ impl App {
             };
         }
         if req.method() != &Method::Post
-            || field(&req, "Origin") != Some(format!("http://{}", self.host).as_str())
+            || field(&req, "Origin") != Some(origin)
             || field(&req, "X-Tyrant") != Some(&self.nonce)
             || field(&req, "Content-Type") != Some("application/json")
         {
@@ -525,6 +539,7 @@ impl App {
             }
             "/api/folders" => Ok(json!({"folders":self.folders()?})),
             "/api/share-status" => Ok(self.sharing.get(self.share, b["refresh"] == true)),
+            "/api/phone-status" => Ok(self.phoning.get(self.phone, b["refresh"] == true)),
             // What `tyrant goal` needs to know before it can ask for anything.
             "/api/settings" => {
                 Ok(json!({"root":self.root,"profiles":self.profiles,"readOnly":self.read_only}))
