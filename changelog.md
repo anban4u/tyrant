@@ -4,6 +4,8 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 13:17 A vision says that it is one, on its page and in the list. The calmer design had
+  dropped the word, and its owner could not tell.
 - 12:42 A calmer dashboard (`web/`), drawn first with Claude Design. Of what needs the
   human one card is open, the others are a line each. A goal is a line with one status.
   The tasks of a long goal are shown one group at a time, and activity and notes wait

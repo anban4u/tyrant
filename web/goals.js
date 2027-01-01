@@ -1244,6 +1244,7 @@ function goalMarkup(g, look = '') {
     '"><strong><span>' +
     esc(g.title) +
     '</span>' +
+    (vision ? '<small>Vision</small>' : '') +
     (busy ? '<i class="dot s1" role="img" aria-label="' + busy + ' running" title="' + busy + ' running"></i>' : '') +
     '</strong>' +
     (vision
@@ -1765,7 +1766,7 @@ function renderHead() {
       (quiet(g) || suggested || !live(g) ? '' : bar(g)) +
       '<div class="stats">' +
       (quiet(g) || !live(g) ? '' : '<b>' + c.done + ' of ' + live(g) + ' done</b>') +
-      (vision ? '<b>' + esc(metText(g) || 'Vision') + '</b>' : '') +
+      (vision ? '<b>Vision</b>' + (metText(g) && '<span>' + esc(metText(g)) + '</span>') : '') +
       (state ? pill(...state) : '') +
       (g.watch && !changed?.merged && g.state === 'active' ? watchPill(g) : '') +
       waitPill(g) +

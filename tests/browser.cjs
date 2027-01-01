@@ -935,7 +935,7 @@ const width = Number(process.argv[3]);
       const order = await page.locator('#goalRows a').evaluateAll((all) => all.map((a) => a.className));
       assert.match(order[0], /vision/);
       assert.ok(order.filter((c) => /below/.test(c)).length >= 2);
-      assert.match(await row(ids.vision).innerText(), /1 of 3 aims/);
+      assert.match(await row(ids.vision).innerText(), /Vision\s+1 of 3 aims/);
       const found = page.locator('#inbox .card', { hasText: 'Suggested goal' }).filter({ hasText: 'A shop that people love ' + width });
       assert.match(await found.innerText(), /Make sell\.txt[\s\S]*Done when[\s\S]*test -f sell\.txt/);
       const taste = card('taste', ids.taste);
@@ -973,6 +973,7 @@ const width = Number(process.argv[3]);
       await click('.crumb [data-key=vision]');
 
       await page.waitForSelector('#leadingRows h3:text("speed")');
+      assert.match(await page.innerText('#goalHead .stats'), /^Vision\s/);
       assert.deepEqual(await page.locator('#leadingRows h3').allInnerTexts(), ['files', 'first use', 'speed']);
       await fitsIn('#goalView');
       await targets('#goalView');
