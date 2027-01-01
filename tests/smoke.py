@@ -46,10 +46,11 @@ def work(prompt):
  pause=re.search(r'\[fake:sleep:(\d+)\]',own)
  if pause:time.sleep(int(pause.group(1)))
  # Aims that need a file, for an agent that judges them or looks for goals.
- if 'Find out whether this' in own:
+ told=(Path.home()/'demo.json').exists()
+ if not told and 'Find out whether this' in own:
   aims=re.findall(r'^(\d+)\. .*\[fake:needs:([^\]]+)\]',own,re.M)
   return dict(done,aims=[dict(aim=int(n),met=Path(f).exists(),proof=('Saw ' if Path(f).exists() else 'There is no ')+f) for n,f in aims])
- if 'what to do next' in own:
+ if not told and 'what to do next' in own:
   missing=[f for f in re.findall(r'^Aim \d+: .*\[fake:needs:([^\]]+)\]',own,re.M) if not Path(f).exists()]
   return dict(done,goals=[dict(title='Make '+f,brief='Add the file.',done=[dict(aim='It is there [fake:needs:'+f+']'),dict(aim='It is a file',command='test -f '+f)],why='The vision needs it',labels=['files'],write=True) for f in missing])
  # Files to write: from a marker, or by the title of the task.
@@ -72,7 +73,8 @@ def work(prompt):
  # The demo writes down what each of its tasks reports.
  script=Path.home()/'demo.json'
  if script.exists():
-  key='Plan: '+prompt.splitlines()[0].removeprefix('# Goal: ') if planning else title
+  about=prompt.splitlines()[0].removeprefix('# Goal: ')
+  key='Plan: '+about if planning else 'Test: '+about if 'Find out whether this' in own else 'Discover: '+about if 'what to do next' in own else title
   told=json.loads(script.read_text()).get(key,{})
   time.sleep(told.pop('sleep',0))
   done['notes']=[]
@@ -2314,6 +2316,28 @@ def demo(port):
             goal(action='state',id=g,state='paused')
             for title in ['Update imports in the web client','Update imports in the background jobs','Rename the database views','Remove the old name from the docs']:
                 goal(action='add-task',id=g,title=title,brief='Use the new module name. Leave the alias alone.',after=[2])
+            # A vision: what agents found for it, what is reached, what runs and what waits for taste.
+            app=root/'workspace/notes'
+            (app/'tools').mkdir(parents=True)
+            (app/'tools/check_sync').write_text('#!/bin/sh\nexit 0\n')
+            (app/'tools/check_sync').chmod(0o700)
+            trust='A notes app that people trust with everything'
+            script['Test: '+trust]=dict(summary='One of two aims is met.',aims=[dict(aim=1,met=True,proof='The start page has one button and the search field. Both steps took three clicks.'),dict(aim=3,met=False,proof='Editing works offline. Search and images still ask the server.')])
+            script['Discover: '+trust]=dict(summary='Two gaps are left.',goals=[
+                dict(title='Search without a connection',brief='Search asks the server for every word. Keep an index on the device and use it when there is no connection.',why='Search is the part that people miss most when they are offline.',done=[dict(aim='Search finds the same notes with and without a connection',command='./tools/check_sync search'),dict(aim='The index is updated when a note changes on another device')],labels=['offline'],write=True),
+                dict(title='Show images without a connection',brief='Images are loaded from the server every time. Keep those of recent notes on the device.',why='A note without its images looks broken.',done=[dict(aim='Images of the last 200 notes open without a connection')],labels=['offline'],write=True)])
+            v=add(trust,'People lose notes in other apps and stop trusting them. Ours has to work everywhere, always. No accounts, no cloud lock-in.',[],cwd='notes',write=False,kind='vision',watch=dict(aims=[dict(text='A new person writes a note and finds it again within a minute'),dict(text='No note is lost when two devices change it',command='./tools/check_sync'),dict(text='Everything works without a connection'),dict(text='It feels calm and instant',taste=True)]))
+            until(lambda:sum(i['kind']=='goal' for i in api('overview')['inbox'])==2)
+            part=dict(cwd='notes',vision=v)
+            g=add('Open any note in under a second','Large notes take four seconds.',[job('Load the text before the images','The text is there after 0.3 seconds.')],labels=['speed'],**part)
+            reach(g,lambda s:set(s)=={'done'})
+            goal(action='state',id=g,state='done')
+            script['Test: A calmer first screen']=dict(summary='The aim is met.',aims=[dict(aim=1,met=True,proof='One button, the search field and the last five notes.')])
+            g=add('A calmer first screen','New people see eleven buttons. Keep what they need on the first day.',[job('Remove what is not needed on the first day','Eight buttons moved into the menu.')],labels=['first use'],watch=dict(aims=[dict(text='Nothing on the first screen needs an explanation'),dict(text='The colours are calm',taste=True)]),**part)
+            until(lambda:inbox(g))
+            add('Import notes from other apps','People bring years of notes. Nothing may get lost on the way.',[
+                job('Read the export of the three largest apps','All three can be read. One has no dates.'),
+                job('Keep folders and dates','Mapping folders to labels.',sleep=2400)],labels=['first use'],watch=dict(aims=[dict(text='Every note of a sample export arrives with its date')]),**part)
             # A plan to approve.
             script['Plan: Add offline mode to the notes app']=dict(summary='Five tasks. Storage comes first, sync and the status badge can then run side by side.',tasks=[
                 dict(title='Store notes in a local database',brief='Keep every note and its last synced version on the device.'),
@@ -2321,7 +2345,7 @@ def demo(port):
                 dict(title='Resolve edits to the same note',brief='Keep both versions when two devices changed one note, and let the user choose.',after=[2]),
                 dict(title='Show the sync status of each note',brief='A small badge: synced, waiting or in conflict.',after=[1]),
                 dict(title='Test the app with the network switched off',brief='Cover start, edit, delete and reconnect.',after=[2,3,4])])
-            add('Add offline mode to the notes app','Notes must open and save without a connection and sync when it returns.',[],plan=True)
+            add('Add offline mode to the notes app','Notes must open and save without a connection and sync when it returns.',[],plan=True,labels=['offline'],**part)
             # Two questions, with work waiting behind them.
             g=add('Prepare version 2.0 of the command line tool','Collect the breaking changes, write the upgrade guide and build the release.',[
                 job('Collect the breaking changes','Seven breaking changes since 1.8. Two affect the configuration file.',notes=['The configuration key "output" was renamed to "format".']),

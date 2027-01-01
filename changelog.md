@@ -4,6 +4,8 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 09:19 A short README that explains the idea with one diagram, and a guide with every
+  detail (`docs/guide.md`). New pictures; the demo has a vision (`smoke.py demo`).
 - 09:04 Every goal can say what done means, as a list of aims that a command, an agent or
   the human verifies, tested in that order before the merge. Work goes on until all are
   met (`src/goals/watch.rs`, **Done when**, `--aim`, `--test`, `--taste`, `tyrant goal

@@ -381,3 +381,25 @@ In rough order:
    binding ever redirects a prompt to the focused terminal.
 7. Tyrant restarts and rediscovers a conversation through both the agent and
    Rex: one row, with its original name, group and labels.
+
+## Where things are
+
+| Path | Responsibility |
+| --- | --- |
+| `src/main.rs` | Arguments, startup, background threads |
+| `src/sources.rs` | Discover and parse each agent's native history |
+| `src/library.rs` | Session model, search text, persistent organization |
+| `src/agents.rs` | Launch and control managed Codex and Claude Code sessions |
+| `src/connect.rs` | Live status, SSH peers, optional Rex integration |
+| `src/usage.rs` | Accounts, limit windows, Claude status-line capture |
+| `src/goals.rs`, `src/goals/` | Goals, visions, aims, tasks, notes and events; prompts and reports; many items, the library, rules, scorecard |
+| `src/files.rs` | File patterns |
+| `src/worker.rs` | Runs goal agents and decides what starts next |
+| `src/machine.rs`, `src/host.rs` | Agents on other machines: this side and the far side |
+| `src/tree.rs` | Git worktrees, landing and merging |
+| `src/cli.rs` | `tyrant goal` |
+| `src/share.rs` | The read-only page for people you share a goal with |
+| `src/web.rs` | HTTP API and embedded page |
+| `web/` | The dashboard: plain HTML, CSS and JavaScript, no build step |
+| `scripts/` | Claude status-line wrapper |
+| `docs/design.md` | Design, current state and roadmap |

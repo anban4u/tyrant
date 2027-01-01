@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 330" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="t">How Tyrant works</title>
+  <desc id="d">A vision finds goals, and a goal starts tasks for agents. When the tasks are over, the aims of the goal are tested, and what is missing starts more tasks. When its goals are reached, the aims of the vision are tested, and what is missing leads to more goals. You start goals, answer questions, judge taste and merge.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M1 1l8 4-8 4z" fill="#274bc8"/></marker>
+    <marker id="b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M1 1l8 4-8 4z" fill="#9a5b00"/></marker>
+  </defs>
+  <rect x="1" y="1" width="878" height="328" rx="14" fill="#f4f6fa" stroke="#dfe3ea"/>
+  <g fill="#fff" stroke="#d5dae3">
+    <rect x="30" y="34" width="210" height="140" rx="10"/>
+    <rect x="335" y="34" width="210" height="140" rx="10"/>
+    <rect x="648" y="42" width="210" height="140" rx="10"/>
+    <rect x="640" y="34" width="210" height="140" rx="10"/>
+  </g>
+  <g font-size="19" font-weight="700" fill="#15181d">
+    <text x="48" y="68">Vision</text><text x="353" y="68">Goal</text><text x="658" y="68">Tasks</text>
+  </g>
+  <g font-size="13" fill="#5b6472">
+    <text x="48" y="90">where you want to get</text><text x="353" y="90">one outcome on the way</text><text x="658" y="90">one agent, one sitting each</text>
+  </g>
+  <g font-size="13.5" fill="#15181d">
+    <text x="66" y="136">New people get it alone</text><text x="66" y="158">It feels calm</text>
+    <text x="371" y="136">cargo test passes</text><text x="371" y="158">Every option is explained</text>
+    <text x="658" y="136">Write the setup page</text><text x="658" y="158">Test the setup page</text>
+  </g>
+  <g fill="none" stroke="#1b7a43" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M48 132l3 3.500 6-7M48 154l3 3.500 6-7M353 132l3 3.500 6-7M353 154l3 3.500 6-7"/>
+  </g>
+  <text x="48" y="114" font-size="12" fill="#5b6472">done when</text><text x="353" y="114" font-size="12" fill="#5b6472">done when</text>
+  <g stroke="#274bc8" stroke-width="2.200" fill="none" marker-end="url(#a)">
+    <path d="M244 84H328"/><path d="M549 84H633"/>
+  </g>
+  <g font-size="13" font-weight="600" fill="#274bc8" text-anchor="middle"><text x="286" y="74">finds</text><text x="591" y="74">starts</text></g>
+  <g stroke="#9a5b00" stroke-width="2.200" fill="none" stroke-dasharray="5 5" marker-end="url(#b)">
+    <path d="M735 186V204a10 10 0 0 1-10 10H465a10 10 0 0 1-10-10V181"/>
+    <path d="M425 178V204a10 10 0 0 1-10 10H145a10 10 0 0 1-10-10V181"/>
+  </g>
+  <g font-size="13" font-weight="600" fill="#9a5b00" text-anchor="middle">
+    <text x="595" y="234">all aims met? if not, more tasks</text><text x="280" y="234">all aims met? if not, more goals</text>
+  </g>
+  <rect x="30" y="258" width="820" height="46" rx="10" fill="#17337f"/>
+  <text x="440" y="287" font-size="15" fill="#fff" text-anchor="middle"><tspan font-weight="700">You</tspan> set the aims, start goals, answer questions, judge taste and merge</text>
+</svg>
