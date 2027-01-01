@@ -122,11 +122,13 @@ fn identity(dir: &Path) -> Vec<&'static str> {
     .flat_map(|(_, value)| ["-c", value])
     .collect()
 }
-/// Run `f` again while another Git process holds a lock.
+/// Run `f` again while another Git process holds a lock, or is in the middle of adding a worktree.
 fn patient<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
     for i in 1..8 {
         match f() {
-            Err(e) if e.contains("lock") => thread::sleep(Duration::from_millis(100 * i)),
+            Err(e) if e.contains("lock") || e.contains("commondir") => {
+                thread::sleep(Duration::from_millis(100 * i))
+            }
             other => return other,
         }
     }

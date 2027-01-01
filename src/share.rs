@@ -553,7 +553,7 @@ mod tests {
         .unwrap();
         db.execute("INSERT INTO answers VALUES(?,'x','x')", [&p.id])
             .unwrap();
-        db.execute("INSERT INTO machines(name,slots,added) VALUES('x',1,1)", [])
+        db.execute("INSERT INTO machines(name,slots) VALUES('x',1)", [])
             .unwrap();
         db.execute("INSERT INTO accounts(agent,profile) VALUES('x','x')", [])
             .unwrap();

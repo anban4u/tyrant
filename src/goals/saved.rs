@@ -153,17 +153,20 @@ impl Store {
     /// All of them with their record: the tasks since the last change of how they work, as the
     /// scorecard counts them.
     pub fn saved_agents(&self) -> Result<Vec<Value>> {
-        let sql = "SELECT s.*,
+        let first = scores::FIRST;
+        let record = format!(
+            "FROM outcomes o JOIN tasks t ON t.goal=o.goal AND t.n=o.n
+             WHERE t.who=s.id AND o.at>=s.changed AND {first}"
+        );
+        let sql = format!("SELECT s.*,
             (SELECT count(*) FROM tasks t JOIN goals g ON g.id=t.goal WHERE who=s.id AND g.state!='done'
              AND t.state NOT IN ('done','cancelled')) open,
-            (SELECT count(*) FROM outcomes WHERE who=s.id AND at>=s.changed AND retries=0
-             AND result NOT IN ('limited','asked','cancelled')) fresh,
-            (SELECT count(*) FROM outcomes WHERE who=s.id AND at>=s.changed AND retries=0
-             AND result='passed') passed,
+            (SELECT count(*) {record} AND o.result NOT IN ('limited','asked','cancelled')) fresh,
+            (SELECT count(*) {record} AND o.result='passed') passed,
             (SELECT json_object('fresh',fresh,'passed',passed) FROM versions WHERE saved=s.id AND how!=s.how
              ORDER BY id DESC LIMIT 1) before
-            FROM saved s WHERE NOT gone ORDER BY name COLLATE NOCASE";
-        collect(&self.db.lock().unwrap(), sql, [], |r| {
+            FROM saved s WHERE NOT gone ORDER BY name COLLATE NOCASE");
+        collect(&self.db.lock().unwrap(), &sql, [], |r| {
             let s = saved(r)?;
             Ok(
                 json!({"id":r.get::<_, i64>("id")?,"name":s.name,"good":s.good,"how":s.how,

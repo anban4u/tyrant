@@ -3,6 +3,9 @@ use super::*;
 
 /// What the work was, and not the account or the task.
 const BAD: [&str; 4] = ["rejected", "check", "conflict", "failed"];
+/// Whether nobody had failed the task of an outcome `o` before.
+pub(super) const FIRST: &str = "NOT EXISTS(SELECT 1 FROM outcomes WHERE goal=o.goal AND n=o.n
+    AND rowid<o.rowid AND result IN ('rejected','check','conflict','failed'))";
 
 /// Note how the last attempt at a task ended. Only the first word about an attempt counts, so work
 /// that the human accepts although it failed still failed.
@@ -10,29 +13,11 @@ pub(super) fn note(tx: &Transaction, id: &str, t: &Task, result: &str) -> Result
     let Some(r) = t.runner.as_ref().filter(|_| !t.run.is_empty()) else {
         return Ok(());
     };
-    let sql = format!(
-        "INSERT OR IGNORE INTO outcomes(run,at,goal,n,machine,agent,profile,model,kind,result,seconds,who,retries)
-         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,count(*) FROM outcomes
-         WHERE goal=?3 AND n=?4 AND result IN ('{}')",
-        BAD.join("','")
-    );
-    tx.execute(
-        &sql,
-        params![
-            t.run,
-            now(),
-            id,
-            t.n,
-            r.machine,
-            r.agent,
-            r.profile,
-            t.model,
-            t.kind,
-            result,
-            t.took,
-            t.who
-        ],
-    )?;
+    // The agent may have named its session since `t` was read.
+    let sql = "INSERT OR IGNORE INTO outcomes(run,at,goal,n,agent,model,result,seconds,session)
+        SELECT ?,?,goal,n,?,?,?,?,session FROM tasks WHERE goal=? AND n=?";
+    let row = params![t.run, now(), r.agent, t.model, result, t.took, id, t.n];
+    tx.execute(sql, row)?;
     Ok(())
 }
 pub(super) fn median(mut all: Vec<i64>) -> Option<f64> {
@@ -53,10 +38,13 @@ struct Score {
 impl Store {
     /// The work of the last `days`, by agent and model. Plans and reviews are no work.
     pub fn scores(&self, days: i64) -> Result<Vec<Value>> {
-        let sql = "SELECT agent,model,goal,n,result,seconds,retries FROM outcomes
-            WHERE kind='work' AND at>? AND result!='cancelled'";
+        let sql = format!(
+            "SELECT o.agent,o.model,o.goal,o.n,o.result,o.seconds,{FIRST} FROM outcomes o
+             JOIN tasks t ON t.goal=o.goal AND t.n=o.n
+             WHERE t.kind='work' AND o.at>? AND o.result!='cancelled' ORDER BY o.rowid"
+        );
         let db = self.db.lock().unwrap();
-        let mut query = db.prepare(sql)?;
+        let mut query = db.prepare(&sql)?;
         let mut rows = query.query([now() - days * 86_400_000])?;
         let mut all: BTreeMap<(String, String), Score> = BTreeMap::new();
         while let Some(r) = rows.next()? {
@@ -67,7 +55,7 @@ impl Store {
             if !matches!(result.as_str(), "limited" | "asked") {
                 s.tasks.insert((r.get(2)?, r.get(3)?));
                 s.seconds.push(r.get(5)?);
-                if r.get::<_, i64>(6)? == 0 {
+                if r.get(6)? {
                     s.fresh += 1;
                     s.passed += i64::from(result == "passed")
                 }

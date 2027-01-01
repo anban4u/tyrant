@@ -535,7 +535,8 @@ def outcomes(data,*rows):
         for i,end in enumerate(ends):
             n=len(all_)
             all_.append((f'old-{n}-1',at-n*60000,'old',n,agent,model,end,int(60*minutes*(.5+i/len(ends)))))
-    edit(data,"INSERT INTO outcomes(run,at,goal,n,machine,agent,profile,model,kind,result,seconds,retries) VALUES(?,?,?,?,'',?,'',?,'work',?,?,0)",all_)
+    edit(data,"INSERT OR IGNORE INTO tasks(goal,n,title,brief,kind,state,created,updated) VALUES('old',?,'','','work','done',1,1)",[(i,) for i in range(len(all_))])
+    edit(data,"INSERT INTO outcomes(run,at,goal,n,agent,model,result,seconds) VALUES(?,?,?,?,?,?,?,?)",all_)
 def lists(width,root):
     """Files for a goal with a task for each, a goal of 450 tasks, a question, and a scorecard."""
     data=root/'.tyrant'
@@ -987,7 +988,7 @@ def again(root,data):
         assert not row(codex).get('managed') and api('thread',id=codex)['messages']
         state(quick,'Ready')
     db=sqlite3.connect(data/'tyrant.db')
-    assert {i for i, in db.execute('SELECT id FROM managed')}=={quick,slow,lost}
+    assert {i for i, in db.execute("SELECT 'Local:'||agent||':'||native FROM managed")}=={quick,slow,lost}
     db.close()
 
 def restart(root,data):

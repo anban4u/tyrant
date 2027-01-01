@@ -1691,7 +1691,7 @@ mod tests {
         assert_eq!(s.task(3)["state"], "done");
     }
     #[test]
-    fn work_from_before_an_update_is_noted() {
+    fn work_that_nobody_noted_is_found() {
         let s = Site::new(1, "");
         for _ in 0..3 {
             s.attempt("a.txt", json!({"status":"failed"}));
@@ -1699,7 +1699,7 @@ mod tests {
         s.keep();
         let data = s.runs.parent().unwrap();
         let db = rusqlite::Connection::open(data.join("tyrant.db")).unwrap();
-        db.execute_batch("ALTER TABLE tasks DROP COLUMN apart; ALTER TABLE tasks DROP COLUMN made")
+        db.execute_batch("UPDATE tasks SET made='',kept=0; UPDATE goals SET sweep=1")
             .unwrap();
         let store = Store::open(data, 10).unwrap();
         keep(&store, &s.runs, &s.id).unwrap();

@@ -85,175 +85,8 @@ const ABSENCE: i64 = 10 * 60_000;
 const NO_VERDICT: &str = "The reviewer gave no verdict.";
 const UNREVIEWED: &str = "No reviewer could check this work:";
 const STARTED: &str = "Agents already work on this goal. Start a new goal to change this.";
-const SCHEMA: &str = r#"
-CREATE TABLE goals(id TEXT PRIMARY KEY,title TEXT NOT NULL,brief TEXT NOT NULL,cwd TEXT NOT NULL,
- state TEXT NOT NULL,write INTEGER NOT NULL,max_agents INTEGER NOT NULL,review INTEGER NOT NULL,
- runners TEXT NOT NULL,created INTEGER NOT NULL,updated INTEGER NOT NULL);
-CREATE TABLE tasks(goal TEXT NOT NULL,n INTEGER NOT NULL,title TEXT NOT NULL,brief TEXT NOT NULL,
- kind TEXT NOT NULL,state TEXT NOT NULL,"after" TEXT NOT NULL DEFAULT '[]',
- attempts INTEGER NOT NULL DEFAULT 0,starts INTEGER NOT NULL DEFAULT 0,
- runner TEXT NOT NULL DEFAULT '',run TEXT NOT NULL DEFAULT '',session TEXT NOT NULL DEFAULT '',
- result TEXT NOT NULL DEFAULT '',feedback TEXT NOT NULL DEFAULT '',question TEXT NOT NULL DEFAULT '',
- options TEXT NOT NULL DEFAULT '[]',answer TEXT NOT NULL DEFAULT '',target INTEGER NOT NULL DEFAULT 0,
- created INTEGER NOT NULL,updated INTEGER NOT NULL,PRIMARY KEY(goal,n));
-CREATE INDEX tasks_goal ON tasks(goal,state,updated);
-CREATE INDEX tasks_state ON tasks(state,updated);
-CREATE INDEX tasks_session ON tasks(session,goal,n) WHERE session!='';
-CREATE TABLE notes(goal TEXT NOT NULL,at INTEGER NOT NULL,task INTEGER NOT NULL,text TEXT NOT NULL);
-CREATE INDEX notes_goal ON notes(goal);
-CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER NOT NULL,goal TEXT NOT NULL,
- task INTEGER NOT NULL,kind TEXT NOT NULL,text TEXT NOT NULL);
-CREATE INDEX events_goal ON events(goal,id);
-PRAGMA user_version=1;"#;
-/// Run on every start, so an existing database gets these too: an index for the counts of recent
-/// events, every session a task ever used, since a retry replaces the one on the task, and what is
-/// known about the limits of each account.
-/// `machines` are the ones the human added, with what they last said about themselves. `away` holds
-/// every run on them that is not cleaned up yet, see `Away`, with what to restore if it never
-/// started. `homes` says where a goal has a repository. `answers` are the human's, by the question
-/// as `question_key` has it. A rule holds in `folder`, or everywhere, and may come from the answer of
-/// a task. `outcomes` has a row for each attempt that is over, for good. `shares` says who else may read
-/// a goal, and when they last did. `managed` are the interactive sessions, see `Managed`.
-/// `saved` is the library of agents, see `Saved`, where `changed` is when one last became another.
-/// `watches` say when a goal is done, see `Watch`: its `aims` with the `results` of the last test, when
-/// the `next` one is due, how often in a row it failed and led to work, the `last` task of those and
-/// the one that is the `judge`. `tested` is the newest work that passed, and `seen` how many goals of
-/// a vision were reached when it last looked for more. `discarded` are suggestions nobody wanted.
-/// `versions` are earlier instructions of saved agents, with their record. `drafts` are better ones
-/// that an agent was `asked` for by task `n` and `made`, until the human `used` them or `kept` what
-/// there `was`. `none` came of the others.
-const EXTRA: &str = "CREATE INDEX IF NOT EXISTS events_kind ON events(kind,at,goal);
-CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,goal TEXT NOT NULL,n INTEGER NOT NULL);
-INSERT OR IGNORE INTO sessions SELECT session,goal,n FROM tasks WHERE session!='';
-CREATE TRIGGER IF NOT EXISTS task_session AFTER UPDATE OF session ON tasks WHEN new.session!=''
- BEGIN INSERT OR REPLACE INTO sessions VALUES(new.session,new.goal,new.n); END;
-CREATE TABLE IF NOT EXISTS accounts(agent TEXT NOT NULL,profile TEXT NOT NULL,
- windows TEXT NOT NULL DEFAULT '[]',at INTEGER NOT NULL DEFAULT 0,hold INTEGER NOT NULL DEFAULT 0,
- reason TEXT NOT NULL DEFAULT '',machine TEXT NOT NULL DEFAULT '',PRIMARY KEY(machine,agent,profile));
-CREATE TABLE IF NOT EXISTS machines(name TEXT PRIMARY KEY,slots INTEGER NOT NULL,
- enabled INTEGER NOT NULL DEFAULT 1,added INTEGER NOT NULL,hello TEXT NOT NULL DEFAULT '{}');
-CREATE TABLE IF NOT EXISTS away(run TEXT PRIMARY KEY,goal TEXT NOT NULL,n INTEGER NOT NULL,
- machine TEXT NOT NULL,agent TEXT NOT NULL,state TEXT NOT NULL,spec TEXT NOT NULL,
- before TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS homes(goal TEXT NOT NULL,machine TEXT NOT NULL,PRIMARY KEY(goal,machine));
-CREATE TABLE IF NOT EXISTS answers(goal TEXT NOT NULL,question TEXT NOT NULL,answer TEXT NOT NULL,
- PRIMARY KEY(goal,question));
-CREATE INDEX IF NOT EXISTS notes_assumed ON notes(goal,at) WHERE text GLOB 'Assumption:*';
-CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY AUTOINCREMENT,text TEXT NOT NULL,
- folder TEXT NOT NULL,created INTEGER NOT NULL,goal TEXT NOT NULL DEFAULT '',n INTEGER NOT NULL DEFAULT 0,
- enabled INTEGER NOT NULL DEFAULT 1,question TEXT NOT NULL DEFAULT '',answer TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS outcomes(run TEXT PRIMARY KEY,at INTEGER NOT NULL,goal TEXT NOT NULL,
- n INTEGER NOT NULL,machine TEXT NOT NULL,agent TEXT NOT NULL,profile TEXT NOT NULL,model TEXT NOT NULL,
- kind TEXT NOT NULL,result TEXT NOT NULL,seconds INTEGER NOT NULL,retries INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS outcomes_at ON outcomes(at);
-CREATE INDEX IF NOT EXISTS outcomes_task ON outcomes(goal,n);
-CREATE TABLE IF NOT EXISTS shares(goal TEXT NOT NULL,login TEXT NOT NULL,notes INTEGER NOT NULL,
- changes INTEGER NOT NULL,created INTEGER NOT NULL,seen INTEGER NOT NULL DEFAULT 0,
- PRIMARY KEY(goal,login));
-CREATE TABLE IF NOT EXISTS managed(id TEXT PRIMARY KEY,agent TEXT NOT NULL,native TEXT NOT NULL,
- profile TEXT NOT NULL,cwd TEXT NOT NULL,model TEXT NOT NULL,write INTEGER NOT NULL,
- created INTEGER NOT NULL,updated INTEGER NOT NULL,state TEXT NOT NULL,error TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS saved(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,
- good TEXT NOT NULL,how TEXT NOT NULL,agent TEXT NOT NULL,model TEXT NOT NULL,write INTEGER NOT NULL,
- changed INTEGER NOT NULL,gone INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS watches(goal TEXT PRIMARY KEY,minutes INTEGER NOT NULL,probe TEXT NOT NULL,
- task TEXT NOT NULL,next INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL DEFAULT '',
- strikes INTEGER NOT NULL DEFAULT 0,rounds INTEGER NOT NULL DEFAULT 0,last INTEGER NOT NULL DEFAULT 0,
- text TEXT NOT NULL DEFAULT '',at INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS discarded(vision TEXT NOT NULL,title TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS versions(id INTEGER PRIMARY KEY AUTOINCREMENT,saved INTEGER NOT NULL,
- how TEXT NOT NULL,fresh INTEGER NOT NULL,passed INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS drafts(id INTEGER PRIMARY KEY AUTOINCREMENT,saved INTEGER NOT NULL,
- goal TEXT NOT NULL,n INTEGER NOT NULL,state TEXT NOT NULL,was TEXT NOT NULL,how TEXT NOT NULL DEFAULT '',
- why TEXT NOT NULL DEFAULT '',at INTEGER NOT NULL,failed INTEGER NOT NULL,tasks INTEGER NOT NULL);";
-/// The first accounts were all on this computer, and their key did not say so. The table is made
-/// again by `EXTRA`.
-const OLD_ACCOUNTS: &str = "BEGIN; ALTER TABLE accounts RENAME TO old_accounts;";
-const NEW_ACCOUNTS: &str = "INSERT INTO accounts(agent,profile,windows,at,hold,reason)
- SELECT agent,profile,windows,at,hold,reason FROM old_accounts; DROP TABLE old_accounts; COMMIT;";
-/// Columns that came after the first version. Added on start where they are missing.
-/// `folder` is the goal's folder in its repository, `tip` the newest landed commit, `merged` the one
-/// the human merged, and `sweep` counts reasons to tidy the worktrees. `land` says how a task that
-/// is `checking` lands, see `Landing`. `decide`, `follow` and `approve` say what a goal does without
-/// the human: see `Goal`. `origin` is the kind of the task that proposed this one. `repeats` counts
-/// the earlier answers a task was given again, and `told` that it was told to decide by itself.
-/// `author` is who suggested a goal. `trust` lets a project set up Claude Code, and `trust_asked` says
-/// that a suggestion asked for it. `discard` is the human's word that work may go with a goal that
-/// is done. `apart` says that the last run had a worktree of its own, `checked` which check it had
-/// to pass, `made` is the newest commit of its attempts that did not land, `kept` that a worktree
-/// of the task holds more than its branch, and `gone` that nothing is left of a cancelled one.
-/// `unreviewed` is a task that failed only because nobody could review it. `each_task` is the
-/// instruction for every `item`. `took` seconds is how long the last attempt was, with this `model`.
-/// `before` is what to restore if the current run never started, and `theirs` says that an agent
-/// wrote the brief. `who` is the saved agent that does the task, or 0. `kind` is `VISION` for one, and
-/// `vision` the one that a goal belongs to.
-const COLUMNS: [(&str, &str, &str); 40] = [
-    ("goals", "isolate", "INTEGER NOT NULL DEFAULT 0"),
-    ("goals", "check", "TEXT NOT NULL DEFAULT ''"),
-    ("goals", "commands", "TEXT NOT NULL DEFAULT '[]'"),
-    ("goals", "base", "TEXT NOT NULL DEFAULT ''"),
-    ("goals", "base_commit", "TEXT NOT NULL DEFAULT ''"),
-    ("goals", "folder", "TEXT NOT NULL DEFAULT ''"),
-    ("goals", "tip", "TEXT NOT NULL DEFAULT ''"),
-    ("goals", "merged", "TEXT NOT NULL DEFAULT ''"),
-    ("goals", "sweep", "INTEGER NOT NULL DEFAULT 0"),
-    ("tasks", "commit", "TEXT NOT NULL DEFAULT ''"),
-    ("tasks", "land", "INTEGER NOT NULL DEFAULT 0"),
-    ("goals", "decide", "TEXT NOT NULL DEFAULT 'ask'"),
-    ("goals", "follow", "TEXT NOT NULL DEFAULT 'ask'"),
-    ("goals", "approve", "TEXT NOT NULL DEFAULT 'ask'"),
-    ("goals", "budget", "INTEGER NOT NULL DEFAULT 200"),
-    ("goals", "seen_assumptions", "INTEGER NOT NULL DEFAULT 0"),
-    ("tasks", "origin", "TEXT NOT NULL DEFAULT ''"),
-    ("tasks", "repeats", "INTEGER NOT NULL DEFAULT 0"),
-    ("tasks", "told", "INTEGER NOT NULL DEFAULT 0"),
-    ("goals", "author", "TEXT NOT NULL DEFAULT ''"),
-    ("goals", "trust", "INTEGER NOT NULL DEFAULT 0"),
-    ("goals", "trust_asked", "INTEGER NOT NULL DEFAULT 0"),
-    ("goals", "discard", "INTEGER NOT NULL DEFAULT 0"),
-    ("tasks", "apart", "INTEGER NOT NULL DEFAULT 0"),
-    ("tasks", "checked", "TEXT NOT NULL DEFAULT ''"),
-    ("tasks", "made", "TEXT NOT NULL DEFAULT ''"),
-    ("tasks", "kept", "INTEGER NOT NULL DEFAULT 0"),
-    ("tasks", "gone", "INTEGER NOT NULL DEFAULT 0"),
-    ("tasks", "unreviewed", "INTEGER NOT NULL DEFAULT 0"),
-    ("goals", "each_task", "TEXT NOT NULL DEFAULT ''"),
-    ("tasks", "item", "TEXT NOT NULL DEFAULT ''"),
-    ("tasks", "took", "INTEGER NOT NULL DEFAULT 0"),
-    ("tasks", "model", "TEXT NOT NULL DEFAULT ''"),
-    ("tasks", "before", "TEXT NOT NULL DEFAULT ''"),
-    ("tasks", "theirs", "INTEGER NOT NULL DEFAULT 0"),
-    ("goals", "theirs", "INTEGER NOT NULL DEFAULT 0"),
-    ("tasks", "who", "INTEGER NOT NULL DEFAULT 0"),
-    ("goals", "kind", "TEXT NOT NULL DEFAULT ''"),
-    ("goals", "vision", "TEXT NOT NULL DEFAULT ''"),
-    ("goals", "labels", "TEXT NOT NULL DEFAULT '[]'"),
-];
-/// The same for the tables of `EXTRA`. `asked` is the whole question that a rule answers, and
-/// `absent` says that an account rests because its agent is not installed. `why` is what a failed
-/// attempt was told.
-const LATER: [(&str, &str, &str); 9] = [
-    ("rules", "asked", "TEXT NOT NULL DEFAULT ''"),
-    ("accounts", "absent", "INTEGER NOT NULL DEFAULT 0"),
-    ("outcomes", "who", "INTEGER NOT NULL DEFAULT 0"),
-    ("outcomes", "why", "TEXT NOT NULL DEFAULT ''"),
-    ("watches", "aims", "TEXT NOT NULL DEFAULT '[]'"),
-    ("watches", "results", "TEXT NOT NULL DEFAULT '[]'"),
-    ("watches", "tested", "TEXT NOT NULL DEFAULT ''"),
-    ("watches", "judge", "INTEGER NOT NULL DEFAULT 0"),
-    ("watches", "seen", "INTEGER NOT NULL DEFAULT 0"),
-];
-/// For a few hours there was one command, which was only tested after the merge, with words for the
-/// agent that got to work.
-const ONE_AIM: &str = "UPDATE watches SET aims=json_array(json_object('text',task,'command',probe,
-    'taste',json('false'),'live',json('true'))),task='' WHERE probe!='';";
-const PROPOSED: &str = "UPDATE tasks SET theirs=1 WHERE origin IN ('plan','work')
-    OR goal IN (SELECT id FROM goals WHERE state='suggested');";
-const SUGGESTED: &str = "UPDATE goals SET theirs=1 WHERE author!='' OR state='suggested';";
-/// Until there was `apart`, every task of an isolated goal was. A look at those goals finds `made`.
-const ALL_APART: &str =
-    "UPDATE tasks SET apart=1 WHERE goal IN (SELECT id FROM goals WHERE isolate);
-    UPDATE goals SET sweep=sweep+1 WHERE isolate AND state!='done';";
+/// Every table, with what each column is for.
+const SCHEMA: &str = include_str!("goals/schema.sql");
 /// Values of `land`.
 const LAND: i64 = 1;
 /// The human accepted the work, so nothing is checked.
@@ -791,8 +624,6 @@ pub struct Start {
     pub spec: Value,
     /// It starts on another machine, whose thread takes it from `away`.
     pub away: bool,
-    /// What to restore if it cannot start.
-    before: String,
 }
 pub struct Running {
     pub goal: String,
@@ -1286,12 +1117,10 @@ fn count_tasks(count: impl TryInto<i64> + Copy) -> String {
     format!("{count} task{}", if count == 1 { "" } else { "s" })
 }
 fn event(tx: &Transaction, goal: &str, task: i64, kind: &str, text: &str) -> Result<()> {
-    let at = now();
     tx.execute(
         "INSERT INTO events(at,goal,task,kind,text) VALUES(?,?,?,?,?)",
-        params![at, goal, task, kind, clip(text, 300)],
+        params![now(), goal, task, kind, clip(text, 300)],
     )?;
-    tx.execute("UPDATE goals SET updated=? WHERE id=?", params![at, goal])?;
     Ok(())
 }
 /// The branch of an isolated goal.
@@ -1484,21 +1313,19 @@ fn halt(tx: &Transaction, id: &str, t: &Task, runs: &mut Vec<String>) -> Result<
 }
 /// Return a task whose run elsewhere never started. It is as it was before.
 fn unstart(tx: &Transaction, run: &str, why: &str) -> Result<()> {
-    let sql = "DELETE FROM away WHERE run=? AND state IN ('new','sent') RETURNING goal,n,before";
-    let row = tx.query_row(sql, [run], |r| {
-        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, String>(2)?))
-    });
-    let Some((id, n, before)) = row.optional()? else {
+    let sql = "DELETE FROM away WHERE run=? AND state IN ('new','sent') RETURNING goal,n";
+    let row = tx.query_row(sql, [run], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)));
+    let Some((id, n)) = row.optional()? else {
         return Ok(());
     };
-    restore(tx, &id, n, run, &before, why)
+    restore(tx, &id, n, run, why)
 }
-fn restore(tx: &Transaction, id: &str, n: i64, run: &str, before: &str, why: &str) -> Result<()> {
+fn restore(tx: &Transaction, id: &str, n: i64, run: &str, why: &str) -> Result<()> {
     let t = task(tx, id, n)?;
     if t.state != "running" || t.run != run {
         return Ok(());
     }
-    let mut before: Vec<String> = decode(before.into());
+    let mut before: Vec<String> = decode(t.before);
     before.resize(4, String::new());
     let [runner, run, session, apart] = &before[..] else {
         return Ok(());
@@ -1522,7 +1349,7 @@ fn missing(tx: &Transaction, id: &str, t: &Task, why: &str) -> Result<()> {
          WHERE hold<excluded.hold";
     let until = now() + ABSENCE;
     tx.execute(sql, params![r.machine, r.agent, r.profile, until, why])?;
-    restore(tx, id, t.n, &t.run, &t.before, &why)
+    restore(tx, id, t.n, &t.run, &why)
 }
 /// Count a failed attempt, for this `reason` as `outcomes` has it. The last one gives
 /// up. Work that no review could check needs the human.
@@ -1690,7 +1517,6 @@ fn goal_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "doneHour": r.get::<_, i64>("done_hour")?,
         "last": r.get::<_, Option<String>>("last")?.unwrap_or_default(),
         "lastAt": r.get::<_, Option<i64>>("last_at")?.unwrap_or(0),
-        "updated": r.get::<_, i64>("updated")?,
         "isolate": r.get::<_, bool>("isolate")?,
         "check": r.get::<_, String>("check")?,
         "commands": decode::<Vec<String>>(r.get("commands")?),
@@ -1860,7 +1686,7 @@ fn cards(c: &Connection, goals: &[Value]) -> Result<(Vec<Value>, usize)> {
         all.push(((if asks { 0 } else { 3 }, g.at, g.goal, g.tasks[0]), card))
     }
     for g in goals.iter().filter(|g| g["stuck"] != "") {
-        let (id, at) = (&g["id"], &g["updated"]);
+        let (id, at) = (&g["id"], &g["lastAt"]);
         let text = format!(
             "No agent can work on this goal: {}.",
             g["stuck"].as_str().unwrap_or("")
@@ -2089,6 +1915,48 @@ pub struct Managed {
     pub state: String,
     pub error: String,
 }
+/// Bring a database of version 1 here: new tables, and into each what the old one had of its columns.
+fn upgrade(db: &Connection) -> Result<()> {
+    // The last column that version 1 got.
+    let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('watches') WHERE name='seen')";
+    if !db.query_row(sql, [], |r| r.get(0))? {
+        return Err("tyrant.db is from an early version of Tyrant. Start the version of commit 09c9bb3 once, and then this one.".into());
+    }
+    let tx = db.unchecked_transaction()?;
+    let list = |sql: &str| collect::<String>(&tx, sql, [], |r| r.get(0));
+    for drop in list(
+        "SELECT 'DROP '||type||' '||name FROM sqlite_master
+        WHERE type IN ('trigger','index') AND sql IS NOT NULL",
+    )? {
+        tx.execute_batch(&drop)?
+    }
+    let tables = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'";
+    let tables = list(tables)?;
+    for t in &tables {
+        tx.execute_batch(&format!("ALTER TABLE {t} RENAME TO old_{t}"))?
+    }
+    tx.execute_batch(SCHEMA)?;
+    for t in &tables {
+        let both = list(&format!(
+            "SELECT '\"'||name||'\"' FROM pragma_table_info('{t}')
+             WHERE name IN (SELECT name FROM pragma_table_info('old_{t}'))"
+        ))?;
+        if !both.is_empty() {
+            let both = both.join(",");
+            tx.execute_batch(&format!(
+                "INSERT INTO {t}({both}) SELECT {both} FROM old_{t} ORDER BY rowid"
+            ))?
+        }
+    }
+    tx.execute_batch(
+        "UPDATE outcomes SET session=coalesce((SELECT session FROM tasks WHERE run=outcomes.run),'')",
+    )?;
+    for t in &tables {
+        tx.execute_batch(&format!("DROP TABLE old_{t}"))?
+    }
+    single::settle(&tx)?;
+    Ok(tx.commit()?)
+}
 pub struct Store {
     db: Mutex<Connection>,
     /// The percentage of every account's limit that workers leave alone.
@@ -2127,36 +1995,10 @@ impl Store {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA trusted_schema=OFF;")?;
         match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
             0 => db.execute_batch(&format!("BEGIN;{SCHEMA}COMMIT;"))?,
-            1 => (),
+            1 => upgrade(&db)?,
+            2 => (),
             _ => return Err("tyrant.db was written by a newer version of Tyrant".into()),
         }
-        let add = |(table, column, kind): (&str, &str, &str)| -> Result<()> {
-            let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)";
-            if !db.query_row(sql, [table, column], |r| r.get(0))? {
-                let more = match (table, column) {
-                    (_, "apart") => ALL_APART,
-                    ("tasks", "theirs") => PROPOSED,
-                    ("goals", "theirs") => SUGGESTED,
-                    ("watches", "aims") => ONE_AIM,
-                    _ => "",
-                };
-                db.execute_batch(&format!(
-                    "BEGIN; ALTER TABLE {table} ADD COLUMN \"{column}\" {kind}; {more} COMMIT;"
-                ))?
-            }
-            Ok(())
-        };
-        COLUMNS.into_iter().try_for_each(add)?;
-        let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts'))
-            AND NOT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name='machine')";
-        if db.query_row(sql, [], |r| r.get(0))? {
-            db.execute_batch(&[OLD_ACCOUNTS, EXTRA, NEW_ACCOUNTS].concat())?
-        }
-        db.execute_batch(EXTRA)?;
-        LATER.into_iter().try_for_each(add)?;
-        let tx = db.unchecked_transaction()?;
-        single::settle(&tx)?;
-        tx.commit()?;
         Ok(Self {
             db: Mutex::new(db),
             reserve,
@@ -2279,11 +2121,11 @@ impl Store {
             tx.execute(
                 "UPDATE goals SET title=coalesce(?2,title),brief=coalesce(?3,brief),write=coalesce(?4,write),
                  max_agents=coalesce(?5,max_agents),review=coalesce(?6,review),runners=coalesce(?7,runners),
-                 updated=?8,isolate=?9,\"check\"=coalesce(?10,\"check\"),commands=coalesce(?11,commands),
-                 decide=coalesce(?12,decide),follow=coalesce(?13,follow),approve=coalesce(?14,approve),
-                 budget=coalesce(?15,budget),trust=coalesce(?16,trust) WHERE id=?1",
+                 isolate=?8,\"check\"=coalesce(?9,\"check\"),commands=coalesce(?10,commands),
+                 decide=coalesce(?11,decide),follow=coalesce(?12,follow),approve=coalesce(?13,approve),
+                 budget=coalesce(?14,budget),trust=coalesce(?15,trust) WHERE id=?1",
                 params![id, e.title, e.brief, e.write, e.max_agents, e.review,
-                    e.runners.as_ref().map(|r| json!(r).to_string()), now(), isolate, e.check,
+                    e.runners.as_ref().map(|r| json!(r).to_string()), isolate, e.check,
                     e.commands.as_ref().map(|c| json!(c).to_string()),
                     e.decide.map(|on| choice(on, "decide")), e.follow.map(|on| choice(on, "run")),
                     e.approve.map(|on| choice(on, "auto")), e.budget, e.trust],
@@ -2401,8 +2243,7 @@ impl Store {
                 tx.execute(sql, [&g.vision, &g.title])?;
             }
             for table in [
-                "tasks", "notes", "events", "sessions", "answers", "away", "homes", "shares",
-                "watches",
+                "tasks", "notes", "events", "answers", "away", "homes", "shares", "watches",
             ] {
                 tx.execute(&format!("DELETE FROM {table} WHERE goal=?"), [id])?;
             }
@@ -2781,7 +2622,7 @@ impl Store {
     fn machines(&self, c: &Connection) -> Result<Vec<Machine>> {
         let sql = "SELECT name,slots,enabled,hello,
             (SELECT count(*) FROM away WHERE machine=name AND state NOT IN ('over','kept')) FROM machines
-            ORDER BY added,name";
+            ORDER BY rowid";
         let mut all = collect(c, sql, [], |r| {
             Ok(Machine {
                 name: r.get(0)?,
@@ -2814,8 +2655,8 @@ impl Store {
     }
     pub fn add_machine(&self, name: &str, slots: i64) -> Result<()> {
         self.write(|tx| {
-            let sql = "INSERT OR IGNORE INTO machines(name,slots,added) VALUES(?,?,?)";
-            if tx.execute(sql, params![name, slots, now()])? == 0 {
+            let sql = "INSERT OR IGNORE INTO machines(name,slots) VALUES(?,?)";
+            if tx.execute(sql, params![name, slots])? == 0 {
                 return Err(format!("{name} is already in the list.").into());
             }
             Ok(())
@@ -2980,14 +2821,13 @@ impl Store {
     }
     /// Return a task whose agent could not start here.
     pub fn unlaunch(&self, s: &Start, why: &str) -> Result<()> {
-        self.write(|tx| restore(tx, &s.goal, s.n, &s.run, &s.before, why))
+        self.write(|tx| restore(tx, &s.goal, s.n, &s.run, why))
     }
     /// Return a task that was saved as running just before Tyrant ended.
     pub fn unstarted(&self, r: &Running) -> Result<()> {
         self.write(|tx| {
-            let before = task(tx, &r.goal, r.n)?.before;
             let why = "Tyrant ended before the agent started";
-            restore(tx, &r.goal, r.n, &r.run, &before, why)
+            restore(tx, &r.goal, r.n, &r.run, why)
         })
     }
     /// Note for how many minutes a run elsewhere has said nothing. 0 forgets it.
@@ -3004,14 +2844,15 @@ impl Store {
     }
     #[cfg(test)]
     pub fn age(&self, id: &str, days: i64) {
-        let sql = "UPDATE goals SET updated=updated-? WHERE id=?";
+        let sql = "UPDATE events SET at=at-? WHERE goal=?";
         let db = self.db.lock().unwrap();
         db.execute(sql, params![days * 86_400_000, id]).unwrap();
     }
     /// Goals that have been done for more than `days`.
     pub fn old(&self, days: i64) -> Result<HashMap<String, Trees>> {
         let db = self.db.lock().unwrap();
-        let sql = "SELECT id FROM goals WHERE state='done' AND updated<?";
+        let sql = "SELECT id FROM goals g WHERE state='done'
+            AND (SELECT at FROM events WHERE goal=g.id ORDER BY id DESC LIMIT 1)<?";
         let ids: Vec<String> = collect(&db, sql, [now() - days * 86_400_000], |r| r.get(0))?;
         let trees = |id: String| Ok((id.clone(), self.trees(&id, &goal(&db, &id)?)));
         ids.into_iter().map(trees).collect()
@@ -3167,10 +3008,10 @@ impl Store {
                 spec["from"] = json!(seen.map_or(id, |run| run));
                 let all = std::iter::once(id).chain(seen.into_iter().chain(earlier).map(|r| r.as_str()));
                 spec["branches"] = json!(all.collect::<Vec<_>>());
-                let sql = "INSERT INTO away(run,goal,n,machine,agent,state,spec,before)
-                    VALUES(?,?,?,?,?,'new',?,?)";
+                let sql = "INSERT INTO away(run,goal,n,machine,agent,state,spec)
+                    VALUES(?,?,?,?,?,'new',?)";
                 let spec = spec.to_string();
-                tx.execute(sql, params![run, id, n, runner.machine, runner.agent, spec, before])?;
+                tx.execute(sql, params![run, id, n, runner.machine, runner.agent, spec])?;
             }
             Ok(Some(Start {
                 goal: id.into(),
@@ -3178,7 +3019,6 @@ impl Store {
                 run,
                 spec,
                 away,
-                before,
             }))
         })
     }
@@ -3721,7 +3561,8 @@ impl Store {
     }
     /// Native session id to its goal and task, earlier attempts included.
     pub fn sessions(&self) -> Result<HashMap<String, (String, i64)>> {
-        let sql = "SELECT id,goal,n FROM sessions";
+        let sql = "SELECT session,goal,n FROM outcomes WHERE session!=''
+            UNION SELECT session,goal,n FROM tasks WHERE session!=''";
         let rows = collect(&self.db.lock().unwrap(), sql, [], |r| {
             Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
         })?;
@@ -3730,14 +3571,17 @@ impl Store {
     /// Add or update an interactive session.
     pub fn manage(&self, m: &Managed) -> Result<()> {
         self.db.lock().unwrap().execute(
-            "INSERT INTO managed VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10) ON CONFLICT(id) DO UPDATE
+            "INSERT INTO managed(agent,native,profile,cwd,model,write,updated,state,error)
+             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE
              SET model=excluded.model,updated=excluded.updated,state=excluded.state,error=excluded.error",
-            params![m.id, m.agent, m.native, m.profile, m.cwd, m.model, m.write, m.updated, m.state, m.error],
+            params![m.agent, m.native, m.profile, m.cwd, m.model, m.write, m.updated, m.state, m.error],
         )?;
         Ok(())
     }
     pub fn managed(&self) -> Result<Vec<Managed>> {
-        let sql = "SELECT id,agent,native,profile,cwd,model,write,updated,state,error FROM managed";
+        let sql =
+            "SELECT 'Local:'||agent||':'||native,agent,native,profile,cwd,model,write,updated,
+            state,error FROM managed";
         collect(&self.db.lock().unwrap(), sql, [], |r| {
             Ok(Managed {
                 id: r.get(0)?,
@@ -3755,7 +3599,10 @@ impl Store {
     }
     pub fn unmanage(&self, id: &str) -> Result<()> {
         let db = self.db.lock().unwrap();
-        db.execute("DELETE FROM managed WHERE id=?", [id])?;
+        db.execute(
+            "DELETE FROM managed WHERE 'Local:'||agent||':'||native=?",
+            [id],
+        )?;
         Ok(())
     }
 }
@@ -3875,10 +3722,10 @@ fn create(
     let at = now();
     let state = if g.suggested { "suggested" } else { "active" };
     tx.execute(
-        "INSERT INTO goals(id,title,brief,cwd,state,write,max_agents,review,runners,created,updated,
+        "INSERT INTO goals(id,title,brief,cwd,state,write,max_agents,review,runners,created,
          isolate,\"check\",commands,base,base_commit,folder,decide,follow,approve,budget,author,
          trust,trust_asked,kind,vision,labels)
-         VALUES(?1,?2,?3,?4,?20,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?21,?22,?23,?24,?25,?26)",
+         VALUES(?1,?2,?3,?4,?20,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?21,?22,?23,?24,?25,?26)",
         params![id, g.title, g.brief, g.cwd, g.write, g.max_agents, g.review, json!(g.runners).to_string(), at,
             isolate, g.check, json!(g.commands).to_string(), place.branch, place.commit, place.folder,
             choice(g.decide, "decide"), choice(g.follow, "run"), choice(g.approve, "auto"), g.budget, state, g.by,
@@ -4021,10 +3868,6 @@ mod tests {
         (m.updated, m.state, m.error) = (9, "Failed".into(), "why".into());
         s.manage(&m).unwrap();
         assert_eq!(s.managed().unwrap(), [m.clone()]);
-        let created: i64 = (s.db.lock().unwrap())
-            .query_row("SELECT created FROM managed", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(created, 5);
         s.unmanage(&m.id).unwrap();
         assert!(s.managed().unwrap().is_empty());
     }
@@ -4224,20 +4067,6 @@ mod tests {
         s.add_task(&id, &new("c", &[]), "obey", true).unwrap();
         assert_eq!(notes(&s, &id).len(), 1);
         assert!(get(&s, &id, 3).theirs && !get(&s, &id, 1).theirs);
-    }
-    #[test]
-    fn suggestions_from_before_an_update_are_quoted() {
-        let (s, id) = setup(false, false, &[new("a", &[])]);
-        let db = s.db.into_inner().unwrap();
-        db.execute_batch(
-            "UPDATE goals SET state='suggested';
-            ALTER TABLE goals DROP COLUMN theirs; ALTER TABLE tasks DROP COLUMN theirs;",
-        )
-        .unwrap();
-        let s = Store::init(db, "/trees".into(), 10).unwrap();
-        s.set_state(&id, "active", false).unwrap();
-        let p = begin(&s, &id).spec["prompt"].as_str().unwrap().to_owned();
-        assert!(p.contains("\n> The goal brief\n") && p.contains("\n> Brief of a\n"));
     }
     #[test]
     fn tasks_that_an_agent_planned_are_quoted() {
@@ -5778,40 +5607,89 @@ mod tests {
         assert!(s.task(&id, 2).is_err() && s.task("none", 1).is_err());
     }
     #[test]
-    fn a_database_of_the_first_version_gets_the_new_columns() {
+    fn a_database_of_version_1_moves_here() {
+        let old: Runner = decode(r#"{"agent":"Codex","profile":"","model":"m"}"#.into());
+        assert_eq!((old.agent.as_str(), old.machine.as_str()), ("Codex", ""));
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(include_str!("goals/v1.sql")).unwrap();
         db.execute_batch(
-            "INSERT INTO goals VALUES('ab12cd34','Old','','/work','active',1,2,0,'[]',1,1);
-             INSERT INTO tasks(goal,n,title,brief,kind,state,created,updated)
-             VALUES('ab12cd34',1,'a','','work','todo',1,1);",
+            r#"INSERT INTO goals(id,title,brief,cwd,state,write,max_agents,review,runners,created,updated,vision,theirs)
+             VALUES('ab12cd34','Old','b','/work','active',1,2,0,'[{"agent":"Codex","profile":"","model":""}]',5,9,'v',1);
+             INSERT INTO tasks(goal,n,title,brief,kind,state,created,updated,run,theirs,runner)
+             VALUES('ab12cd34',1,'a','x','work','running',1,2,'ab12cd34-1-2',1,'{"agent":"Codex","profile":""}');
+             UPDATE tasks SET session='s2';
+             INSERT INTO events(at,goal,task,kind,text) VALUES(5,'ab12cd34',0,'goal.created','Old'),(9,'ab12cd34',1,'task.started','a');
+             INSERT INTO outcomes VALUES('ab12cd34-1-1',7,'ab12cd34',1,'','Codex','','m','work','failed',3,0,4,'why');
+             INSERT INTO machines(name,slots,added) VALUES('studio',1,1),('mill',2,2);
+             INSERT INTO shares VALUES('ab12cd34','b@x',1,0,1,0),('ab12cd34','a@x',0,0,2,3);
+             INSERT INTO watches(goal,minutes,probe,task,aims) VALUES('ab12cd34',0,'','','[{"text":"It works"}]');
+             INSERT INTO managed VALUES('Local:Codex:1','Codex','1','','/work','m',1,5,6,'Ready','');
+             INSERT INTO accounts(agent,profile,windows,at) VALUES('Codex','','[{"name":"Weekly","left":50.0,"reset":9}]',7);
+             INSERT INTO rules(text,folder,created) VALUES('Be brief','',1);"#,
         )
         .unwrap();
         let s = Store::init(db, "/trees".into(), 10).unwrap();
-        let v = s.detail("ab12cd34").unwrap();
-        let g = &v["goal"];
+        let v = s.overview(8, None).unwrap();
+        let g = &v["goals"][0];
         assert_eq!(
-            (&g["title"], &g["write"], &g["isolate"], &g["merged"]),
-            (&json!("Old"), &json!(true), &json!(false), &json!(false))
+            (
+                &g["title"],
+                &g["lastAt"],
+                &g["watch"]["aims"][0]["text"],
+                &g["vision"]
+            ),
+            (&json!("Old"), &json!(9), &json!("It works"), &json!("v"))
         );
+        let machines = v["machines"].as_array().unwrap().iter();
         assert_eq!(
-            (&g["check"], &g["commands"], &g["base"], &g["branch"]),
-            (&json!(""), &json!([]), &json!(""), &json!(""))
+            machines.map(|m| &m["name"]).collect::<Vec<_>>(),
+            ["studio", "mill"]
         );
-        // It asks about everything, as before.
+        let a = &v["accounts"][0];
         assert_eq!(
-            (&g["decide"], &g["follow"], &g["approve"], &g["budget"]),
-            (&json!("ask"), &json!("ask"), &json!("ask"), &json!(200))
+            (
+                &a["machine"],
+                &a["at"],
+                &a["running"],
+                &a["windows"][0]["left"]
+            ),
+            (&json!(""), &json!(7), &json!(1), &json!(50.))
         );
-        assert_eq!((&g["held"], &g["assumptions"]), (&json!(0), &json!(0)));
-        assert_eq!(g["trust"], false);
-        let t = &v["tasks"][0];
-        assert_eq!((&t["commit"], &t["landing"]), (&json!(""), &json!(false)));
-        // A second start changes nothing.
+        let t = get(&s, "ab12cd34", 1);
+        assert!(t.theirs && goal(&s.db.lock().unwrap(), "ab12cd34").unwrap().theirs);
+        assert_eq!(s.sessions().unwrap()["s2"], ("ab12cd34".into(), 1));
+        assert_eq!(s.scores(1_000_000).unwrap()[0]["results"]["failed"], 1);
+        let shares = shares::all(&s.db.lock().unwrap(), "ab12cd34").unwrap();
+        assert_eq!(
+            (&shares[0]["login"], &shares[1]["seen"]),
+            (&json!("b@x"), &json!(3))
+        );
+        let m = &s.managed().unwrap()[0];
+        assert_eq!((m.id.as_str(), m.updated), ("Local:Codex:1", 6));
+        assert_eq!(s.rules().unwrap()[0]["text"], "Be brief");
+        // It is now as if it had always been of this version, and a second start changes nothing.
+        let all = |c: &Connection| -> Vec<String> {
+            let sql = "SELECT coalesce(sql,name) FROM sqlite_master ORDER BY name";
+            let all: Vec<String> = collect(c, sql, [], |r| r.get(0)).unwrap();
+            all.iter().map(|s| s.replace('"', "")).collect()
+        };
         let db = s.db.into_inner().unwrap();
         let s = Store::init(db, "/trees".into(), 10).unwrap();
-        assert_eq!(s.detail("ab12cd34").unwrap(), v);
-        assert!(s.chores().unwrap().is_empty() && s.place("ab12cd34").unwrap().is_none());
+        assert_eq!(s.overview(8, None).unwrap()["goals"], v["goals"]);
+        let new = Store::init(Connection::open_in_memory().unwrap(), "/trees".into(), 10).unwrap();
+        assert_eq!(all(&s.db.lock().unwrap()), all(&new.db.lock().unwrap()));
+    }
+    #[test]
+    fn a_database_from_before_version_1_was_complete_is_left_alone() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("goals/v1.sql")).unwrap();
+        db.execute_batch("ALTER TABLE watches DROP COLUMN seen")
+            .unwrap();
+        let error = Store::init(db, "/trees".into(), 10)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("once"), "{error}");
     }
     /// A goal that is isolated, without a repository behind it.
     fn apart(review: bool) -> (Store, String) {
@@ -5887,18 +5765,6 @@ mod tests {
         let l = s.landing(&id).unwrap().unwrap();
         assert_eq!((l.check.as_str(), l.checked.as_str()), ("make all", "make"));
         assert!(s.landed(&l, "c", "c", || Ok(())).unwrap());
-    }
-    #[test]
-    fn tasks_of_an_older_isolated_goal_have_their_copies() {
-        let (s, id) = apart(false);
-        begin(&s, &id);
-        let db = s.db.into_inner().unwrap();
-        db.execute_batch("ALTER TABLE tasks DROP COLUMN apart")
-            .unwrap();
-        let s = Store::init(db, "/trees".into(), 10).unwrap();
-        assert!(get(&s, &id, 1).apart);
-        end(&s, &id, 1, json!({"status":"done"}));
-        assert!(s.landing(&id).unwrap().is_some());
     }
     #[test]
     fn a_decision_during_a_landing_wins() {
@@ -6280,48 +6146,6 @@ mod tests {
     fn states(s: &Store, machine: &str) -> Vec<String> {
         let all = s.away(machine).unwrap();
         all.into_iter().map(|a| a.state).collect()
-    }
-    #[test]
-    fn accounts_and_runners_from_before_belong_to_this_computer() {
-        let old: Runner = decode(r#"{"agent":"Codex","profile":"","model":"m"}"#.into());
-        assert_eq!((old.agent.as_str(), old.machine.as_str()), ("Codex", ""));
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(SCHEMA).unwrap();
-        db.execute_batch(
-            r#"CREATE TABLE accounts(agent TEXT NOT NULL,profile TEXT NOT NULL,
-             windows TEXT NOT NULL DEFAULT '[]',at INTEGER NOT NULL DEFAULT 0,
-             hold INTEGER NOT NULL DEFAULT 0,reason TEXT NOT NULL DEFAULT '',PRIMARY KEY(agent,profile));
-             INSERT INTO accounts VALUES('Codex','','[{"name":"Weekly","left":50.0,"reset":9}]',7,8,'why');
-             INSERT INTO goals VALUES('ab12cd34','Old','','/work','active',0,2,0,
-              '[{"agent":"Codex","profile":"","model":""}]',1,1);
-             INSERT INTO tasks(goal,n,title,brief,kind,state,runner,created,updated)
-             VALUES('ab12cd34',1,'a','','work','running','{"agent":"Codex","profile":""}',1,1);"#,
-        )
-        .unwrap();
-        let s = Store::init(db, "/trees".into(), 10).unwrap();
-        let s = Store::init(s.db.into_inner().unwrap(), "/trees".into(), 10).unwrap();
-        let v = s.overview(8, None).unwrap();
-        assert_eq!(
-            (v["accounts"].as_array().unwrap().len(), &v["machines"]),
-            (1, &json!([]))
-        );
-        let a = &v["accounts"][0];
-        assert_eq!(
-            (
-                &a["machine"],
-                &a["at"],
-                &a["running"],
-                &a["windows"][0]["left"]
-            ),
-            (&json!(""), &json!(7), &json!(1), &json!(50.))
-        );
-        assert_eq!(v["goals"][0]["runners"][0]["machine"], "");
-        assert_eq!(s.running().unwrap()[0].machine, "");
-        assert!(s.codex_due("").unwrap() && !s.codex_due("studio").unwrap());
-        // The same account on another machine is another one.
-        s.learn("studio", "Codex", "", &[window("Weekly", 1., 9)])
-            .unwrap();
-        assert_eq!(account(&s, "Codex")["windows"][0]["left"], 50.);
     }
     #[test]
     fn work_goes_to_machines_that_can_take_it() {
@@ -7206,10 +7030,14 @@ mod tests {
         assert_eq!(all[0]["question"], "y".repeat(300));
     }
 
-    /// [kind, result, retries] of every attempt, in order.
+    /// The task, its kind and the result of every attempt, in order, and whether one had failed before.
     fn outcomes(s: &Store) -> Vec<String> {
-        let sql = "SELECT n||' '||kind||' '||result||' '||retries FROM outcomes ORDER BY rowid";
-        collect(&s.db.lock().unwrap(), sql, [], |r| r.get(0)).unwrap()
+        let sql = format!(
+            "SELECT o.n||' '||t.kind||' '||o.result||iif({},'',' again') FROM outcomes o
+             JOIN tasks t ON t.goal=o.goal AND t.n=o.n ORDER BY o.rowid",
+            scores::FIRST
+        );
+        collect(&s.db.lock().unwrap(), &sql, [], |r| r.get(0)).unwrap()
     }
     #[test]
     fn every_attempt_has_one_outcome() {
@@ -7238,11 +7066,11 @@ mod tests {
         assert_eq!(
             outcomes(&s),
             [
-                "1 work asked 0",
-                "1 work limited 0",
-                "1 work failed 0",
-                "1 work check 1",
-                "1 work passed 2"
+                "1 work asked",
+                "1 work limited",
+                "1 work failed",
+                "1 work check again",
+                "1 work passed again"
             ]
         );
         let sql = "SELECT model FROM outcomes ORDER BY rowid";
@@ -7256,13 +7084,16 @@ mod tests {
         assert!(outcomes(&s).is_empty());
         begin(&s, &id);
         end(&s, &id, 2, json!({"status":"done","verdict":"fail"}));
-        assert_eq!(outcomes(&s), ["2 review passed 0", "1 work rejected 0"]);
+        assert_eq!(outcomes(&s), ["2 review passed", "1 work rejected"]);
         begin(&s, &id);
         end(&s, &id, 1, json!({"status":"done"}));
         begin(&s, &id);
         end(&s, &id, 3, json!({"status":"done"}));
         decide(&s, &id, 1, "accept", "").unwrap();
-        assert_eq!(outcomes(&s)[2..], ["3 review failed 0", "1 work passed 1"]);
+        assert_eq!(
+            outcomes(&s)[2..],
+            ["3 review failed", "1 work passed again"]
+        );
 
         // Work that nobody could review is good once the human says so.
         let (s, id) = setup(true, false, &[new("a", &[])]);
@@ -7276,13 +7107,13 @@ mod tests {
         assert_eq!(
             outcomes(&s),
             [
-                "2 review failed 0",
-                "2 review failed 1",
-                "2 review failed 2"
+                "2 review failed",
+                "2 review failed again",
+                "2 review failed again"
             ]
         );
         decide(&s, &id, 1, "accept", "").unwrap();
-        assert_eq!(outcomes(&s)[3], "1 work passed 0");
+        assert_eq!(outcomes(&s)[3], "1 work passed");
 
         // Work that failed stays so, although the human accepts it. What is cancelled is noted.
         let (s, id) = setup(false, false, &[new("a", &[]), new("b", &[])]);
@@ -7291,7 +7122,7 @@ mod tests {
         decide(&s, &id, 1, "accept", "").unwrap();
         begin(&s, &id);
         decide(&s, &id, 2, "cancel", "").unwrap();
-        assert_eq!(outcomes(&s), ["1 work failed 0", "2 work cancelled 0"]);
+        assert_eq!(outcomes(&s), ["1 work failed", "2 work cancelled"]);
         // One that never started has none.
         s.add_task(&id, &new("c", &[]), "", false).unwrap();
         decide(&s, &id, 3, "cancel", "").unwrap();
@@ -7311,12 +7142,12 @@ mod tests {
         end(&s, &id, 1, json!({"status":"done"}));
         let l = s.landing(&id).unwrap().unwrap();
         assert!(s.landed(&l, "", "", || Ok(())).unwrap());
-        assert_eq!(outcomes(&s), ["1 work conflict 0", "1 work passed 1"]);
+        assert_eq!(outcomes(&s), ["1 work conflict", "1 work passed again"]);
         // A plan.
         let (s, id) = setup(false, true, &[]);
         begin(&s, &id);
         end(&s, &id, 1, json!({"status":"done"}));
-        assert_eq!(outcomes(&s), ["1 plan passed 0"]);
+        assert_eq!(outcomes(&s), ["1 plan passed"]);
         assert!(s.scores(30).unwrap().is_empty());
     }
     #[test]
@@ -7328,38 +7159,24 @@ mod tests {
         let (s, _) = setup(false, false, &[]);
         {
             let db = s.db.lock().unwrap();
-            let add = |run: &str,
-                       days: i64,
-                       n: i64,
-                       model: &str,
-                       kind: &str,
-                       result: &str,
-                       seconds: i64,
-                       retries: i64| {
-                let sql = "INSERT INTO outcomes(run,at,goal,n,machine,agent,profile,model,kind,result,seconds,retries) VALUES(?,?,'g',?,'','Codex','',?,?,?,?,?)";
-                db.execute(
-                    sql,
-                    params![
-                        run,
-                        now() - days * 86_400_000,
-                        n,
-                        model,
-                        kind,
-                        result,
-                        seconds,
-                        retries
-                    ],
-                )
-                .unwrap();
+            let sql = "INSERT INTO tasks(goal,n,title,brief,kind,state,created,updated) VALUES('g',?,'','',?,'done',1,1)";
+            for (n, kind) in [(1, "work"), (2, "work"), (3, "review"), (4, "work")] {
+                db.execute(sql, params![n, kind]).unwrap();
+            }
+            let add = |run: &str, days: i64, n: i64, model: &str, result: &str, seconds: i64| {
+                let sql = "INSERT INTO outcomes(run,at,goal,n,agent,model,result,seconds) VALUES(?,?,'g',?,'Codex',?,?,?)";
+                let at = now() - days * 86_400_000;
+                db.execute(sql, params![run, at, n, model, result, seconds])
+                    .unwrap();
             };
-            add("a", 0, 1, "", "work", "passed", 60, 0);
-            add("b", 0, 2, "", "work", "asked", 1, 0);
-            add("c", 0, 2, "", "work", "rejected", 120, 0);
-            add("d", 0, 2, "", "work", "conflict", 240, 1);
-            add("e", 0, 2, "", "work", "conflict", 600, 2);
-            add("f", 0, 2, "big", "work", "passed", 30, 3);
-            add("g", 0, 3, "big", "review", "passed", 30, 0);
-            add("h", 40, 4, "", "work", "check", 30, 0);
+            add("a", 0, 1, "", "passed", 60);
+            add("b", 0, 2, "", "asked", 1);
+            add("c", 0, 2, "", "rejected", 120);
+            add("d", 0, 2, "", "conflict", 240);
+            add("e", 0, 2, "", "conflict", 600);
+            add("f", 0, 2, "big", "passed", 30);
+            add("g", 0, 3, "big", "passed", 30);
+            add("h", 40, 4, "", "check", 30);
         }
         let v = s.scores(30).unwrap();
         assert_eq!(

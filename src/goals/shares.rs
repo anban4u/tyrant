@@ -24,12 +24,11 @@ pub struct Shared {
     pub folders: Vec<PathBuf>,
 }
 pub(super) fn all(c: &Connection, id: &str) -> Result<Vec<Value>> {
-    let sql =
-        "SELECT login,notes,changes,created,seen FROM shares WHERE goal=? ORDER BY created,login";
+    let sql = "SELECT login,notes,changes,seen FROM shares WHERE goal=? ORDER BY rowid";
     collect(c, sql, [id], |r| {
         Ok(
             json!({"login":r.get::<_, String>(0)?,"notes":r.get::<_, bool>(1)?,
-            "changes":r.get::<_, bool>(2)?,"created":r.get::<_, i64>(3)?,"seen":r.get::<_, i64>(4)?}),
+            "changes":r.get::<_, bool>(2)?,"seen":r.get::<_, i64>(3)?}),
         )
     })
 }
@@ -44,9 +43,9 @@ impl Store {
             if tx.query_row(sql, [id, login], |r| r.get::<_, i64>(0))? >= PEOPLE {
                 return Err(format!("A goal can be shared with up to {PEOPLE} people.").into());
             }
-            let sql = "INSERT INTO shares(goal,login,notes,changes,created) VALUES(?,?,?,?,?)
+            let sql = "INSERT INTO shares(goal,login,notes,changes) VALUES(?,?,?,?)
                 ON CONFLICT DO UPDATE SET notes=excluded.notes,changes=excluded.changes";
-            tx.execute(sql, params![id, login, notes, changes, now()])?;
+            tx.execute(sql, params![id, login, notes, changes])?;
             Ok(())
         })
     }
@@ -63,7 +62,8 @@ impl Store {
     pub fn shared(&self, login: &str, id: Option<&str>) -> Result<Vec<Shared>> {
         let db = self.db.lock().unwrap();
         let sql =
-            "SELECT g.id,g.title,g.brief,g.state,g.created,g.updated,s.notes,s.changes AND g.isolate,
+            "SELECT g.id,g.title,g.brief,g.state,g.created,
+            (SELECT at FROM events WHERE goal=g.id ORDER BY id DESC LIMIT 1),s.notes,s.changes AND g.isolate,
             g.cwd,g.folder FROM shares s JOIN goals g ON g.id=s.goal
             WHERE s.login=?1 AND (?2 IS NULL OR g.id=?2) AND g.state!='suggested'
             ORDER BY g.state='done',g.created DESC,g.id";

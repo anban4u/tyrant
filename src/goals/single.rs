@@ -182,10 +182,9 @@ mod tests {
         s.learn("", "Claude Code", "", &[spent]).unwrap();
         assert!(s.start(&id).unwrap().is_none());
         assert_ne!(s.detail(&id).unwrap()["goal"]["waitingUntil"], 0);
-        // The next start of Tyrant drops the other one, and says so once.
-        let mut s = s;
+        // The upgrade drops the other one, and says so once.
         for _ in 0..2 {
-            s = Store::init(s.db.into_inner().unwrap(), "/trees".into(), 10).unwrap();
+            s.write(settle).unwrap()
         }
         let v = s.detail(&id).unwrap();
         assert_eq!(v["goal"]["runners"], json!([home]));

@@ -220,8 +220,7 @@ pub(super) fn set(tx: &Transaction, id: &str, watch: Option<&Watch>) -> Result<(
         Some(Seen { aim, ..s })
     });
     let kept = json!(kept.collect::<Vec<_>>()).to_string();
-    let sql =
-        "INSERT OR REPLACE INTO watches(goal,minutes,probe,aims,task,results) VALUES(?,?,'',?,?,?)";
+    let sql = "INSERT OR REPLACE INTO watches(goal,minutes,aims,task,results) VALUES(?,?,?,?,?)";
     tx.execute(
         sql,
         params![id, w.minutes, json!(w.aims).to_string(), w.task, kept],

@@ -1,7 +1,7 @@
 //! Saved agents get better: when the work of one keeps failing, an agent proposes new instructions
 //! for it from what went wrong. Only the human puts them in place, and each version has its own
 //! record, so that it shows whether a change helped.
-use super::*;
+use super::{scores::FIRST, *};
 
 /// So many of the last tasks failed at the first attempt.
 const BAD: usize = 3;
@@ -40,7 +40,7 @@ pub(super) fn consider(tx: &Transaction, id: &str, t: &Task) -> Result<()> {
     }
     let sql = format!(
         "SELECT o.result,o.why,t.title,t.brief FROM outcomes o JOIN tasks t ON t.goal=o.goal AND t.n=o.n
-         WHERE o.who=? AND o.at>=? AND o.retries=0 AND {TELLS}
+         WHERE t.who=? AND o.at>=? AND {FIRST} AND {TELLS}
          ORDER BY o.at DESC,o.rowid DESC LIMIT {LAST}"
     );
     let row = |r: &Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
@@ -103,14 +103,13 @@ pub(super) fn finished(tx: &Transaction, id: &str, t: &Task, r: &Report) -> Resu
     let good = draft.filter(|(_, was)| {
         r.status == Status::Done && !how.is_empty() && how != was && how.chars().count() <= HOW
     });
-    let sql = "UPDATE drafts SET state=?,how=?,why=?,at=? WHERE goal=? AND n=?";
+    let sql = "UPDATE drafts SET state=?,how=?,at=? WHERE goal=? AND n=?";
     let (state, how) = if good.is_some() {
         ("made", how)
     } else {
         ("none", "")
     };
-    let why = clip(&r.summary, 1000);
-    tx.execute(sql, params![state, how, why, now(), id, t.n])?;
+    tx.execute(sql, params![state, how, now(), id, t.n])?;
     let sql = "UPDATE tasks SET result=? WHERE goal=? AND n=?";
     tx.execute(sql, params![r.summary, id, t.n])?;
     let (word, kind) = match r.status {
@@ -132,26 +131,28 @@ pub(super) fn finished(tx: &Transaction, id: &str, t: &Task, r: &Report) -> Resu
 }
 /// Keep the record of the instructions that now end, and close what was proposed for them.
 pub(super) fn ended(tx: &Transaction, saved: i64, how: &str) -> Result<()> {
-    let sql = "INSERT INTO versions(saved,how,fresh,passed)
-        SELECT id,how,fresh,passed FROM (SELECT s.id,s.how,count(o.run) fresh,coalesce(sum(o.result='passed'),0) passed
-         FROM saved s LEFT JOIN outcomes o ON o.who=s.id AND o.at>=s.changed AND o.retries=0
-          AND o.result NOT IN ('limited','asked','cancelled') WHERE s.id=?) WHERE fresh>0";
-    tx.execute(sql, [saved])?;
+    let sql = format!(
+        "INSERT INTO versions(saved,how,fresh,passed)
+         SELECT s.id,s.how,count(*),sum(o.result='passed') FROM saved s JOIN tasks t ON t.who=s.id
+         JOIN outcomes o ON o.goal=t.goal AND o.n=t.n AND o.at>=s.changed AND {FIRST}
+          AND o.result NOT IN ('limited','asked','cancelled') WHERE s.id=? GROUP BY s.id"
+    );
+    tx.execute(&sql, [saved])?;
     let sql = "UPDATE drafts SET state='used',at=? WHERE saved=? AND state='made' AND was!=?";
     tx.execute(sql, params![now(), saved, how])?;
     Ok(())
 }
 /// The proposals that wait for the human.
 pub(super) fn cards(c: &Connection) -> Result<Vec<(i64, Value)>> {
-    let sql = "SELECT d.id,s.id agent,s.name,d.was,d.how,d.why,d.at,d.failed,d.tasks FROM drafts d
-        JOIN saved s ON s.id=d.saved WHERE d.state='made' AND NOT s.gone AND s.how=d.was ORDER BY d.at,d.id";
+    let sql = "SELECT d.id,s.id agent,s.name,d.was,d.how,t.result,d.at,d.failed,d.tasks FROM drafts d
+        JOIN saved s ON s.id=d.saved JOIN tasks t ON t.goal=d.goal AND t.n=d.n WHERE d.state='made' AND NOT s.gone AND s.how=d.was ORDER BY d.at,d.id";
     collect(c, sql, [], |r| {
         let (id, at): (i64, i64) = (r.get(0)?, r.get(6)?);
         Ok((
             at,
             json!({"kind":"better","key":id,"draft":id,"agentId":r.get::<_, i64>(1)?,
                 "title":r.get::<_, String>(2)?,"was":r.get::<_, String>(3)?,"how":r.get::<_, String>(4)?,
-                "text":r.get::<_, String>(5)?,"at":at,"failed":r.get::<_, i64>(7)?,
+                "text":clip(&r.get::<_, String>(5)?, 1000),"at":at,"failed":r.get::<_, i64>(7)?,
                 "of":r.get::<_, i64>(8)?,"task":0,"count":1,"options":[]}),
         ))
     })

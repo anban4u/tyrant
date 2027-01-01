@@ -4,6 +4,13 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 11:56 One file describes the whole database (`src/goals/schema.sql`), and what follows from
+  other columns is no longer stored: 1 table, 1 trigger and 13 columns less. The first
+  start moves a database of version 1 to version 2. An older Tyrant refuses it after that.
+  A session of an attempt before the last one no longer leads to its task for work from
+  before the move.
+- 12:00 Git is asked again when it trips over a worktree that another process is adding
+  (`src/tree.rs`). Seen once under heavy load, where it cost a task an attempt.
 - 09:19 A short README that explains the idea with one diagram, and a guide with every
   detail (`docs/guide.md`). New pictures; the demo has a vision (`smoke.py demo`).
 - 09:04 Every goal can say what done means, as a list of aims that a command, an agent or
