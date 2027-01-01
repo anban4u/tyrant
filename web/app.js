@@ -107,6 +107,8 @@ function tone(s) {
   if (['Ready', 'Idle', 'Open'].includes(s.state)) return 's2';
   return ['Offline', 'Failed', 'Disconnected', 'Interrupted'].includes(s.state) ? 's4' : 's3';
 }
+/** Whether its conversation can go on in a terminal. One that is open somewhere goes on there. */
+const resumable = (s) => s.host === 'Local' && ['Claude Code', 'Codex'].includes(s.agent) && !s.parent && !['Running', 'Starting', 'Needs you', 'Idle', 'Open', 'Open elsewhere'].includes(s.state);
 /** Whether a state says something about now. What is over is only history. */
 const telling = (s) => s.state && tone(s) !== 's3';
 const DOTS =
@@ -571,7 +573,7 @@ function header() {
       '<div class="spread"><h1>' +
       esc(s.title) +
       '</h1>' +
-      (s.goal && settings.rex && !settings.readOnly && s.host === 'Local' ? '<button id="terminal" data-key="terminal">Open in terminal</button>' : '') +
+      (resumable(s) ? '<button id="resume" data-key="resume" title="Copies the command for your terminal">Continue in ' + esc(s.agent) + '</button>' : '') +
       '<details class="menu" id="sessionMenu"><summary data-key="menu" aria-label="More actions">' +
       DOTS +
       '</summary><div class="menuBody"><button id="pin" data-key="pin">' +
@@ -920,7 +922,7 @@ $('detail').onclick = async (e) => {
       openEditor();
     }
     if (b.id === 'forget') await control(current, 'forget');
-    if (b.id === 'terminal') await openTerminal(current.goal, current.task, current.native);
+    if (b.id === 'resume') await copyResume(current.id);
     if (b.id === 'pin') await organize(current, { ...current.org, pinned: !current.pinned });
     if (b.id === 'earlier') loadThread(false, true);
     if (b.id === 'back') document.body.classList.remove('detail');

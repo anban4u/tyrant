@@ -112,6 +112,7 @@ CREATE TABLE tasks(
  "commit" TEXT NOT NULL DEFAULT '',         -- the merge that landed it
  made TEXT NOT NULL DEFAULT '',             -- the newest commit that did not land, missed if it disappears
  kept INTEGER NOT NULL DEFAULT 0,           -- a worktree of it holds more than its branch
+ denied TEXT NOT NULL DEFAULT '[]',         -- [{run, usual}] what its newest attempt was refused
  PRIMARY KEY(goal,n),
  -- Every state there is.
  CHECK(state IN ('proposed','todo','running','asking','done') AND phase=''
@@ -270,4 +271,4 @@ CREATE TABLE managed(
  error TEXT NOT NULL,
  PRIMARY KEY(agent,native));
 
-PRAGMA user_version=4;
+PRAGMA user_version=5;

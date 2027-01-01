@@ -886,6 +886,13 @@ fn runs(g: &Value) -> Vec<String> {
     }
     let own = list(&g["commands"]).filter_map(Value::as_str);
     all.extend(own.map(|c| format!("May run without asking: {}", visible(c))));
+    let own = list(&g["inherits"]).filter_map(Value::as_str);
+    all.extend(own.map(|c| {
+        format!(
+            "May run without asking, like all of its vision: {}",
+            visible(c)
+        )
+    }));
     all
 }
 fn int(v: &Value, key: &str) -> i64 {

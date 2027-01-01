@@ -4,9 +4,16 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 14:47 "Continue in Claude Code" or "Continue in Codex" on tasks and sessions copies the command
+  that resumes the conversation in the right folder and profile, for any terminal. It
+  replaces "Open in terminal"; "Watch in terminal" follows an agent while it works.
+- 14:45 What Claude Code was refused is kept and shown with the question or failure, with
+  "Allow and try again", for the goal or for all goals of its vision. An answer alone never
+  changed a permission. Agents are told what they may run and to stop early if that is not
+  enough, and can take over the files of an earlier attempt. Database version 5.
 - 14:29 "Open in terminal" on a task and on its session (with `--rex`): a tab in the Rex session
   "Tyrant agents" that shows what the agent says and does while it works, or goes on with
-  its conversation afterwards. Work that was done in a copy can only be read again.
+  its conversation afterwards.
 - 14:25 What agents write is drawn as Markdown everywhere: headings, lists, tables, quotes, code
   and links in transcripts, briefs, results, notes and cards (`web/text.js`, no library).
   Agents that suggest a goal say what is wrong today and what is better afterwards in

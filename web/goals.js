@@ -27,12 +27,13 @@ const visible = (text) =>
     (c) => '⟨U+' + c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0') + '⟩',
   );
 /** What agents may do, in the words for a goal that has not started or for one that has. */
-const reach = (g, edits) => (g.write ? edits : g.commands.length ? 'read-only, but may run commands' : 'read-only');
+const reach = (g, edits) => (g.write ? edits : g.commands.length || g.inherits?.length ? 'read-only, but may run commands' : 'read-only');
 /** Everything that a goal runs without asking: [what it is, the commands]. */
 const runsOf = (g) =>
   [
     [g.write ? 'Check after each task' : 'Check, once edits are allowed', g.check ? [g.check] : []],
     [g.write ? 'May run without asking' : 'Read-only, but may run', g.commands],
+    ['May run, like all goals of its vision', g.inherits || []],
   ].filter(([, all]) => all.length);
 /** What done means: the aims, each with what the last test said about it. */
 const aimsOf = (g) => g.watch?.aims || g.aims || [];
@@ -357,6 +358,17 @@ const changes = {
   // Everyone who asks the same by now gets the answer from a card.
   answer: (t, answer, remember) =>
     goalAction('answer', { id: t.goal, n: t.n, answer, remember, ...(t.key && { all: true, key: t.key }) }),
+  permit: (t, answer, remember, el) => {
+    const commands = [...el.querySelectorAll('[data-run]:checked')].map((b) => b.dataset.run);
+    if (!commands.length) throw Error('Choose what it may run.');
+    return goalAction('permit', {
+      id: t.goal,
+      n: t.n,
+      commands,
+      vision: !!el.querySelector('[data-everywhere]')?.checked,
+      ...(t.key && { all: true, key: t.key }),
+    });
+  },
   retry: about('retry'),
   accept: closing('accept'),
   cancel: closing('cancel'),
@@ -469,9 +481,20 @@ const visits = {
   slots: (t) => openMachineDialog(t),
   transcript: (t) => openSession(t.session, 'workers'),
   terminal: (t) => openTerminal(goalId, t.n),
+  resume: (t) => copyResume(t.session),
 };
 /** Whether the agent of a task can be shown in Rex. */
 const inTerminal = (t) => settings.rex && canChange() && t.runner?.agent && !t.runner.machine;
+/** Two at once in one conversation would not know of each other, so this is for one that rests. */
+async function copyResume(id) {
+  try {
+    const { command } = await api('resume', { id });
+    await navigator.clipboard.writeText(command);
+    toast('Copied. Paste it into any terminal: ' + command);
+  } catch (e) {
+    toast(e.message);
+  }
+}
 async function openTerminal(id, n, session = '') {
   try {
     const r = await api('terminal', { id, n, session });
@@ -519,6 +542,35 @@ function listen(box, find) {
     const answer = e.target.querySelector('input').value.trim();
     if (answer) perform(...find(e.target), 'answer', answer);
   });
+}
+const toolNames = { WebFetch: 'Read web pages', WebSearch: 'Search the web' };
+/** What an agent was refused, for the human to allow. What builds and tests is chosen already. */
+function blocked(t, goal) {
+  if (!t.denied?.length) return '';
+  const own = overview?.goals.find((g) => g.id === goal),
+    vision = overview?.goals.find((g) => g.id === own?.vision);
+  return (
+    '<fieldset class="blocked"><legend>It was not allowed to run</legend>' +
+    t.denied
+      .map(
+        (d) =>
+          '<label class="check"><input type="checkbox" data-run="' +
+          esc(d.run) +
+          '"' +
+          (d.usual ? ' checked' : '') +
+          ' /><span>' +
+          (toolNames[d.run] || '<code>' + esc(visible(d.run)) + ' …</code>') +
+          '</span></label>',
+      )
+      .join('') +
+    (vision
+      ? '<label class="check everywhere"><input type="checkbox" data-everywhere checked /><span>Also for the other goals of “' +
+        esc(vision.title) +
+        '”</span></label>'
+      : '') +
+    actButton('permit', 'Allow and try again', 'primary') +
+    '</fieldset>'
+  );
 }
 const optionButtons = (options) =>
   options
@@ -806,7 +858,7 @@ function rewrite(was, now) {
 }
 function cardMarkup(i) {
   const c = cards[i.kind](i);
-  const actions = canChange() ? c.change + (c.visit || '') + (c.last || '') : (c.visit || '') + (c.last || '');
+  const actions = canChange() ? (i.denied ? blocked(i, i.goal) : '') + c.change + (c.visit || '') + (c.last || '') : (c.visit || '') + (c.last || '');
   return (
     '<article class="card" tabindex="-1"><h3><button class="cardTitle" data-key="title"><span>' +
     inline(c.main, esc, false) +
@@ -1611,7 +1663,8 @@ function taskBody(t) {
       : '';
   const acts = !canChange()
     ? ''
-    : (t.state === 'asking' ? optionButtons(t.options) + answerForm(t.title, t.question, board.goal.scope) : '') +
+    : (['asking', 'failed'].includes(t.state) ? blocked(t, goalId) : '') +
+      (t.state === 'asking' ? optionButtons(t.options) + answerForm(t.title, t.question, board.goal.scope) : '') +
       (offers[t.state] || [])
         .map((v) =>
           actButton(
@@ -1628,7 +1681,7 @@ function taskBody(t) {
   const visit =
     (board.goal.isolate && t.kind === 'work' && changed ? actButton('diff', 'Show changes') : '') +
     (full.session ? actButton('transcript', 'Open transcript') : '') +
-    (inTerminal(t) ? actButton('terminal', t.state === 'running' ? 'Watch in terminal' : 'Open in terminal') : '');
+    (t.state === 'running' ? (inTerminal(t) ? actButton('terminal', 'Watch in terminal') : '') : full.session && !t.runner?.machine ? actButton('resume', 'Continue in ' + t.runner.agent, '', ' title="Copies the command for your terminal"') : '');
   return (
     '<div class="taskBody">' +
     field('Brief', full.brief) +
@@ -1667,7 +1720,7 @@ function taskMarkup(t) {
     (open
       ? taskBody(t)
       : t.state === 'asking' && t.options.length && canChange()
-        ? '<div class="taskBody"><div class="acts">' + optionButtons(t.options) + rememberBox(t.question, board.goal.scope) + '</div></div>'
+        ? '<div class="taskBody"><div class="acts">' + blocked(t, goalId) + optionButtons(t.options) + rememberBox(t.question, board.goal.scope) + '</div></div>'
         : '') +
     '</li>'
   );
@@ -1974,6 +2027,8 @@ const leads = {
   'goal.state': (e) => e.text + '.',
   'goal.finished': () => 'Goal finished.',
   'goal.merged': (e) => e.text + '.',
+  'goal.allowed': (e) => e.text + '.',
+  'goal.moved': (e) => e.text + '.',
   'watch.set': (e) => e.text + '.',
   'watch.ended': (e) => e.text + '.',
   'watch.holds': (e) => e.text + '.',
@@ -2032,7 +2087,7 @@ function renderSide() {
     activity
       ? events.map((e) => [
           'e' + e.id,
-          row((leads[e.kind] || (() => e.kind))(e), /^(goal\.(state|merged)|goals\.found|watch\.(?!stuck).*)$/.test(e.kind) ? '' : e.text, e.at),
+          row((leads[e.kind] || (() => e.kind))(e), /^(goal\.(state|merged|allowed|moved)|goals\.found|watch\.(?!stuck).*)$/.test(e.kind) ? '' : e.text, e.at),
         ])
       : side === 'notes'
         ? notes.map((n, i) => ['n' + i, row(n.task ? '#' + n.task : 'Note', n.text, n.at)]).reverse()

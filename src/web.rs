@@ -476,6 +476,36 @@ impl App {
                 }
                 crate::follow::open(&self.terminals, &self.data_dir.join("runs"), task)
             }
+            // What goes on with a conversation in a terminal of the human's choice.
+            "/api/resume" => {
+                let s = self.lib.read().unwrap().sessions.get(id).cloned();
+                let s = s
+                    .filter(|s| s.machine == "Local")
+                    .ok_or("This session is not on this computer.")?;
+                let of = self.goals.sessions().map_err(|e| e.to_string())?;
+                let goal = of.get(&s.native);
+                if let Some((goal, n)) = goal
+                    && let Ok(v) = self.goals.task(goal, *n)
+                    && v["task"]["state"] == "running"
+                    && v["task"]["session"] == *id
+                {
+                    return Err(
+                        "Its agent is still at work. Two at once would not know of each other."
+                            .into(),
+                    );
+                }
+                let home = goal.and_then(|(goal, _)| self.goals.folder(goal).ok());
+                let home = home.unwrap_or_default();
+                // Folders of tasks are temporary.
+                let own = std::path::Path::new(&s.cwd).starts_with(self.data_dir.join("trees"));
+                let cwds = if own {
+                    [&home, s.cwd.as_str()]
+                } else {
+                    [s.cwd.as_str(), &home]
+                };
+                let found = crate::follow::command(&s.agent, &s.profile, &s.native, &cwds);
+                Ok(json!({"command":found.ok_or("This agent cannot continue a session.")?}))
+            }
             "/api/action" if !self.read_only => self.action(&b),
             "/api/overview" => self.overview(b["since"].as_i64()),
             "/api/task" => {
@@ -932,6 +962,34 @@ impl App {
                     crate::worker::stop(self.data_dir.join("runs").join(run))
                 }
                 return Ok(if one { json!({"id":id}) } else { counted(&out) });
+            }
+            // What agents were refused, and then the same again.
+            "permit" => {
+                let allow = commands(&b["commands"])?;
+                if allow.is_empty() {
+                    return Err("Choose what it may run.".into());
+                }
+                let n = number()?;
+                let asks = store.task(id, n).map_err(|e| e.to_string())?;
+                let asks = asks["task"]["state"] == "asking";
+                store
+                    .permit(id, &allow, b["vision"] == true)
+                    .map_err(|e| e.to_string())?;
+                let which = match b["all"] == true {
+                    true => Which::Group(n, string(b, "key")),
+                    false => Which::One(n),
+                };
+                let (action, answer) = if asks {
+                    let all = allow.join(", ");
+                    (
+                        "answer",
+                        format!("Agents may use these from now on: {all}. Go on."),
+                    )
+                } else {
+                    ("retry", String::new())
+                };
+                let out = store.settle(id, which, action, &answer, None, false);
+                return out.map(|o| counted(&o)).map_err(|e| e.to_string());
             }
             "discard" => store.discard(id),
             "finish" => {

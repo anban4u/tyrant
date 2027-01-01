@@ -104,6 +104,9 @@ def work(prompt):
   if 'human is not available' in answer.group(1):done.update(summary='Region: eu',notes=['Assumption: '+title+' is about the region eu'])
  if '[fake:grow]' in own:done['tasks']=[dict(title=title+'.'+i,brief='[fake:grow]') for i in '12']
  return done
+def refused(prompt,args):
+ # What it needs to run and is not allowed to, as Claude Code lists it.
+ return [dict(tool_name='Bash',tool_input=dict(command=c)) for c in re.findall(r'\[fake:run:([^\]]+)\]',task(prompt)[0]) if 'Bash('+c+':*)' not in args]
 def refusal(prompt):
  # An error message, with a random number in place of {n}.
  told=re.search(r'\[fake:error:([^\]]*)\]',task(prompt)[0])
@@ -190,9 +193,10 @@ elif tool=='claude':
   if error:
    send(type='result',is_error=True,result=error)
    sys.exit(1)
-  text=reply(prompt)
+  denied=refused(prompt,args)
+  text='```tyrant\n'+json.dumps(dict(status='blocked',ask=dict(question='How should this be tested?',options=['By hand'])))+'\n```' if denied else reply(prompt)
   record('assistant',text)
-  send(type='result',is_error=False,result=text)
+  send(type='result',is_error=False,result=text,permission_denials=denied)
   sys.exit()
  (Path.home()/'claude-env').write_text(os.environ.get('CLAUDE_CONFIG_DIR',''))
  with (Path.home()/'turns').open('a') as f:f.write(json.dumps(dict(cwd=os.getcwd(),args=args,run=os.environ.get('TYRANT_RUN')))+'\n')
@@ -511,12 +515,13 @@ def board(width,data):
     """Goals for the browser check at one width."""
     guided(data.parent)
     many,finished=thousand()
-    ids=dict(ask=create(f'Choose a region {width}','[fake:ask]'),
+    ids=dict(refused=create(f'Measure the build {width}','[fake:run:cargo test]',runners=[CLAUDE]),
+        ask=create(f'Choose a region {width}','[fake:ask]'),
         keys=create(f'Choose a second region {width}','[fake:ask]'),
         plan=create(f'Plan a release {width}',plan=True,brief='[fake:plan]'),
         failed=create(f'Repair the build {width}','[fake:fail]'),
         finished=create(f'Tidy the docs {width}','one','two'))
-    for key,want in dict(ask=['asking'],keys=['asking'],plan=['done']+['proposed']*3,failed=['failed'],finished=['done']*2).items():
+    for key,want in dict(refused=['asking'],ask=['asking'],keys=['asking'],plan=['done']+['proposed']*3,failed=['failed'],finished=['done']*2).items():
         settle(ids[key],*want)
     # A paused goal keeps a retried task waiting instead of failing it again.
     goal(action='state',id=ids['failed'],state='paused')
@@ -874,6 +879,49 @@ def workers(root,data):
         assert (v['title'],v['write'],v['maxAgents'],v['brief'],len(v['runners']))==('Renamed',True,1,'Test goal',2)
         assert {t['runner']['agent'] for t in tasks(g)[1:]}=={'Codex','Claude Code'}
 
+def permitted(root,data):
+    """What an agent was refused can be allowed, for its goal or for all goals of the vision."""
+    with served(root,'--max-agents','64'):
+        v=goal(action='create',title='Well tested',cwd='site',runners=[CLAUDE],vision='',watch=dict(aims=[dict(text='It is good',taste=True)]))['id']
+        goal(action='state',id=v,state='paused')
+        own=dict(runners=[CLAUDE],vision=v)
+        g=isolated('site','Build it','[fake:run:cargo test]','[fake:run:docker ps]',**own)
+        settle(g,'asking','asking')
+        # The same question, and each with what it was refused.
+        denied=[t['denied'] for t in tasks(g)]
+        assert dict(run='cargo test',usual=True) in denied[0] and dict(run='cargo build',usual=True) in denied[0]
+        assert denied[1]==[dict(run='docker ps',usual=False)]
+        i,=inbox(g)
+        assert i['kind']=='ask' and i['denied']==denied[0]
+        allow=lambda expected=200,**more:goal(expected,**dict(dict(action='permit',id=g,n=1,commands=['cargo test']),**more))
+        for bad in ([],['a(b'],['x'*300],'cargo'):allow(400,commands=bad)
+        allow(400,n=9)
+        assert not api('goal',id=g)['goal']['commands']
+        allow(vision=True)
+        settle(g,'done','asking')
+        seen=api('goal',id=g)['goal']
+        assert seen['commands']==[] and seen['inherits']==['cargo test']==api('goal',id=v)['goal']['commands']
+        assert tasks(g)[0]['denied']==[] and 'cargo test' in api('task',id=g,n=1)['task']['answer']
+        allow(n=2,commands=['docker ps'])
+        settle(g,'done','done')
+        assert api('goal',id=g)['goal']['commands']==['docker ps']
+        # The next goal of this vision does not meet the same wall.
+        later=isolated('site','Build more','[fake:run:cargo test]',**own)
+        settle(later,'done')
+        prompt=json.loads((data/'runs'/f'{later}-1-1'/'spec.json').read_text())['prompt']
+        # It is watched while it works, and its conversation goes on elsewhere afterwards.
+        slow=isolated('site','Take a while','[fake:slow]',**own)
+        settle(slow,'running')
+        session=tasks(slow)[0]['session']
+        assert api('terminal',id=slow,n=1)==dict(place='Tyrant agents',shown=True)==api('terminal',id=slow,n=1)
+        opened=[json.loads(l) for l in (root/'rex-log').read_text().splitlines()]
+        assert len(opened)==1 and opened[0][-3:-1]==['follow','--run'] and opened[0][-1].endswith(f'/runs/{slow}-1-1'),opened
+        settle(slow,'done')
+        assert 'is done' in api('terminal',400,id=slow,n=1)['error']
+        until(lambda:session in [s['id'] for s in api('sessions')['sessions']])
+        assert api('resume',id=session)['command']==f"cd {(root/'workspace/site').resolve()}; env -u CLAUDE_CONFIG_DIR claude --resume {session.split(':')[-1]}"
+        api('resume',400,id='Local:Codex:x')
+        assert '## What you may run' in prompt and '`cargo test`' in prompt and 'docker ps' not in prompt
 def guards(root,data):
     """What a repository may run, work that did not land, and agents that are silent or stuck."""
     log=root/'hooks'
@@ -881,6 +929,7 @@ def guards(root,data):
     hook=json.dumps(dict(hook=f'echo $TYRANT_RUN >>{log}'))
     top=repository(root,'site',**{'.claude/settings.json':hook})
     assert subprocess.run([BIN,'--max-hours','73'],env=dict(HOME=str(root)),capture_output=True,text=True).returncode
+    permitted(root,data)
     with served(root,'--max-agents','64','--max-hours','2'):
         # Claude Code follows the hooks of a project only if the human trusts it, and never in a review.
         own=dict(runners=[CLAUDE],review=True)
@@ -1180,7 +1229,8 @@ def trees(root,data):
         assert used[0]['cwd']==str(tree/review/'app') and not used[0]['write']
         assert argv[used[0]['cwd']]==[*OWN,*OFF,'--allowedTools',*own]
         rows=[r['args'] for r in map(json.loads,(root/'argv').read_text().splitlines()) if r['cwd']==seen['cwd']]
-        assert rows==[[*OWN,*OFF,'--allowedTools',*own],[*OWN,*OFF,'--allowedTools',*[f'Bash(git {x}:*)' for x in ('diff','log','show')],*own]]
+        # Only work may take over an earlier attempt.
+        assert rows==[[*OWN,*OFF,'--allowedTools',*own,'Bash(git apply)'],[*OWN,*OFF,'--allowedTools',*[f'Bash(git {x}:*)' for x in ('diff','log','show')],*own]]
         # Cancelling stops a check and leaves nothing behind.
         until(lambda:pid.exists() and pid.read_text().strip())
         assert states(halt)==['running']

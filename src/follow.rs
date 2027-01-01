@@ -1,5 +1,5 @@
-//! An agent of a goal in a terminal: what it says and does while it works, or its conversation to
-//! go on with.
+//! An agent of a goal in a terminal: what it says and does while it works, and how to go on with its
+//! conversation afterwards.
 
 use crate::{connect, worker};
 use serde_json::{Value, json};
@@ -28,31 +28,21 @@ pub fn open(opened: &Open, runs: &Path, task: &Value) -> Result<Value> {
     if !task["runner"]["machine"].as_str().unwrap_or("").is_empty() {
         return Err("This task ran on another machine.".into());
     }
+    if task["state"] != "running" || run.is_empty() {
+        return Err("Its agent is done. Continue its conversation instead.".into());
+    }
     let dir = runs.join(run);
-    let spec = std::fs::read(dir.join("spec.json"));
-    let spec: Option<Value> = spec.ok().and_then(|s| serde_json::from_slice(&s).ok());
-    let spec = spec
-        .filter(|_| !run.is_empty())
-        .ok_or("There is nothing to open: no agent worked on this task, or it was long ago.")?;
-    let busy = matches!(get("state"), "running" | "checking");
-    let resume = if busy { None } else { resume(&spec, task) };
     let mine = std::env::current_exe().map_err(|e| e.to_string())?;
-    let follow = || {
-        let run = ["follow".into(), "--run".into(), text(&dir)];
-        [vec![text(&mine)], run.to_vec()].concat()
-    };
-    let goes_on = resume.is_some();
-    let (cwd, command) = resume.unwrap_or_else(|| (text(runs), follow()));
-    let key = format!("{run} {goes_on}");
+    let command = [text(&mine), "follow".into(), "--run".into(), text(&dir)];
     let mut opened = opened.lock().unwrap();
-    let there = opened.get(&key).filter(|(s, b)| connect::has_block(s, b));
+    let there = opened.get(run).filter(|(s, b)| connect::has_block(s, b));
     let (session, block) = match there {
         Some(found) => found.clone(),
-        None => connect::open_block(PLACE, &title(task), &cwd, &command)?,
+        None => connect::open_block(PLACE, &title(task), &text(runs), &command)?,
     };
-    opened.insert(key, (session.clone(), block.clone()));
+    opened.insert(run.into(), (session.clone(), block.clone()));
     let shown = connect::show_block(&session, &block);
-    Ok(json!({"resumed":goes_on,"place":PLACE,"shown":shown}))
+    Ok(json!({"place":PLACE,"shown":shown}))
 }
 fn text(path: &Path) -> String {
     path.to_string_lossy().into()
@@ -62,36 +52,35 @@ fn title(task: &Value) -> String {
     let short: String = name.chars().take(40).collect();
     format!("#{} {short}", task["n"])
 }
-/// The folder and the command to go on with a conversation. Its own copy of the files is gone once
-/// the work landed, and an agent finds a conversation only in the folder where it was.
-fn resume(spec: &Value, task: &Value) -> Option<(String, Vec<String>)> {
-    let get = |key: &str| spec[key].as_str().unwrap_or("");
-    let (cwd, session) = (get("cwd"), task["session"].as_str().unwrap_or(""));
-    // A copy for one task goes when Tyrant no longer needs it, with what is changed there.
-    let own = spec["kind"] == "work" && !spec["trees"].is_null();
-    if own || session.is_empty() || session.starts_with('-') || !Path::new(cwd).is_dir() {
+/// What a human can paste into a terminal to go on with a conversation, whichever shell is there.
+/// An agent finds it in any folder, but only with the profile that it was held in. `cwds` are the
+/// folders to go to, the best first.
+pub fn command(agent: &str, profile: &str, session: &str, cwds: &[&str]) -> Option<String> {
+    if !crate::agents::safe_id(session) {
         return None;
     }
-    let words: Vec<String> = if get("agent") == "Codex" {
-        vec!["codex".into(), "resume".into(), session.into()]
-    } else {
-        let profile = match get("profile") {
-            "" => vec!["-u".into(), "CLAUDE_CONFIG_DIR".into()],
-            p => vec![format!("CLAUDE_CONFIG_DIR={p}")],
-        };
-        let mut all = vec!["/usr/bin/env".into()];
-        all.extend(profile);
-        all.extend(["claude".into(), "--resume".into(), session.into()]);
-        if spec["trust"] != true {
-            all.extend(worker::OWN_SETTINGS.map(String::from))
+    let quote = |s: &str| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
+        if s.chars().all(plain) {
+            s.to_owned()
+        } else {
+            format!("'{}'", s.replace('\'', "'\\''"))
         }
-        // An agent that only had to look asks before it does more.
-        if spec["write"] != true || !spec["trees"].is_null() {
-            all.extend(["--permission-mode".into(), "plan".into()])
-        }
-        all
     };
-    Some((cwd.into(), words))
+    let resume = match agent {
+        "Codex" => format!("codex resume {session}"),
+        "Claude Code" if profile.is_empty() => {
+            format!("env -u CLAUDE_CONFIG_DIR claude --resume {session}")
+        }
+        "Claude Code" => format!(
+            "CLAUDE_CONFIG_DIR={} claude --resume {session}",
+            quote(profile)
+        ),
+        _ => return None,
+    };
+    let cwd = cwds.iter().find(|c| Path::new(c).is_dir());
+    let cd = cwd.map_or(String::new(), |c| format!("cd {}; ", quote(c)));
+    Some(cd + &resume)
 }
 
 /// Print a run until it is over.
@@ -145,7 +134,10 @@ pub fn run(dir: PathBuf) -> std::io::Result<()> {
         }
         thread::sleep(Duration::from_millis(400))
     }
-    println!("\n{}", bold("The agent is done. Tyrant has the result."));
+    println!(
+        "\n{}",
+        bold("The agent is done. Tyrant has the result, and can copy the command to continue.")
+    );
     if colors && std::io::stdin().is_terminal() {
         println!("{}", soft("Press Enter to close."));
         std::io::stdin().read_line(&mut String::new())?;
@@ -259,40 +251,20 @@ mod tests {
         assert_eq!(clean("a\x1b]0;x\x07\r\nb\tc"), "a]0;x\nb\tc");
     }
     #[test]
-    fn a_conversation_goes_on_where_it_was() {
-        let here = text(&std::env::temp_dir());
-        let task = json!({"session":"s1"});
-        let words = |spec: Value| resume(&spec, &task).map(|(_, all)| all.join(" "));
-        let base = json!({"agent":"Claude Code","profile":"","cwd":here,"kind":"work","trees":null,"trust":true,"write":true});
-        let with = |key: &str, v: Value| {
-            let mut s = base.clone();
-            s[key] = v;
-            s
-        };
-        let plain = "/usr/bin/env -u CLAUDE_CONFIG_DIR claude --resume s1";
-        assert_eq!(words(base.clone()).unwrap(), plain);
-        let other = words(with("profile", json!("/p"))).unwrap();
+    fn a_conversation_goes_on_in_any_terminal() {
+        let id = "0a1b2c3d-0000-4000-8000-000000000001";
+        let of = |agent, profile, cwds: &[&str]| command(agent, profile, id, cwds).unwrap();
+        // In the first folder that is still there.
         assert_eq!(
-            other,
-            "/usr/bin/env CLAUDE_CONFIG_DIR=/p claude --resume s1"
-        );
-        assert!(
-            words(with("write", json!(false)))
-                .unwrap()
-                .ends_with("plan")
-        );
-        assert!(
-            words(with("trust", json!(false)))
-                .unwrap()
-                .contains("--strict-mcp-config")
+            of("Claude Code", "/a b/c", &["/no/such/folder", "/"]),
+            format!("cd /; CLAUDE_CONFIG_DIR='/a b/c' claude --resume {id}")
         );
         assert_eq!(
-            words(with("agent", json!("Codex"))).unwrap(),
-            "codex resume s1"
+            of("Claude Code", "", &["/"]),
+            format!("cd /; env -u CLAUDE_CONFIG_DIR claude --resume {id}")
         );
-        // Its copy of the files is temporary, or gone.
-        assert_eq!(words(with("trees", json!({}))), None);
-        assert_eq!(words(with("cwd", json!("/no/such/folder"))), None);
-        assert_eq!(resume(&base, &json!({"session":"--x"})), None);
+        assert_eq!(of("Codex", "", &[]), format!("codex resume {id}"));
+        assert_eq!(command("Codex", "", &format!("{id}; rm x"), &[]), None);
+        assert_eq!(command("Other", "", id, &[]), None);
     }
 }

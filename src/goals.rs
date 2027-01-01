@@ -153,7 +153,7 @@ const ROWS: &str = "SELECT v.*,coalesce(hour,0) done_hour,
 /// The tasks that wait for the human, oldest first. `cards` groups them.
 const STUCK: &str = "SELECT t.goal,g.title,t.n,t.title,t.state='asking',
  iif(t.state='asking',t.question,t.feedback),t.options,t.attempts,t.updated,t.phase='unreviewed',
- t.made!='' OR t.kept,t.item
+ t.made!='' OR t.kept,t.item,t.denied
  FROM tasks t JOIN goals g ON g.id=t.goal WHERE t.state IN ('asking','failed') AND g.state!='done'
  ORDER BY t.updated,t.goal,t.n";
 /// Which open tasks come after one that asks. The joins are in this order for goals with many of both.
@@ -443,6 +443,9 @@ pub struct Outcome {
     /// Why the agent could not even be started, so that nothing is known about the task.
     #[serde(default)]
     pub absent: Option<String>,
+    /// What it was not allowed to do.
+    #[serde(default)]
+    pub denied: Vec<crate::permit::Ask>,
 }
 /// What of a goal's tasks to read.
 #[derive(Default)]
@@ -1083,7 +1086,7 @@ pub fn compose(
         add(
             "The earlier attempt",
             &format!(
-                "If it left files, they are on branch {earlier}. See them with: git diff {base}...{earlier}"
+                "If it left files, they are on branch {earlier}. See them with: git diff {base}...{earlier}\nTo go on from there instead of writing them again, run exactly this first: git diff --binary {base}...{earlier} | git apply"
             ),
         )
     }
@@ -1619,7 +1622,7 @@ fn task_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "options":t.options,"answer":t.answer,"target":t.target,"updated":t.updated,
         "commit":t.commit,"landing":t.lands(),"origin":r.get::<_, String>("origin")?,"run":t.run,
         "unreviewed":t.unreviewed(),"unlanded":!t.made.is_empty() || t.kept,
-        "who":r.get::<_, Option<String>>("called")?}),
+        "who":r.get::<_, Option<String>>("called")?,"denied":decode::<Value>(r.get("denied")?)}),
     )
 }
 fn collect<T>(
@@ -1678,7 +1681,8 @@ fn cards(c: &Connection, goals: &[Value]) -> Result<(Vec<Value>, usize)> {
                 let at = r.get(8)?;
                 let mut card = json!({"kind":if asks { "ask" } else { "failed" },"goal":goal,
                     "key":card_key(&goal, asks, &key.2),"goalTitle":r.get::<_, String>(1)?,"task":n,
-                    "title":r.get::<_, String>(3)?,"text":text,"options":options,"at":at});
+                    "title":r.get::<_, String>(3)?,"text":text,"options":options,"at":at,
+                    "denied":decode::<Value>(r.get(12)?)});
                 if !asks {
                     card["attempts"] = json!(r.get::<_, i64>(7)?);
                     card["unreviewed"] = json!(r.get::<_, bool>(9)?)
@@ -1769,6 +1773,7 @@ fn cards(c: &Connection, goals: &[Value]) -> Result<(Vec<Value>, usize)> {
             card["write"] = json!(g.write);
             card["check"] = json!(g.check);
             card["commands"] = json!(g.commands);
+            card["inherits"] = json!(inherited(c, &g)?);
             card["cwd"] = json!(g.cwd);
             card["isolate"] = json!(g.isolate);
             card["runners"] = json!(g.runners);
@@ -2011,7 +2016,9 @@ fn upgrade(db: &Connection, version: i64) -> Result<()> {
     if version < 3 {
         tx.execute_batch(FIT)?
     }
-    tx.execute_batch(LOST)?;
+    if version < 4 {
+        tx.execute_batch(LOST)?
+    }
     tx.execute_batch(SCHEMA)?;
     for t in &tables {
         let both = list(&format!(
@@ -2028,7 +2035,9 @@ fn upgrade(db: &Connection, version: i64) -> Result<()> {
     if version < 3 {
         tx.execute_batch(FILL)?
     }
-    tx.execute_batch(HOME)?;
+    if version < 4 {
+        tx.execute_batch(HOME)?
+    }
     for t in &tables {
         tx.execute_batch(&format!("DROP TABLE old_{t}"))?
     }
@@ -2073,8 +2082,8 @@ impl Store {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA trusted_schema=OFF;")?;
         match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
             0 => db.execute_batch(&format!("BEGIN;{SCHEMA}COMMIT;"))?,
-            old @ (1..=3) => upgrade(&db, old)?,
-            4 => (),
+            old @ (1..=4) => upgrade(&db, old)?,
+            5 => (),
             _ => return Err("tyrant.db was written by a newer version of Tyrant".into()),
         }
         Ok(Self {
@@ -2622,6 +2631,30 @@ impl Store {
             Ok(out)
         })
     }
+    /// From now on agents of this goal may run these commands, or those of its whole vision.
+    pub fn permit(&self, id: &str, commands: &[String], vision: bool) -> Result<()> {
+        self.write(|tx| {
+            let g = goal(tx, id)?;
+            let to = if vision && !g.vision.is_empty() {
+                &g.vision
+            } else {
+                id
+            };
+            let mut all = goal(tx, to)?.commands;
+            for c in commands {
+                if !all.contains(c) {
+                    all.push(c.clone())
+                }
+            }
+            if all.len() > 30 {
+                return Err("Only 30 commands can be allowed. Remove some in the settings.".into());
+            }
+            let sql = "UPDATE goals SET commands=? WHERE id=?";
+            tx.execute(sql, params![json!(all).to_string(), to])?;
+            let text = format!("May run: {}", commands.join("; "));
+            event(tx, to, 0, "goal.allowed", &text)
+        })
+    }
     /// Approve or reject proposed tasks. `ns` limits it to those numbers. Without it, those that wait
     /// for a trial are left out.
     pub fn plan(&self, id: &str, ns: Option<&[i64]>, approve: bool) -> Result<()> {
@@ -3072,7 +3105,13 @@ impl Store {
             if matches!(t.kind.as_str(), "judge" | "discover" | "improve") {
                 own.write = false
             }
+            own.commands.extend(inherited(tx, &g)?);
             let mut more = vec![];
+            if runner.agent == "Claude Code" && t.kind != "improve" {
+                let alone = g.mode == Mode::Decide;
+                let text = crate::permit::section(&own.commands, own.write, alone);
+                more.push(("What you may run", text))
+            }
             if t.kind != "improve" {
                 more.push(("The vision this goal serves", visions::section(tx, &g)?));
                 let mut done = g.watch.as_ref().map(|w| w.section()).unwrap_or_default();
@@ -3107,7 +3146,7 @@ impl Store {
             event(tx, id, n, "task.started", &text)?;
             let mut spec = json!({"agent":runner.agent,"profile":runner.profile,"model":runner.model,
                 "cwd":own.cwd,"write":own.write,"session":session,"kind":t.kind,
-                "trees":trees,"place":place,"check":check,"commands":g.commands,
+                "trees":trees,"place":place,"check":check,"commands":own.commands,
                 "commit":message(id, &t),"trust":g.trust,"hours":self.hours,
                 "prompt":compose(&own, &t, &rules, &notes, &after, target.as_ref(), &more)});
             if away {
@@ -3163,8 +3202,9 @@ impl Store {
                 ("", Some(r)) => r.model.clone(),
                 (model, _) => clip(model, 120),
             };
-            let sql = "UPDATE tasks SET took=?,model=? WHERE goal=? AND n=?";
-            tx.execute(sql, params![t.took, t.model, id, n])?;
+            let sql = "UPDATE tasks SET took=?,model=?,denied=? WHERE goal=? AND n=?";
+            let denied = json!(end.denied).to_string();
+            tx.execute(sql, params![t.took, t.model, denied, id, n])?;
             let sql = "UPDATE away SET state=iif(?,'kept','over') WHERE run=?";
             tx.execute(sql, params![end.kept, t.run])?;
             remember(tx, id, &t, &work, end.kept)?;
@@ -3645,6 +3685,7 @@ impl Store {
             .ok_or("Unknown goal")?;
         goal["started"] = json!(started(&db, id)?);
         goal["rooted"] = json!(rooted(&db, id)?);
+        goal["inherits"] = json!(inherited(&db, &self::goal(&db, id)?)?);
         waiting(&db, &mut goal, &self.limits(&db)?)?;
         let (tasks, found) = self.tasks(&db, id, view)?;
         let sql = "SELECT at,task,text FROM notes WHERE goal=? ORDER BY rowid DESC LIMIT 200";
@@ -3672,6 +3713,10 @@ impl Store {
         let sql = format!("SELECT t.*,{WAITS} FROM tasks t WHERE goal=? AND n=?");
         let row = db.query_row(&sql, params![id, n], |r| task_json(r, true));
         Ok(json!({"task":row.optional()?.ok_or("Unknown task")?}))
+    }
+    /// Where a goal works.
+    pub fn folder(&self, id: &str) -> Result<String> {
+        Ok(goal(&self.db.lock().unwrap(), id)?.cwd)
     }
     /// Native session id to its goal and task, earlier attempts included.
     pub fn sessions(&self) -> Result<HashMap<String, (String, i64)>> {
@@ -3818,6 +3863,17 @@ fn group(tx: &Transaction, id: &str, n: i64, key: &str) -> Result<Vec<i64>> {
     let mut all = collect(tx, sql, params![id, t.state], task_row)?;
     all.retain(|t| about(t).as_ref() == Some(&this));
     Ok(all.into_iter().map(|t| t.n).collect())
+}
+/// What the vision of a goal allows all of its goals, besides what it allows itself.
+fn inherited(c: &Connection, g: &Goal) -> Result<Vec<String>> {
+    if g.vision.is_empty() {
+        return Ok(vec![]);
+    }
+    let all = goal(c, &g.vision)?.commands;
+    Ok(all
+        .into_iter()
+        .filter(|c| !g.commands.contains(c))
+        .collect())
 }
 /// Whether work of it is in the repository of its folder, here or on another machine.
 fn rooted(c: &Connection, id: &str) -> Result<bool> {
@@ -5957,6 +6013,34 @@ mod tests {
         assert_eq!(v["watch"]["aims"][0]["taste"], true);
         assert_eq!(open(&[("c", "", "", "done")]).1[1], "e0e0e0e0  done /c no");
         assert_eq!(open(&[("v", "vision", "", "paused")]).1.len(), 1);
+    }
+    #[test]
+    fn a_database_of_version_4_only_gets_a_column() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("goals/v4.sql")).unwrap();
+        db.execute_batch(
+            "INSERT INTO goals(id,title,brief,cwd,state,created,runners,max_agents,write,review)
+              VALUES('v','V','','/v','active',1,'[]',3,0,0);
+             INSERT INTO goals(id,vision,title,brief,cwd,state,created,runners,max_agents,write,review,commands)
+              VALUES('g','v','G','b','/g','active',2,'[]',3,1,0,'[\"make\"]');
+             INSERT INTO tasks(goal,n,kind,title,brief,state,created,updated) VALUES('g',1,'work','T','','asking',1,1);",
+        )
+        .unwrap();
+        let s = Store::init(db, "/trees".into(), 10).unwrap();
+        let v = s.detail("g").unwrap();
+        assert_eq!(v["goal"]["commands"], json!(["make"]));
+        assert_eq!(
+            (&v["goal"]["inherits"], &v["tasks"][0]["denied"]),
+            (&json!([]), &json!([]))
+        );
+        let sql =
+            "SELECT (SELECT count(*) FROM goals)||(SELECT user_version FROM pragma_user_version)";
+        let n: String =
+            s.db.lock()
+                .unwrap()
+                .query_row(sql, [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(n, "25");
     }
     #[test]
     fn a_database_from_before_version_1_was_complete_is_left_alone() {

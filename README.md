@@ -57,7 +57,8 @@ press **Merge**.
 
 Agents run in the background. Open a task to read what its agent says, or press **Watch
 in terminal** to follow it in [Rex](https://www.superlogical.com/rex/) (start Tyrant with
-`--rex`). Picked the wrong folder? Click it under the title of the vision or the goal.
+`--rex`). Once it is done, **Continue in Claude Code** copies the command that takes you
+into its conversation. Picked the wrong folder? Click it under the title of the vision or the goal.
 
 ## Say what done means
 
@@ -85,6 +86,8 @@ stays out of your way. What agents suggest waits in its vision instead: it is ne
   that answer can become a standing rule.
 - **As much freedom as you like.** For each goal, agents ask about everything, start
   follow-up work themselves, or decide and list their assumptions for you.
+- **Agents run only what you allow.** Claude Code is refused everything else. You see what
+  it needed, and **Allow and try again** permits it for the goal or its whole vision.
 - **Your plan is safe.** The last 10% of every account's limit is kept for you.
 - **Merging is always yours**, and so is starting what an agent suggests.
 

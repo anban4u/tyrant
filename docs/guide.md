@@ -67,7 +67,9 @@ How a goal runs:
 | Clear your decisions quickly | On Command one card is open at a time. J / K open the next or the last one, 1 to 9 choose, Enter types an answer |
 | Catch up after a break | Read the "Since you were last here" bar on Command |
 | See why a task failed, or what it found | Open the goal and click the task. "Open transcript" shows the whole conversation |
-| Watch an agent at work, or talk to it afterwards | "Watch in terminal" or "Open in terminal" on the task or on its session, with `--rex`. Agents run in the background, so this opens a tab in the Rex session "Tyrant agents": it follows the agent while it works, and goes on with its conversation once it is done. Work that was done in a temporary copy can only be read again |
+| Watch an agent at work | "Watch in terminal" on the task, with `--rex`. Agents run in the background, so this opens a tab in the Rex session "Tyrant agents" that follows it |
+| Continue an agent's conversation yourself | "Continue in Claude Code" or "Continue in Codex" on the task or its session. It copies a command that goes to the right folder and resumes the conversation: paste it into any terminal. Work that was done in a temporary copy goes on in the folder of the goal |
+| Let agents run what they were refused | The question or the failure lists it. Choose what is fine and press "Allow and try again", for the goal or for all goals of its vision. An answer alone changes no permission |
 | Slow down or stop | "Pause" starts no new agents and lets running ones finish. "Cancel task" stops one agent |
 | Change the limit, the agents or their permissions | "Settings" on the goal |
 | Work in another folder | Click the folder under the title of a vision or a goal. What agents suggested for a vision moves along. Once the work of a goal is in a repository it stays there: "Duplicate" it instead |

@@ -45,7 +45,7 @@ const KEEP_DAYS: i64 = 30;
 /// An agent that is silent for fewer minutes is only thinking.
 const QUIET: u64 = 10;
 /// Claude Code then ignores what the project itself wants it to run or allow.
-pub const OWN_SETTINGS: [&str; 3] = ["--setting-sources", "user", "--strict-mcp-config"];
+const OWN_SETTINGS: [&str; 3] = ["--setting-sources", "user", "--strict-mcp-config"];
 /// Plugins that bring a workflow of their own. They would have an agent ask, plan and hand out work,
 /// which Tyrant does. The human's own sessions keep them.
 const PLUGINS: &str = r#"{"enabledPlugins":{"superpowers@claude-plugins-official":false,"superpowers@superpowers-marketplace":false}}"#;
@@ -148,7 +148,9 @@ fn agent(dir: &Path) -> Result<i32> {
             .iter()
             .copied()
             .chain(own.filter_map(Value::as_str))
-            .map(|c| format!("Bash({c}:*)"))
+            .map(crate::permit::rule)
+            // To go on from the work of an earlier attempt, in its own copy. Nothing may follow it.
+            .chain((kind == "work" && write && trees.is_some()).then(|| "Bash(git apply)".into()))
             .collect();
         if !allowed.is_empty() {
             cmd.arg("--allowedTools").args(allowed);
@@ -599,6 +601,9 @@ fn outcome(dir: &Path, code: i32) -> Outcome {
                     Some(s) if v["is_error"] == true => s.trim().into(),
                     _ => String::new(),
                 };
+                let allowed: Vec<String> =
+                    serde_json::from_value(spec["commands"].clone()).unwrap_or_default();
+                end.denied = crate::permit::asks(&v["permission_denials"], &allowed);
                 if v["api_error_status"] == 429 {
                     end.limited = end.limited.or(Some(0))
                 }

@@ -1594,6 +1594,20 @@ const width = Number(process.argv[3]);
     await page.unroute('**/api/overview');
 
     // Half-typed answers survive updates.
+    // What an agent was refused is allowed right there, and it goes on.
+    const refused = card('ask', ids.refused);
+    await refused.locator('.cardTitle').click();
+    assert.match(await refused.locator('.blocked').innerText(), /It was not allowed to run\s+cargo build …[^]*cargo test …[^]*Also for the other goals of “Everything else”/);
+    await refused.locator('.blocked').scrollIntoViewIfNeeded();
+    await shot('refused');
+    await refused.locator('[data-everywhere]').uncheck();
+    await refused.locator('[data-run="cargo fmt"]').uncheck();
+    await refused.locator('[data-do=permit]').click();
+    await gone(refused);
+    await until(async () => (await api('goal', { id: ids.refused })).tasks[0].state === 'done');
+    assert.deepEqual((await api('goal', { id: ids.refused })).goal.commands, ['cargo build', 'cargo check', 'cargo test', 'cargo clippy']);
+    await api('goal-action', { action: 'state', id: ids.refused, state: 'done', request: crypto.randomUUID() });
+    await card('ask', ids.ask).locator('.cardTitle').click();
     await card('ask', ids.ask).locator('.answer input').fill('half an answer');
     await page.evaluate(() => window.eval('loadOverview')());
     assert.equal(await card('ask', ids.ask).locator('.answer input').inputValue(), 'half an answer');
@@ -1851,12 +1865,11 @@ const width = Number(process.argv[3]);
     await page.waitForSelector('#diffText .file :text("app/test_client.py")');
     assert.equal(await page.locator('#diffText .file').count(), 1);
     await page.keyboard.press('Escape');
-    // An agent opens in a terminal, once.
-    const logged = () => fs.readFileSync(root + '/rex-log', 'utf8').trim().split('\n').map(JSON.parse);
-    await row(3).locator('[data-do=terminal]').click();
-    await page.waitForFunction(() => !document.querySelector('[data-busy]'));
-    for (let i = 0; i < 40 && !fs.existsSync(root + '/rex-log'); i++) await page.waitForTimeout(100);
-    assert.ok(logged()[0].includes('Tyrant agents') && logged()[0].includes('follow'), logged()[0].join(' '));
+    // Its conversation goes on in any terminal.
+    await page.evaluate(() => (navigator.clipboard.writeText = async (text) => (window.copied = text)));
+    await row(3).locator('[data-do=resume]').click();
+    await page.waitForFunction(() => window.copied);
+    assert.match(await page.evaluate(() => window.copied), /^cd \S+\/workspace\/client; (env -u CLAUDE_CONFIG_DIR claude --|CLAUDE_CONFIG_DIR=\S+ claude --|codex )resume [0-9a-f-]{36}$/);
     // What agents write is Markdown, and nothing of it is markup.
     assert.equal(
       await page.evaluate(() => window.eval('rich')('## A\n- **b** `<i>`\n- [x](javascript:1)\n\n|a|b|\n|-|-|\n|1|2|')),

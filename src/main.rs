@@ -7,6 +7,7 @@ mod goals;
 mod host;
 mod library;
 mod machine;
+mod permit;
 mod share;
 mod sources;
 mod tree;
