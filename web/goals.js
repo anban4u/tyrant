@@ -358,6 +358,8 @@ const changes = {
   // Everyone who asks the same by now gets the answer from a card.
   answer: (t, answer, remember) =>
     goalAction('answer', { id: t.goal, n: t.n, answer, remember, ...(t.key && { all: true, key: t.key }) }),
+  'give-back': (t) =>
+    goalAction('answer', { id: t.goal, n: t.n, answer: 'The human worked on this for a while. Go on from the files that are there.' }),
   permit: (t, answer, remember, el) => {
     const commands = [...el.querySelectorAll('[data-run]:checked')].map((b) => b.dataset.run);
     if (!commands.length) throw Error('Choose what it may run.');
@@ -481,20 +483,25 @@ const visits = {
   slots: (t) => openMachineDialog(t),
   transcript: (t) => openSession(t.session, 'workers'),
   terminal: (t) => openTerminal(goalId, t.n),
-  resume: (t) => copyResume(t.session),
+  resume: (t) => copyResume(t.n ? { id: t.goal || goalId, n: t.n } : { id: t.session }),
 };
 /** Whether the agent of a task can be shown in Rex. */
 const inTerminal = (t) => settings.rex && canChange() && t.runner?.agent && !t.runner.machine;
-const continueButton = (session) =>
-  session
-    ? actButton('resume', 'Continue in ' + esc(session.split(':')[1]), '', ' title="Copies the command for your terminal"')
+const continueButton = (agent, running) =>
+  canChange() && ['Claude Code', 'Codex'].includes(agent)
+    ? actButton(
+        'resume',
+        'Continue in ' + agent,
+        '',
+        ' title="Copies the command for your terminal' + (running ? '. The agent works on until you run it' : '') + '"',
+      )
     : '';
-/** Two at once in one conversation would not know of each other, so this is for one that rests. */
-async function copyResume(id) {
+/** The command that goes on with a conversation. While an agent works there, the command stops it. */
+async function copyResume(of) {
   try {
-    const { command } = await api('resume', { id });
+    const { command, stops } = await api('resume', of);
     await navigator.clipboard.writeText(command);
-    toast('Copied. Paste it into any terminal: ' + command);
+    toast((stops ? 'Copied. Once you run it in a terminal, the agent stops and you go on: ' : 'Copied. Paste it into any terminal: ') + command);
   } catch (e) {
     toast(e.message);
   }
@@ -666,14 +673,16 @@ const TRIED =
   actButton('continue', 'Continue', 'primary') +
   actButton('instruction', 'Change the instruction') +
   actButton('stop-each', 'Stop');
+/** For a task that the human took over. */
+const YOURS = actButton('accept', 'Use my work', 'primary') + actButton('give-back', 'Give it back to an agent');
 const cards = {
   ask: (i) => ({
-    pill: pill('s0', 'Question'),
+    pill: i.yours ? pill('s1', 'With you') : pill('s0', 'Question'),
     main: i.text,
     fold: memberList(i, 'Asked by ' + i.count + ' tasks'),
     more: i.waiting ? plural(i.waiting, 'task waits', 'tasks wait') + ' on this one' : '',
-    change: optionButtons(i.options) + answerForm(i.title, i.text, i.scope),
-    last: i.count > 1 ? '' : continueButton(i.talk),
+    change: i.yours ? YOURS : optionButtons(i.options) + answerForm(i.title, i.text, i.scope),
+    last: i.count > 1 ? '' : continueButton(i.talk.split(':')[1]),
   }),
   plan: (i) => {
     const titles = i.text.split('; ');
@@ -775,7 +784,7 @@ const cards = {
           change:
             (i.unreviewed ? actButton('accept', 'Accept without review') : '') + actButton('retry', 'Retry'),
           visit: actButton('open-task', 'Open task'),
-          last: continueButton(i.talk) + actButton('cancel', 'Cancel task'),
+          last: continueButton(i.talk.split(':')[1]) + actButton('cancel', 'Cancel task'),
         },
   'finished-many': (i) => ({
     pill: pill('s2', 'Finished'),
@@ -1669,8 +1678,9 @@ function taskBody(t) {
   const acts = !canChange()
     ? ''
     : (['asking', 'failed'].includes(t.state) ? blocked(t, goalId) : '') +
-      (t.state === 'asking' ? optionButtons(t.options) + answerForm(t.title, t.question, board.goal.scope) : '') +
+      (t.yours ? YOURS : t.state === 'asking' ? optionButtons(t.options) + answerForm(t.title, t.question, board.goal.scope) : '') +
       (offers[t.state] || [])
+        .filter((v) => !t.yours || v !== 'accept')
         .map((v) =>
           actButton(
             v,
@@ -1686,7 +1696,8 @@ function taskBody(t) {
   const visit =
     (board.goal.isolate && t.kind === 'work' && changed ? actButton('diff', 'Show changes') : '') +
     (full.session ? actButton('transcript', 'Open transcript') : '') +
-    (t.state === 'running' ? (inTerminal(t) ? actButton('terminal', 'Watch in terminal') : '') : t.runner?.machine ? '' : continueButton(full.session));
+    (t.state === 'running' && inTerminal(t) ? actButton('terminal', 'Watch in terminal') : '') +
+    (t.runner?.machine || !(full.session || t.state === 'running') ? '' : continueButton(t.runner?.agent, t.state === 'running'));
   return (
     '<div class="taskBody">' +
     field('Brief', full.brief) +
@@ -1725,7 +1736,7 @@ function taskMarkup(t) {
     (open
       ? taskBody(t)
       : t.state === 'asking' && t.options.length && canChange()
-        ? '<div class="taskBody"><div class="acts">' + blocked(t, goalId) + optionButtons(t.options) + rememberBox(t.question, board.goal.scope) + (t.runner?.machine ? '' : continueButton(t.session)) + '</div></div>'
+        ? '<div class="taskBody"><div class="acts">' + blocked(t, goalId) + optionButtons(t.options) + rememberBox(t.question, board.goal.scope) + (t.runner?.machine ? '' : continueButton(t.runner?.agent)) + '</div></div>'
         : '') +
     '</li>'
   );
@@ -2059,6 +2070,7 @@ const leads = {
   'task.returned': (e) => '#' + e.task + ' is back in the queue.',
   'task.limited': (e) => '#' + e.task + ' paused at a usage limit.',
   'task.failed': (e) => '#' + e.task + ' gave up.',
+  'task.taken': (e) => 'You took over #' + e.task + ':',
   'task.cancelled': (e) => '#' + e.task + ' cancelled.',
   'task.ignored': (e) => '#' + e.task + ' landed.',
   note: (e) => 'Note from #' + e.task + ':',

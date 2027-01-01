@@ -116,6 +116,7 @@ CREATE TABLE tasks(
  PRIMARY KEY(goal,n),
  -- Every state there is.
  CHECK(state IN ('proposed','todo','running','asking','done') AND phase=''
+  OR state='asking' AND phase='yours'        -- the human took it over, in the copy of its last attempt
   OR state='checking' AND phase IN ('','land','accepted','unreviewed') -- '' is under review, and the others land:
                                             -- as good work, as the human said, or without a review
   OR state='failed' AND phase IN ('','unreviewed') -- only because nobody could review it
@@ -271,4 +272,4 @@ CREATE TABLE managed(
  error TEXT NOT NULL,
  PRIMARY KEY(agent,native));
 
-PRAGMA user_version=5;
+PRAGMA user_version=6;

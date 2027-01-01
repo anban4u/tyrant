@@ -270,6 +270,31 @@ pub fn rescue(runs: &Path, trees: &Trees, run: &str) -> Result<bool> {
     commit(&dir, &spec, trees, false)?;
     Ok(true)
 }
+/// The same for what the human did since in a copy that they took over.
+pub fn keep_up(runs: &Path, trees: &Trees, run: &str) -> Result<()> {
+    let done = runs.join(run).join("commit");
+    let _ = fs::remove_file(&done);
+    rescue(runs, trees, run)?;
+    // There may be more.
+    let _ = fs::remove_file(&done);
+    Ok(())
+}
+/// Stop a run and wait for its end, as someone else goes on with it. Returns its conversation.
+pub fn hand_over(dir: &Path) -> Result<String> {
+    insist(dir, GRACE + Duration::from_secs(5));
+    let begin = Instant::now();
+    while going(dir, 0) {
+        if begin.elapsed() > Duration::from_secs(10) {
+            return Err("The agent does not stop. Try again.".into());
+        }
+        thread::sleep(Duration::from_millis(50))
+    }
+    Ok(session(dir))
+}
+/// The conversation of a run, also while it goes on.
+pub fn session(dir: &Path) -> String {
+    outcome(dir, -1).session
+}
 /// The same before anybody looks at the work.
 fn save(runs: &Path, trees: &Trees, run: &str) -> std::result::Result<(), String> {
     let saved = rescue(runs, trees, run).map(drop);
@@ -922,7 +947,8 @@ fn tidy(store: &Store, runs: &Path, s: &Sweep) -> Result<()> {
         all.any(|t| t.target == n)
     };
     let needed = |t: &Task| {
-        busy(&t.state) && (t.state == "running" || t.lands() || !s.discard || reads(t.n))
+        t.yours() && !s.done
+            || busy(&t.state) && (t.state == "running" || t.lands() || !s.discard || reads(t.n))
     };
     // A cancelled run may not have made its worktree yet.
     let here = |t: &&Task| t.runner.as_ref().is_none_or(|r| r.machine.is_empty());

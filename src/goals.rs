@@ -94,6 +94,8 @@ const LAND: &str = "land";
 const ACCEPTED: &str = "accepted";
 /// It lands without a review, or `failed` because there was none.
 const UNREVIEWED: &str = "unreviewed";
+/// The human took over a task that is `asking` now.
+const YOURS: &str = "yours";
 /// Nothing is left of a task that was `cancelled`.
 const TIDIED: &str = "gone";
 /// A task `t` that may start. A cancelled dependency no longer holds anything up.
@@ -154,7 +156,7 @@ const ROWS: &str = "SELECT v.*,coalesce(hour,0) done_hour,
 const STUCK: &str = "SELECT t.goal,g.title,t.n,t.title,t.state='asking',
  iif(t.state='asking',t.question,t.feedback),t.options,t.attempts,t.updated,t.phase='unreviewed',
  t.made!='' OR t.kept,t.item,t.denied,
- iif(t.session!='' AND coalesce(t.runner->>'machine','')='','Local:'||(t.runner->>'agent')||':'||t.session,'')
+ iif(t.session!='' AND coalesce(t.runner->>'machine','')='','Local:'||(t.runner->>'agent')||':'||t.session,''),t.phase='yours'
  FROM tasks t JOIN goals g ON g.id=t.goal WHERE t.state IN ('asking','failed') AND g.state!='done'
  ORDER BY t.updated,t.goal,t.n";
 /// Which open tasks come after one that asks. The joins are in this order for goals with many of both.
@@ -381,6 +383,10 @@ impl Task {
     /// Its work is good and waits to get on the goal branch.
     pub fn lands(&self) -> bool {
         self.state == "checking" && !self.phase.is_empty()
+    }
+    /// The human works on it, in the copy of its last attempt.
+    pub fn yours(&self) -> bool {
+        self.state == "asking" && self.phase == YOURS
     }
     fn reviewed(&self) -> bool {
         self.state == "checking" && self.phase.is_empty()
@@ -1623,7 +1629,8 @@ fn task_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "options":t.options,"answer":t.answer,"target":t.target,"updated":t.updated,
         "commit":t.commit,"landing":t.lands(),"origin":r.get::<_, String>("origin")?,"run":t.run,
         "unreviewed":t.unreviewed(),"unlanded":!t.made.is_empty() || t.kept,
-        "who":r.get::<_, Option<String>>("called")?,"denied":decode::<Value>(r.get("denied")?)}),
+        "who":r.get::<_, Option<String>>("called")?,"denied":decode::<Value>(r.get("denied")?),
+        "yours":t.yours()}),
     )
 }
 fn collect<T>(
@@ -1683,7 +1690,8 @@ fn cards(c: &Connection, goals: &[Value]) -> Result<(Vec<Value>, usize)> {
                 let mut card = json!({"kind":if asks { "ask" } else { "failed" },"goal":goal,
                     "key":card_key(&goal, asks, &key.2),"goalTitle":r.get::<_, String>(1)?,"task":n,
                     "title":r.get::<_, String>(3)?,"text":text,"options":options,"at":at,
-                    "denied":decode::<Value>(r.get(12)?),"talk":r.get::<_, String>(13)?});
+                    "denied":decode::<Value>(r.get(12)?),"talk":r.get::<_, String>(13)?,
+                    "yours":r.get::<_, bool>(14)?});
                 if !asks {
                     card["attempts"] = json!(r.get::<_, i64>(7)?);
                     card["unreviewed"] = json!(r.get::<_, bool>(9)?)
@@ -2083,8 +2091,8 @@ impl Store {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA trusted_schema=OFF;")?;
         match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
             0 => db.execute_batch(&format!("BEGIN;{SCHEMA}COMMIT;"))?,
-            old @ (1..=4) => upgrade(&db, old)?,
-            5 => (),
+            old @ (1..=5) => upgrade(&db, old)?,
+            6 => (),
             _ => return Err("tyrant.db was written by a newer version of Tyrant".into()),
         }
         Ok(Self {
@@ -2565,6 +2573,9 @@ impl Store {
                 if t.state == "running" {
                     halt(tx, id, &t, &mut out.runs)?
                 }
+                if t.yours() {
+                    sweep(tx, id)?
+                }
                 let mut text = t.title.clone();
                 match action {
                     "answer" => {
@@ -2630,6 +2641,40 @@ impl Store {
             }
             Ok(out)
         })
+    }
+    /// The human goes on with a task that an agent works on. Its run has to be stopped. None if no
+    /// agent does.
+    pub fn take(&self, id: &str, n: i64) -> Result<Option<String>> {
+        self.write(|tx| {
+            let t = task(tx, id, n)?;
+            if t.state != "running" {
+                return Ok(None);
+            }
+            if t.runner.as_ref().is_some_and(|r| !r.machine.is_empty()) {
+                return Err("This task runs on another machine.".into());
+            }
+            enter(tx, id, n, "asking", YOURS)?;
+            let sql = "UPDATE tasks SET question=?,options='[]',denied='[]' WHERE goal=? AND n=?";
+            tx.execute(
+                sql,
+                params![format!("You took over #{n}: {}", t.title), id, n],
+            )?;
+            event(tx, id, n, "task.taken", &t.title)?;
+            let mut runs = vec![];
+            halt(tx, id, &t, &mut runs)?;
+            Ok(runs.pop())
+        })
+    }
+    /// The conversation of a task, which some agents name only as they go.
+    pub fn talks(&self, id: &str, n: i64, run: &str, session: &str) -> Result<()> {
+        let sql = "UPDATE tasks SET session=? WHERE goal=? AND n=? AND run=?";
+        self.write(|tx| Ok(tx.execute(sql, params![session, id, n, run]).map(drop)?))
+    }
+    /// Where the human works on a task they took over, if that is a copy.
+    pub fn copy(&self, id: &str, n: i64) -> Result<Option<(String, Trees)>> {
+        let db = self.db.lock().unwrap();
+        let (g, t) = (goal(&db, id)?, task(&db, id, n)?);
+        Ok((t.yours() && t.apart && g.isolate).then(|| (t.run, self.trees(id, &g))))
     }
     /// From now on agents of this goal may run these commands, or those of its whole vision.
     pub fn permit(&self, id: &str, commands: &[String], vision: bool) -> Result<()> {
@@ -6043,7 +6088,7 @@ mod tests {
                 .unwrap()
                 .query_row(sql, [], |r| r.get(0))
                 .unwrap();
-        assert_eq!(n, "25");
+        assert_eq!(n, "26");
     }
     #[test]
     fn a_database_from_before_version_1_was_complete_is_left_alone() {

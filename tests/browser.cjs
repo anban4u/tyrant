@@ -1768,6 +1768,27 @@ const width = Number(process.argv[3]);
       await body.waitFor({ state: 'hidden' });
     }
 
+    // The human goes on with what an agent is doing, and hands it back.
+    await row(4).locator('.taskHead').click();
+    await row(4).locator('[data-do=terminal]:text("Watch in terminal")').waitFor();
+    await page.evaluate(() => (navigator.clipboard.writeText = async (text) => (window.copied = text)));
+    await page.evaluate(() => (window.copied = ''));
+    await row(4).locator('[data-do=resume]').click();
+    await page.waitForFunction(() => window.copied);
+    assert.match(await page.evaluate(() => window.copied), new RegExp('^cd \\S+; \\S+ goal take ' + show + ' 4; .*resume [0-9a-f-]{36}$'));
+    await page.waitForSelector('#toast:text("the agent stops and you go on")');
+    assert.equal((await api('goal', { id: show })).tasks.find((t) => t.n === 4).state, 'running');
+    await api('goal-action', { action: 'take', id: show, n: 4, request: crypto.randomUUID() });
+    await page.evaluate(() => window.eval('reload')());
+    await row(4).locator('[data-do=accept]:text("Use my work")').waitFor();
+    assert.equal(await row(4).locator('[data-do=accept]').count(), 1);
+    assert.equal(await row(4).locator('.answer, .option').count(), 0);
+    await row(4).scrollIntoViewIfNeeded();
+    await targets('#goalView');
+    await shot('yours');
+    await row(4).locator('[data-do=give-back]').click();
+    await until(async () => (await api('goal', { id: show })).tasks.find((t) => t.n === 4).state === 'running');
+
     // A new goal with its own tasks, then its settings and one more task.
     await click('#newGoal');
     assert.ok(await page.isChecked('#goalReview'));

@@ -879,6 +879,50 @@ def workers(root,data):
         assert (v['title'],v['write'],v['maxAgents'],v['brief'],len(v['runners']))==('Renamed',True,1,'Test goal',2)
         assert {t['runner']['agent'] for t in tasks(g)[1:]}=={'Codex','Claude Code'}
 
+def taken(root,data):
+    """The human goes on with what an agent is doing, and it lands like any other work."""
+    top=repository(root,'bench',**{'app/a.txt':'a'})
+    with served(root,'--max-agents','64'):
+        for runner in (CLAUDE,CODEX):
+            g=isolated('bench','Take '+runner['agent'],'[fake:sleep:900]','[fake:sleep:900]','[fake:write:later.txt:x]',runners=[runner])
+            until(lambda:all((data/'runs'/f'{g}-{n}-1'/'pid').exists() for n in (1,2)))
+            tree=lambda n,i=1:data.resolve()/'trees'/f'{g}-{n}-{i}'
+            (tree(1)/'agent.txt').write_text('by the agent')
+            if runner is CODEX:until(lambda:(data/'runs'/f'{g}-1-1'/'out.jsonl').read_text().strip())
+            line=api('resume',id=g,n=1)['command']
+            cd,stop,resume=line.split('; ')
+            assert cd==f'cd {tree(1)}' and stop==f'{BIN} goal take {g} 1',line
+            assert re.fullmatch('codex resume [0-9a-f-]{36}' if runner is CODEX else 'env -u CLAUDE_CONFIG_DIR claude --resume [0-9a-f-]{36}',resume),resume
+            # Nothing happens before the human runs it. Then the agent ends, and nobody else starts.
+            assert states(g)[0]=='running'
+            pid=int((data/'runs'/f'{g}-1-1'/'pid').read_text())
+            assert 'stopped' in command(root,'take',g,'1','--yes') and not alive(pid)
+            assert states(g)[0]=='asking' and tasks(g)[0]['yours'] and not tasks(g)[1]['yours']
+            assert resume.split()[-1]==tasks(g)[0]['session'].split(':')[-1]
+            card,=[i for i in inbox(g) if i.get('yours')]
+            assert card['text']==f'You took over #1: Take {runner["agent"]} 1' and card['count']==1
+            # Once more goes on in the same place, and its files stay there.
+            assert 'No agent works on #1' in command(root,'take',g,'1','--yes')
+            assert api('resume',id=g,n=1)['command']==cd+'; '+resume
+            time.sleep(1)
+            assert (tree(1)/'agent.txt').exists()
+            (tree(1)/'human.txt').write_text('by the human')
+            assert 'human.txt' in api('goal-diff',id=g,n=1)['diff']
+            (tree(1)/'more.txt').write_text('and more')
+            goal(action='accept',id=g,n=1)
+            until(lambda:states(g)[0]=='done')
+            assert {'agent.txt','human.txt','more.txt'}<=set(git(top,'ls-tree','--name-only','tyrant/'+g).split())
+            until(lambda:not tree(1).exists())
+            # Or an agent goes on from there.
+            command(root,'take',g,'2','--yes')
+            (tree(2)/'half.txt').write_text('half')
+            goal(action='answer',id=g,n=2,answer='Go on')
+            until(lambda:(data/'runs'/f'{g}-2-2'/'pid').exists())
+            assert 'half.txt' in git(top,'ls-tree','--name-only',f'tyrant/{g}-2-1')
+            assert f'git diff --binary tyrant/{g}...tyrant/{g}-2-1 | git apply' in json.loads((data/'runs'/f'{g}-2-2'/'spec.json').read_text())['prompt']
+            goal(action='cancel',id=g,n=2,discard=True)
+            until(lambda:not any(b.startswith(f'tyrant/{g}-') for b in branches(top)))
+            assert [t['state'] for t in tasks(g)]==['done','cancelled','done']
 def permitted(root,data):
     """What an agent was refused can be allowed, for its goal or for all goals of the vision."""
     with served(root,'--max-agents','64'):
@@ -2590,7 +2634,7 @@ def leave(*_):
     sys.exit(1)
 
 # The longest first, so that none of them is left to run alone at the end.
-PARTS=dict(cli=cli,library=library,better=better,kept=kept,aimed=aimed,share=share,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,again=again,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
+PARTS=dict(taken=taken,cli=cli,library=library,better=better,kept=kept,aimed=aimed,share=share,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,again=again,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
 def main():
     args=sys.argv[1:]
     if args[:1]==['demo']:return demo(int((args[1:] or [4318])[0]))

@@ -55,18 +55,16 @@ fn title(task: &Value) -> String {
 /// What a human can paste into a terminal to go on with a conversation, whichever shell is there.
 /// An agent finds it in any folder, but only with the profile that it was held in. `cwds` are the
 /// folders to go to, the best first.
-pub fn command(agent: &str, profile: &str, session: &str, cwds: &[&str]) -> Option<String> {
+pub fn command(
+    agent: &str,
+    profile: &str,
+    session: &str,
+    cwds: &[&str],
+    first: Option<&str>,
+) -> Option<String> {
     if !crate::agents::safe_id(session) {
         return None;
     }
-    let quote = |s: &str| {
-        let plain = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
-        if s.chars().all(plain) {
-            s.to_owned()
-        } else {
-            format!("'{}'", s.replace('\'', "'\\''"))
-        }
-    };
     let resume = match agent {
         "Codex" => format!("codex resume {session}"),
         "Claude Code" if profile.is_empty() => {
@@ -80,7 +78,22 @@ pub fn command(agent: &str, profile: &str, session: &str, cwds: &[&str]) -> Opti
     };
     let cwd = cwds.iter().find(|c| Path::new(c).is_dir());
     let cd = cwd.map_or(String::new(), |c| format!("cd {}; ", quote(c)));
-    Some(cd + &resume)
+    let first = first.map_or(String::new(), |c| format!("{c}; "));
+    Some(cd + &first + &resume)
+}
+/// What stops the agent of a task for the human. `data` is the data folder, unless it is the usual.
+pub fn take(id: &str, n: i64, data: Option<&str>) -> String {
+    let mine = std::env::current_exe().map_or("tyrant".into(), |p| text(&p));
+    let data = data.map_or(String::new(), |d| format!(" --data-dir {}", quote(d)));
+    format!("{}{data} goal take {id} {n}", quote(&mine))
+}
+fn quote(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
+    if s.chars().all(plain) {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 /// Print a run until it is over.
@@ -253,7 +266,7 @@ mod tests {
     #[test]
     fn a_conversation_goes_on_in_any_terminal() {
         let id = "0a1b2c3d-0000-4000-8000-000000000001";
-        let of = |agent, profile, cwds: &[&str]| command(agent, profile, id, cwds).unwrap();
+        let of = |agent, profile, cwds: &[&str]| command(agent, profile, id, cwds, None).unwrap();
         // In the first folder that is still there.
         assert_eq!(
             of("Claude Code", "/a b/c", &["/no/such/folder", "/"]),
@@ -264,7 +277,17 @@ mod tests {
             format!("cd /; env -u CLAUDE_CONFIG_DIR claude --resume {id}")
         );
         assert_eq!(of("Codex", "", &[]), format!("codex resume {id}"));
-        assert_eq!(command("Codex", "", &format!("{id}; rm x"), &[]), None);
-        assert_eq!(command("Other", "", id, &[]), None);
+        assert_eq!(
+            command("Codex", "", &format!("{id}; rm x"), &[], None),
+            None
+        );
+        assert_eq!(command("Other", "", id, &[], None), None);
+        // One that is at work is stopped first.
+        let stop = take("g1", 2, Some("/a b"));
+        assert!(stop.ends_with(" --data-dir '/a b' goal take g1 2"));
+        assert_eq!(
+            command("Codex", "", id, &["/"], Some("stop")).unwrap(),
+            format!("cd /; stop; codex resume {id}")
+        );
     }
 }

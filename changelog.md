@@ -4,6 +4,9 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 15:09 "Continue in …" also works while an agent is at work: the copied command stops it
+  (`tyrant goal take ID N`) and goes on in its copy of the files. Then "Use my work" or
+  "Give it back to an agent". Database version 6.
 - 15:00 "Continue in Claude Code" and "Continue in Codex" are also on the cards in "Needs you".
 - 14:54 A goal can move to another folder as long as no agent left any work, also if tasks
   failed in the old one.

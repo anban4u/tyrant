@@ -55,6 +55,7 @@ Only you, not agents. Without a terminal they need --yes:
                                    Aim N is not met yet. Agents get to work on what you say is missing
   tyrant goal folder ID DIR        Work in another folder, until its work is in a repository. What agents
                                    suggested for a vision moves along with it
+  tyrant goal take ID N            Stop the agent of task N and go on with it yourself
   tyrant goal label ID [TEXT...]   Replace its labels
   tyrant goal move ID VISION       Make it lead to another vision
   tyrant goal merge ID             Merge the work into your branch. --yes skips the question
@@ -303,7 +304,7 @@ const NEW: [&str; 20] = [
     "brief", "cwd", "task", "check", "allow", "agents", "with", "mode", "limit", "each", "items",
     "files", "as", "aim", "test", "taste", "every", "repeat", "vision", "label",
 ];
-const KINDS: [Kind; 29] = [
+const KINDS: [Kind; 30] = [
     Kind {
         values: &NEW,
         flags: &[
@@ -379,6 +380,7 @@ const KINDS: [Kind; 29] = [
         ..kind("confirm", "ID [--missing [N:]TEXT]", 1, 1)
     },
     kind("folder", "ID DIR", 2, 2),
+    kind("take", "ID N", 2, 2),
     kind("label", "ID [TEXT...]", 1, 9),
     kind("move", "ID VISION", 2, 2),
     Kind {
@@ -394,9 +396,9 @@ const KINDS: [Kind; 29] = [
     kind("help", "", 0, 0),
 ];
 /// What an agent must leave to the human, like a change of the rules.
-const HUMAN_ONLY: [&str; 17] = [
+const HUMAN_ONLY: [&str; 18] = [
     "answer", "approve", "retry", "cancel", "pause", "resume", "done", "merge", "share", "unshare",
-    "shares", "vision", "aims", "confirm", "label", "move", "folder",
+    "shares", "vision", "aims", "confirm", "label", "move", "folder", "take",
 ];
 /// What agents set for the commands they run. Not what sets them up, which the human may export, and
 /// not what an editor sets for every terminal in it, like CLAUDE_CODE_SSE_PORT.
@@ -1996,6 +1998,19 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
         "label" => {
             let v = act("update", json!({"labels":a.words[1..]}))?;
             (v, "Saved.".into())
+        }
+        "take" => {
+            let n = a.n(1)?;
+            let v = act("take", json!({"n":n}))?;
+            let text = if v["stopped"] == true {
+                format!(
+                    "The agent of #{n} stopped. Tell Tyrant when you are done: {}",
+                    url(id)
+                )
+            } else {
+                format!("No agent works on #{n}.")
+            };
+            (v, text)
         }
         "folder" => {
             let dir = &a.words[1];

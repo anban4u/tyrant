@@ -478,33 +478,13 @@ impl App {
             }
             // What goes on with a conversation in a terminal of the human's choice.
             "/api/resume" => {
-                let s = self.lib.read().unwrap().sessions.get(id).cloned();
-                let s = s
-                    .filter(|s| s.machine == "Local")
-                    .ok_or("This session is not on this computer.")?;
-                let of = self.goals.sessions().map_err(|e| e.to_string())?;
-                let goal = of.get(&s.native);
-                if let Some((goal, n)) = goal
-                    && let Ok(v) = self.goals.task(goal, *n)
-                    && v["task"]["state"] == "running"
-                    && v["task"]["session"] == *id
-                {
-                    return Err(
-                        "Its agent is still at work. Two at once would not know of each other."
-                            .into(),
-                    );
-                }
-                let home = goal.and_then(|(goal, _)| self.goals.folder(goal).ok());
-                let home = home.unwrap_or_default();
-                // Folders of tasks are temporary.
-                let own = std::path::Path::new(&s.cwd).starts_with(self.data_dir.join("trees"));
-                let cwds = if own {
-                    [&home, s.cwd.as_str()]
-                } else {
-                    [s.cwd.as_str(), &home]
+                let command = match b["n"].as_i64() {
+                    Some(n) => self.resume_task(id, n)?,
+                    None => self.resume(id)?,
                 };
-                let found = crate::follow::command(&s.agent, &s.profile, &s.native, &cwds);
-                Ok(json!({"command":found.ok_or("This agent cannot continue a session.")?}))
+                // It is seen from the command whether an agent has to stop first.
+                let stops = command.contains(" goal take ");
+                Ok(json!({"command":command,"stops":stops}))
             }
             "/api/action" if !self.read_only => self.action(&b),
             "/api/overview" => self.overview(b["since"].as_i64()),
@@ -574,6 +554,9 @@ impl App {
                     Value::Null => None,
                     v => Some(v.as_i64().ok_or("Unknown task")?),
                 };
+                if let Some(n) = n.filter(|_| !self.read_only) {
+                    self.keep_up(id, n)?
+                }
                 let d = self.goals.diff(id, n, 400_000).map_err(|e| e.to_string())?;
                 Ok(json!({"stat":d.stat,"diff":d.text,"clipped":d.clipped}))
             }
@@ -638,6 +621,89 @@ impl App {
     /// The folder where an answer in this goal holds if it is remembered.
     fn around(&self, id: &str) -> String {
         self.goals.scope(id, &self.root).unwrap_or_default()
+    }
+    /// What goes on with a session.
+    fn resume(&self, id: &str) -> Result<String, String> {
+        let s = self.lib.read().unwrap().sessions.get(id).cloned();
+        let s = s
+            .filter(|s| s.machine == "Local")
+            .ok_or("This session is not on this computer.")?;
+        let of = self.goals.sessions().map_err(|e| e.to_string())?;
+        let mut home = String::new();
+        if let Some((goal, n)) = of.get(&s.native) {
+            // Earlier attempts are over.
+            let v = self.goals.task(goal, *n).map_err(|e| e.to_string())?;
+            if v["task"]["session"] == *id {
+                return self.resume_task(goal, *n);
+            }
+            home = self.goals.folder(goal).unwrap_or_default()
+        }
+        // Folders of tasks are temporary.
+        let own = std::path::Path::new(&s.cwd).starts_with(self.data_dir.join("trees"));
+        let cwds = match own {
+            true => [home.as_str(), &s.cwd],
+            false => [s.cwd.as_str(), &home],
+        };
+        self.command(&s.agent, &s.profile, &s.native, &cwds, None)
+    }
+    /// The same for the agent of a task. One that is at work is stopped first.
+    fn resume_task(&self, id: &str, n: i64) -> Result<String, String> {
+        let v = self.goals.task(id, n).map_err(|e| e.to_string())?;
+        let (t, runner) = (&v["task"], &v["task"]["runner"]);
+        if !string(runner, "machine").is_empty() {
+            return Err("This task ran on another machine.".into());
+        }
+        let dir = self.data_dir.join("runs").join(string(t, "run"));
+        let running = t["state"] == "running";
+        let known = string(t, "session")
+            .rsplit(':')
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        let session = match known.is_empty() && running {
+            true => crate::worker::session(&dir),
+            false => known,
+        };
+        if session.is_empty() {
+            return Err(
+                "The agent has not named its conversation yet. Try again in a moment.".into(),
+            );
+        }
+        let spec = std::fs::read(dir.join("spec.json")).unwrap_or_default();
+        let spec: Value = serde_json::from_slice(&spec).unwrap_or_default();
+        let home = self.goals.folder(id).map_err(|e| e.to_string())?;
+        let stays = running || t["yours"] == true;
+        let copy = string(&spec, "cwd");
+        let cwds = if stays { [copy, &home] } else { [&home, copy] };
+        let (agent, profile) = (string(runner, "agent"), string(runner, "profile"));
+        self.command(agent, profile, &session, &cwds, running.then_some((id, n)))
+    }
+    fn command(
+        &self,
+        agent: &str,
+        profile: &str,
+        session: &str,
+        cwds: &[&str],
+        take: Option<(&str, i64)>,
+    ) -> Result<String, String> {
+        let take = take.map(|(id, n)| {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let usual = home.is_some_and(|h| {
+                h.join(".tyrant").canonicalize().ok() == self.data_dir.canonicalize().ok()
+            });
+            let data = (!usual).then(|| self.data_dir.to_string_lossy().into_owned());
+            crate::follow::take(id, n, data.as_deref())
+        });
+        crate::follow::command(agent, profile, session, cwds, take.as_deref())
+            .ok_or_else(|| "This agent cannot continue a session.".into())
+    }
+    /// Save what the human did in the copy of a task that they took over.
+    fn keep_up(&self, id: &str, n: i64) -> Result<(), String> {
+        let copy = self.goals.copy(id, n).map_err(|e| e.to_string())?;
+        copy.map_or(Ok(()), |(run, trees)| {
+            let runs = self.data_dir.join("runs");
+            crate::worker::keep_up(&runs, &trees, &run).map_err(|e| e.to_string())
+        })
     }
     /// A task that ran elsewhere has a transcript here only if a `--peer` provides it.
     fn transcript(&self, task: &mut Value) {
@@ -937,7 +1003,26 @@ impl App {
                 }
                 _ => return Err("Unknown goal state".into()),
             },
+            // The human goes on with it. An agent at work is stopped first.
+            "take" => {
+                let n = number()?;
+                let Some(run) = store.take(id, n).map_err(|e| e.to_string())? else {
+                    return Ok(json!({"id":id,"stopped":false}));
+                };
+                let dir = self.data_dir.join("runs").join(&run);
+                let session = crate::worker::hand_over(&dir).map_err(|e| e.to_string())?;
+                store
+                    .talks(id, n, &run, &session)
+                    .map_err(|e| e.to_string())?;
+                self.keep_up(id, n)?;
+                return Ok(json!({"id":id,"stopped":true}));
+            }
             "answer" | "retry" | "cancel" | "accept" => {
+                if matches!(action, "answer" | "accept")
+                    && let Some(n) = b["n"].as_i64()
+                {
+                    self.keep_up(id, n)?
+                }
                 let error = "Enter an answer of 1–8,000 characters";
                 let answer = match action {
                     "answer" => text(&b["answer"], 1, 8000, error)?,

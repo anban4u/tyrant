@@ -108,7 +108,9 @@ function tone(s) {
   return ['Offline', 'Failed', 'Disconnected', 'Interrupted'].includes(s.state) ? 's4' : 's3';
 }
 /** Whether its conversation can go on in a terminal. One that is open somewhere goes on there. */
-const resumable = (s) => s.host === 'Local' && ['Claude Code', 'Codex'].includes(s.agent) && !s.parent && !['Running', 'Starting', 'Needs you', 'Idle', 'Open', 'Open elsewhere'].includes(s.state);
+const resumable = (s) => s.host === 'Local' && ['Claude Code', 'Codex'].includes(s.agent) &&
+  !s.parent &&
+  ((s.goal && s.state === 'Running') || !['Running', 'Starting', 'Needs you', 'Idle', 'Open', 'Open elsewhere'].includes(s.state));
 /** Whether a state says something about now. What is over is only history. */
 const telling = (s) => s.state && tone(s) !== 's3';
 const DOTS =
@@ -922,7 +924,7 @@ $('detail').onclick = async (e) => {
       openEditor();
     }
     if (b.id === 'forget') await control(current, 'forget');
-    if (b.id === 'resume') await copyResume(current.id);
+    if (b.id === 'resume') await copyResume({ id: current.id });
     if (b.id === 'pin') await organize(current, { ...current.org, pinned: !current.pinned });
     if (b.id === 'earlier') loadThread(false, true);
     if (b.id === 'back') document.body.classList.remove('detail');
