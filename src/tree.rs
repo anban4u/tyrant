@@ -673,6 +673,30 @@ impl Trees {
         let branches = branches.lines().map(str::to_owned).filter(ours).collect();
         Ok((trees, branches))
     }
+    /// Remove all copies and branches of the goal, unless one holds anything that is new.
+    pub fn leave(&self) -> Result<()> {
+        let (trees, branches) = self.list()?;
+        for name in &trees {
+            let all = ["status", "--porcelain", "--untracked-files=all"];
+            let text = git(&self.root(name), &all)?;
+            if self.kept(name) || !text.trim().is_empty() {
+                return Err(crate::goals::ROOTED.into());
+            }
+        }
+        for name in &branches {
+            let new = |tip: String| !is_ancestor(&self.repo, &tip, &self.base);
+            if self.tip(name).is_some_and(new) {
+                return Err(crate::goals::ROOTED.into());
+            }
+        }
+        for name in &trees {
+            self.drop_tree(name)?
+        }
+        for name in &branches {
+            self.drop_branch(name)?
+        }
+        Ok(())
+    }
     pub fn drop_tree(&self, name: &str) -> Result<()> {
         self.check(name)?;
         let root = self.root(name);

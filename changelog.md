@@ -4,6 +4,8 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 14:54 A goal can move to another folder as long as no agent left any work, also if tasks
+  failed in the old one.
 - 14:47 "Continue in Claude Code" or "Continue in Codex" on tasks and sessions copies the command
   that resumes the conversation in the right folder and profile, for any terminal. It
   replaces "Open in terminal"; "Watch in terminal" follows an agent while it works.

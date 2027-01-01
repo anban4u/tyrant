@@ -83,7 +83,7 @@ const SUGGESTION: &str = "An agent suggested this goal and the human started it:
 const ABSENCE: i64 = 10 * 60_000;
 const NO_VERDICT: &str = "The reviewer gave no verdict.";
 const NO_REVIEW: &str = "No reviewer could check this work:";
-const ROOTED: &str = "The work of this goal is in the repository of its folder. Duplicate the goal to work in another one.";
+pub const ROOTED: &str = "The work of this goal is in the repository of its folder. Duplicate the goal to work in another one.";
 const BUSY: &str = "Agents are at work in this folder. Change it once they are done.";
 const STARTED: &str = "Agents already work on this goal. Start a new goal to change this.";
 /// Every table, with what each column is for.
@@ -2218,11 +2218,10 @@ impl Store {
         self.write(|tx| {
             if let Some(cwd) = moves {
                 resettle(tx, id, cwd, new.as_ref())?;
-                // Planning made a copy of the old repository, with nothing in it that is new. The
-                // next worker makes one of the new repository, and waits for the lock.
+                // The copies of the old repository go, as nothing in them is new. The next worker
+                // makes one of the new repository, and waits for the lock.
                 if let Some(left) = &left {
-                    left.drop_tree(id)?;
-                    left.drop_branch(id)?
+                    left.leave()?
                 }
             }
             let old = goal(tx, id)?;
@@ -3875,9 +3874,11 @@ fn inherited(c: &Connection, g: &Goal) -> Result<Vec<String>> {
         .filter(|c| !g.commands.contains(c))
         .collect())
 }
-/// Whether work of it is in the repository of its folder, here or on another machine.
+/// Whether work of it is in the repository of its folder, here or on another machine. A copy in
+/// which agents left nothing is none.
 fn rooted(c: &Connection, id: &str) -> Result<bool> {
-    let sql = "SELECT EXISTS(SELECT 1 FROM tasks WHERE goal=?1 AND apart)
+    let sql = "SELECT EXISTS(SELECT 1 FROM goals WHERE id=?1 AND tip!='')
+        OR EXISTS(SELECT 1 FROM tasks WHERE goal=?1 AND (made!='' OR kept OR state='checking' AND apart))
         OR EXISTS(SELECT 1 FROM homes WHERE goal=?1)";
     Ok(c.query_row(sql, [id], |r| r.get(0))?)
 }
@@ -3899,6 +3900,7 @@ fn resettle(tx: &Transaction, id: &str, cwd: &str, place: Option<&tree::Place>) 
         isolate=(write AND ?4!='' AND (isolate OR base_commit=''))
         WHERE id=?1 OR vision=?1 AND state='suggested' AND cwd=?6";
     tx.execute(sql, params![id, cwd, p.branch, p.commit, p.folder, old.cwd])?;
+    tx.execute("UPDATE tasks SET apart=0 WHERE goal=?", [id])?;
     // What was tested is somewhere else.
     watch::again(tx, id, 0, true)?;
     event(tx, id, 0, "goal.moved", &format!("Works in {cwd} now"))
@@ -6471,9 +6473,30 @@ mod tests {
         assert_eq!(s.detail(&idea).unwrap()["goal"]["rooted"], false);
         let n = begin(&s, &idea).n;
         end(&s, &idea, n, json!({"status":"done"}));
-        let sql = "UPDATE tasks SET state='todo',phase='',apart=1 WHERE goal=? AND n=?";
-        s.write(|tx| Ok(tx.execute(sql, params![idea, n])?))
-            .unwrap();
+        // A copy in which an agent left nothing goes along. One with work does not.
+        let set = |sql: &str| {
+            s.write(|tx| Ok(tx.execute(sql, params![idea, n])?))
+                .unwrap()
+        };
+        set("UPDATE tasks SET state='failed',phase='',apart=1 WHERE goal=? AND n=?");
+        let run = format!("{idea}-{n}-1");
+        let old = s.trees(&idea, &goal(&s.db.lock().unwrap(), &idea).unwrap());
+        old.prepare().unwrap();
+        old.add(&run).unwrap();
+        assert_eq!(s.detail(&idea).unwrap()["goal"]["rooted"], false);
+        to(&idea, &plain).unwrap();
+        assert!(!old.root(&run).exists() && old.tip(&run).is_none() && old.tip(&idea).is_none());
+        to(&idea, &repo).unwrap();
+        // Git knows of work even if Tyrant does not.
+        old.prepare().unwrap();
+        old.add(&run).unwrap();
+        fs::write(old.work(&run).join("new.txt"), "x").unwrap();
+        let set_up = |sql: &str| s.write(|tx| Ok(tx.execute(sql, [&idea])?)).unwrap();
+        set_up("UPDATE goals SET isolate=1 WHERE id=?");
+        assert_eq!(to(&idea, &plain).unwrap_err().to_string(), ROOTED);
+        assert!(old.work(&run).join("new.txt").exists());
+        assert_eq!(at(&idea), here(true));
+        set("UPDATE tasks SET made='abc' WHERE goal=? AND n=?");
         assert_eq!(to(&idea, &plain).unwrap_err().to_string(), ROOTED);
         assert_eq!(s.detail(&idea).unwrap()["goal"]["rooted"], true);
         // The same folder is no move.
