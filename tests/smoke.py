@@ -144,7 +144,13 @@ if tool=='ssh':
  print('tyrant-snapshot-1')
  print(json.dumps([dict(native='11111111-1111-4111-8111-111111111111',agent='Codex',title='Remote history',updated='2025-01-01'),[dict(role='user',text='remote message',at='')]]))
 elif tool=='rex':
- if 'ls' in args and 'block' not in args:send(sessions=[dict(session_id='session:111111111111',label='Work')])
+ log=Path.home()/'rex-log'
+ if 'new' in args or 'run' in args:
+  with log.open('a') as f:f.write(json.dumps(args)+'\n')
+  send(session_id='session:333333333333',initial_windows=[dict(block_ids=['block:444444444444'])],block_ids=['block:444444444444'])
+ elif 'focus' in args or 'session.select' in args:pass
+ elif 'block' in args and 'session:333333333333' in args:send(blocks=[dict(block_id='block:444444444444')])
+ elif 'ls' in args and 'block' not in args:send(sessions=[dict(session_id='session:111111111111',label='Work')])
  elif 'ls' in args:send(blocks=[dict(block_id='block:222222222222')])
  elif 'process' in args:send(foreground=dict(pid=22,name='codex',cwd='/project'))
  elif 'program_status' in args:send(records=[dict(app='codex',state='working',owner=dict(name='codex',pid=22))])
@@ -1567,6 +1573,8 @@ def aimed(root,data):
         assert (m['labels'],m['vision'])==(['later'],other)
         # Every goal leads to a vision, and with more than one nothing is guessed.
         assert 'ID VISION' in tyrant('move',mine,'--yes',code=1)
+        assert tyrant('folder',other,'shop/app','--yes')=='Saved.' and api('goal',id=other)['goal']['cwd'].endswith('/shop/app')
+        assert 'within the configured workspace' in tyrant('folder',other,str(root),'--yes',code=1)
         assert goal(400,action='update',id=mine,vision='')['error']=='Choose the vision that this goal leads to'
         lost=tyrant('new','Lost','--cwd','shop',code=1)
         assert '--vision ID' in lost and v in lost and other in lost,lost
@@ -2042,7 +2050,7 @@ def share(root,data):
         goal(action='add-task',id=g,title='Later',brief='',rule='secret-rule')
         until(lambda:len(tasks(g))>=9 and states(g).count('failed')==2 and all(s in ('done','failed') for s in states(g)))
         own=f'/api/goal/{g}'
-        rest=['/','/share.js','/share.css','/logo.svg','/api/goals',f'/g/{g}',own,own+'/task/1',own+'/diff']
+        rest=['/','/text.js','/share.js','/share.css','/logo.svg','/api/goals',f'/g/{g}',own,own+'/task/1',own+'/diff']
         say=lambda **data:goal(id=g,login=' Alice@Example.com',**data)
         assert get('/api/goals')[2]==json.dumps(dict(goals=[],you=alice),separators=(',',':')) and get(own)[0]==404
         say(action='share')
@@ -2056,7 +2064,7 @@ def share(root,data):
         for who in (alice,alice.upper(),f' {alice} '):assert get(own,who)[0]==200
         status,headers,nothing=get('/api/goal/00000000')
         assert status==404
-        for path in rest[5:]:assert get(path,bob)[::2]==(404,nothing) and get(path.replace(g,other))[::2]==(404,nothing),path
+        for path in rest[6:]:assert get(path,bob)[::2]==(404,nothing) and get(path.replace(g,other))[::2]==(404,nothing),path
         for path in rest[:-1]:
             status,headers,_=get(path)
             assert status==200,path
@@ -2090,7 +2098,7 @@ def share(root,data):
             # The fake agent repeats the answer in its result of task 2, and a marker in its brief asks the question.
             texts=[get(p)[2] for p in rest]+[get(f'{own}/task/{t["n"]}')[2] for t in v['tasks'] if t['n']!=2]
             for word in ('secret','vault',str(root),str(root.resolve()),'fake-','Codex','Claude','Add a test','reviewer','supported','workspace','second',other,bob):
-                for text in (t for i,t in enumerate(texts) if i not in (1,2)):assert word not in text,(word,text[:2000])
+                for text in (t for i,t in enumerate(texts) if i not in (1,2,3)):assert word not in text,(word,text[:2000])
             return v
         v=seen()
         assert 'notes' not in v and not v['changes'] and get(own+'/diff')[0]==404
@@ -2114,7 +2122,7 @@ def share(root,data):
         goal(action='state',id=g,state='done',discard=True)
         assert json.loads(get(own)[2])['goal']['state']=='done'
         say(action='unshare')
-        for path in rest[5:]:assert get(path)[::2]==(404,nothing)
+        for path in rest[6:]:assert get(path)[::2]==(404,nothing)
         assert get(own,bob)[0]==200 and 'not shared' in say(action='unshare',expected=400)['error']
         assert 'email address' in goal(400,action='share',id=g,login='alice')['error']
         s=create('Suggested','x',suggested=True)

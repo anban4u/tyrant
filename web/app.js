@@ -1,12 +1,5 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
-const esc = (s) =>
-  String(s ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
 const token = document.querySelector('meta[name=tyrant]').content;
 async function api(name, data = {}) {
   const r = await fetch('/api/' + name, {
@@ -577,7 +570,9 @@ function header() {
         : '') +
       '<div class="spread"><h1>' +
       esc(s.title) +
-      '</h1><details class="menu" id="sessionMenu"><summary data-key="menu" aria-label="More actions">' +
+      '</h1>' +
+      (s.goal && settings.rex && !settings.readOnly && s.host === 'Local' ? '<button id="terminal" data-key="terminal">Open in terminal</button>' : '') +
+      '<details class="menu" id="sessionMenu"><summary data-key="menu" aria-label="More actions">' +
       DOTS +
       '</summary><div class="menuBody"><button id="pin" data-key="pin">' +
       (s.pinned ? 'Unpin' : 'Pin') +
@@ -597,25 +592,6 @@ function header() {
       chips(s, !!s.group),
   );
 }
-function rich(text, q = $('query').value.trim()) {
-  const mark = (str) =>
-    q && q.length <= 120
-      ? str
-          .split(new RegExp('(' + q.replace(/[.*+?^$()|[\]\\]/g, '\\$&') + ')', 'ig'))
-          .map((v, i) => (i % 2 ? '<mark>' + esc(v) + '</mark>' : esc(v)))
-          .join('')
-      : esc(str);
-  return text
-    .split(/\x60\x60\x60/)
-    .map((part, i) => {
-      if (i % 2) return '<pre>' + mark(part.replace(/^[\w+.-]*\n/, '').trimEnd()) + '</pre>';
-      return mark(part)
-        .replace(/^\x23{1,4} (.+)$/gm, '<strong class="heading">$1</strong>')
-        .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
-        .replace(/\x60([^\x60\n]+)\x60/g, '<code>$1</code>');
-    })
-    .join('');
-}
 function renderMessages() {
   $('entries').innerHTML = messages
     .map(
@@ -629,7 +605,7 @@ function renderMessages() {
         '</span><button class="copy" data-copy="' +
         i +
         '">Copy</button></div></div><div class="text">' +
-        rich(m.text) +
+        rich(m.text, $('query').value.trim()) +
         '</div></article>',
     )
     .join('');
@@ -666,7 +642,7 @@ async function loadThread(initial, earlier = false) {
       renderMessages();
     }
     const preview = t.output && messages.at(-1)?.text !== t.output ? t.output : '';
-    $('liveAnswer').textContent = preview;
+    $('liveAnswer').innerHTML = rich(preview);
     if (t.version == null || t.version === current.version) composer(t);
     if (earlier) feed.scrollTop += feed.scrollHeight - height;
     else if (initial && query && feed.querySelector('mark'))
@@ -944,6 +920,7 @@ $('detail').onclick = async (e) => {
       openEditor();
     }
     if (b.id === 'forget') await control(current, 'forget');
+    if (b.id === 'terminal') await openTerminal(current.goal, current.task, current.native);
     if (b.id === 'pin') await organize(current, { ...current.org, pinned: !current.pinned });
     if (b.id === 'earlier') loadThread(false, true);
     if (b.id === 'back') document.body.classList.remove('detail');

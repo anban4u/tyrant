@@ -1035,6 +1035,20 @@ const width = Number(process.argv[3]);
         assert.ok((await wide('.goalTop')) > 1.5 * (await wide('#leading')));
       }
       await shot('visionpage');
+      // The folder is where it says so, and what was suggested moves along.
+      await click('#goalHead [data-do=folder]');
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'goalFolder');
+      await page.fill('#goalFolder', 'nowhere');
+      await click('#saveGoal');
+      await page.waitForSelector('#goalError:text("Working directory does not exist")');
+      errors.length = 0;
+      await page.fill('#goalFolder', folder + '/app');
+      await shot('folder');
+      await click('#saveGoal');
+      await page.waitForSelector('#goalHead [data-do=folder]:text-is("' + folder + '/app")');
+      const moved = (await api('overview')).suggested.find((i) => i.vision === ids.vision);
+      assert.match(moved.cwd, new RegExp('/' + folder + '/app$'));
+      await api('goal', { id: ids.vision }).then(({ goal }) => assert.equal(goal.rooted, false));
       await click('#addGoal');
       assert.equal(await page.inputValue('#goalVision'), ids.vision);
       await page.fill('#goalName', 'Sell abroad ' + width);
@@ -1295,7 +1309,7 @@ const width = Number(process.argv[3]);
       await a.evaluate(() => document.querySelector('#goalView').scrollTo(0, 0));
       await snap(a, 'visitor');
       await a.click('.taskHead[data-open="3"]');
-      await a.waitForSelector('.taskBody .text:text("Which currency?")');
+      await a.waitForSelector('.taskBody .text p:text("Which currency?")');
       assert.ok(!(await a.locator('#goalBody form, #goalBody input').count()));
       await a.click('#showDiff');
       await a.waitForSelector('#diffText .plus:text("CURRENCY")');
@@ -1837,10 +1851,22 @@ const width = Number(process.argv[3]);
     await page.waitForSelector('#diffText .file :text("app/test_client.py")');
     assert.equal(await page.locator('#diffText .file').count(), 1);
     await page.keyboard.press('Escape');
+    // An agent opens in a terminal, once.
+    const logged = () => fs.readFileSync(root + '/rex-log', 'utf8').trim().split('\n').map(JSON.parse);
+    await row(3).locator('[data-do=terminal]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-busy]'));
+    for (let i = 0; i < 40 && !fs.existsSync(root + '/rex-log'); i++) await page.waitForTimeout(100);
+    assert.ok(logged()[0].includes('Tyrant agents') && logged()[0].includes('follow'), logged()[0].join(' '));
+    // What agents write is Markdown, and nothing of it is markup.
+    assert.equal(
+      await page.evaluate(() => window.eval('rich')('## A\n- **b** `<i>`\n- [x](javascript:1)\n\n|a|b|\n|-|-|\n|1|2|')),
+      '<p class="heading h2" role="heading" aria-level="4">A</p><ul><li><b>b</b> <code>&lt;i&gt;</code></li><li>x</li></ul>' +
+        '<div class="table" tabindex="0"><table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table></div>',
+    );
     // The output of a check keeps its form.
     assert.match(
       await page.evaluate(() => window.eval('feedback')('The check failed (exit 1): a\n<b>')),
-      /The check failed \(exit 1\)<pre class="output">a\n&lt;b&gt;<\/pre>/,
+      /The check failed \(exit 1\)<\/p><pre class="output">a\n&lt;b&gt;<\/pre>/,
     );
     // Markup in a file is text, names are read from every form of header, a long diff is folded.
     const odd = [

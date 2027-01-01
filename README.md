@@ -43,7 +43,8 @@ Open `http://127.0.0.1:4317/`. Ctrl-C stops Tyrant; closing the tab stops nothin
 1. Press **New vision** and say what you want to be true, such as "A tool that strangers
    love". Add an aim or two, and pick the folder, which is best a Git repository.
 2. An agent compares the aims with what is there and suggests goals. They appear in the
-   vision: read one, then press **Start** or discard it.
+   vision, in everyday words: what is wrong today and what is better afterwards. Press
+   **Start** or discard it.
 3. Press **Add a goal** for what you already know. An agent plans its tasks, and you
    approve them. Allow edits if agents should change files.
 
@@ -53,6 +54,10 @@ When its goals are reached, an agent looks again, until the vision is.
 
 Each task works in its own copy of the repository. Your branch changes only when you
 press **Merge**.
+
+Agents run in the background. Open a task to read what its agent says, or press **Watch
+in terminal** to follow it in [Rex](https://www.superlogical.com/rex/) (start Tyrant with
+`--rex`). Picked the wrong folder? Click it under the title of the vision or the goal.
 
 ## Say what done means
 

@@ -23,7 +23,6 @@
 }
 #goalHead .text {
   max-width: 75ch;
-  color: var(--soft);
 }
 #goalRows .pill {
   min-width: 72px;

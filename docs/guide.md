@@ -31,7 +31,9 @@ tyrant goal move ID VISION      # a goal that fits another vision better
   its goals is open, an agent looks at what is there and suggests up to five goals,
   each with its own aims. Agents that work on a goal can suggest others too.
 - **You decide.** A goal that was found is listed in its vision. Click it to see all it
-  would do, then press **Start**, or discard it, and it is not suggested again.
+  would do, then press **Start**, or discard it, and it is not suggested again. It
+  says in everyday words what is wrong today and what is better afterwards. What only
+  the agents need is below, under "Details for the agents".
 - **You add your own** with **Add a goal** in the vision.
 - **It stops by itself.** If no goal was reached since the last look, or no agent finds
   another one, you get a card. **Look for more** looks again at any time.
@@ -65,8 +67,10 @@ How a goal runs:
 | Clear your decisions quickly | On Command one card is open at a time. J / K open the next or the last one, 1 to 9 choose, Enter types an answer |
 | Catch up after a break | Read the "Since you were last here" bar on Command |
 | See why a task failed, or what it found | Open the goal and click the task. "Open transcript" shows the whole conversation |
+| Watch an agent at work, or talk to it afterwards | "Watch in terminal" or "Open in terminal" on the task or on its session, with `--rex`. Agents run in the background, so this opens a tab in the Rex session "Tyrant agents": it follows the agent while it works, and goes on with its conversation once it is done. Work that was done in a temporary copy can only be read again |
 | Slow down or stop | "Pause" starts no new agents and lets running ones finish. "Cancel task" stops one agent |
 | Change the limit, the agents or their permissions | "Settings" on the goal |
+| Work in another folder | Click the folder under the title of a vision or a goal. What agents suggested for a vision moves along. Once the work of a goal is in a repository it stays there: "Duplicate" it instead |
 | Find the agents' transcripts | Sessions, "Goal workers". They are kept out of your own session list |
 
 ## Definition of done
@@ -358,7 +362,7 @@ tyrant claude-usage   Read a Claude status-line event on stdin and store just it
 | `--read-only` | Disables every agent action. Organization edits still work |
 | `--no-live` | Skips live status and account checks. History scanning stays on |
 | `--data-dir DIR` | Where Tyrant keeps its own files. Defaults to `~/.tyrant` |
-| `--rex` | Enables the [Rex](https://www.superlogical.com/rex/) pane picker: list agent panes, preview a screen, jump to a pane |
+| `--rex` | Enables the [Rex](https://www.superlogical.com/rex/) pane picker: list agent panes, preview a screen, jump to a pane. Also opens the agents of goals in a terminal |
 | `--peer ALIAS` | Shows read-only history from another machine. Repeatable. See [Other machines](#see-their-history) |
 
 `tyrant check` is a quick way to confirm what Tyrant can see before you open the

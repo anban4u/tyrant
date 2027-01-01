@@ -157,6 +157,51 @@ fn valid_target(id: &str, prefix: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
 }
+/// Whether this terminal is still open.
+pub fn has_block(sid: &str, bid: &str) -> bool {
+    let blocks = rex(&["block", "ls", "-s", sid, "--json"]).unwrap_or_default();
+    let mut all = blocks["blocks"].as_array().into_iter().flatten();
+    all.any(|b| b["block_id"] == bid)
+}
+/// A new terminal with `command` in the session that is called `place`, which is made if needed.
+pub fn open_block(
+    place: &str,
+    title: &str,
+    cwd: &str,
+    command: &[String],
+) -> Result<(String, String), String> {
+    let sessions = rex(&["ls", "--json"]).map_err(|_| "Rex is not running.")?;
+    let all = sessions["sessions"].as_array().into_iter().flatten();
+    let mut ours = all.filter(|s| s["label"] == place);
+    let found = ours.find_map(|s| s["session_id"].as_str());
+    let mut args = match found {
+        Some(sid) => vec!["run", "-s", sid, "--label", title],
+        None => vec!["new", place, "--window", title],
+    };
+    args.extend(["--cwd", cwd, "--json", "--"]);
+    args.extend(command.iter().map(String::as_str));
+    let made = rex(&args).map_err(|_| "Rex could not open a terminal.")?;
+    let sid = found.or(made["session_id"].as_str());
+    let first = &made["initial_windows"][0]["block_ids"][0];
+    let bid = made["block_ids"][0].as_str().or(first.as_str());
+    match (sid, bid) {
+        (Some(s), Some(b)) if valid_target(s, "session:") && valid_target(b, "block:") => {
+            Ok((s.into(), b.into()))
+        }
+        _ => Err("Rex did not say which terminal it opened.".into()),
+    }
+}
+/// Bring a terminal to the front. False if Rex could not change what its app shows.
+pub fn show_block(sid: &str, bid: &str) -> bool {
+    let focused = run("rex", &["--autostart=false", "focus", "-s", sid, bid], 5);
+    let select = format!("session_id={sid}");
+    let args = ["--autostart=false", "do", "session.select", &select];
+    let shown = focused.is_ok() && run("rex", &args, 5).is_ok();
+    if shown && cfg!(target_os = "macos") {
+        let _ = run("open", &["-a", "Rex"], 5);
+    }
+    shown
+}
 pub fn panes() -> Result<Value, String> {
     let sessions = rex(&["ls", "--json"]).map_err(|_| "Rex is unavailable")?;
     let mut result = vec![];

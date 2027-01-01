@@ -48,12 +48,12 @@ function aimsMarkup(g, ask = [], only = false) {
       (r ? (r.met ? '✓' : '✗') : '○') +
       '</span><span>' +
       (r ? '<span class="sr">' + (r.met ? 'Met: ' : 'Not met: ') + '</span>' : '') +
-      esc(a.text) +
+      inline(a.text) +
       (a.text && a.command ? ' ' : '') +
       (a.command ? '<code>' + esc(visible(a.command)) + '</code>' + (a.text ? '' : ' passes') + (a.live ? ' once merged' : '') : '') +
       (by && !only ? ' <small>' + by + '</small>' : '') +
       '</span>' +
-      (r?.text ? '<small>' + esc(r.text) + '</small>' : '') +
+      (r?.text ? '<small>' + words(r.text) + '</small>' : '') +
       (ask.includes(i)
         ? '<input data-aim="' + i + '" maxlength="4000" autocomplete="off" aria-label="What is missing: ' + esc(a.text) + '" placeholder="What is missing? Leave empty if it is met" />'
         : '') +
@@ -437,6 +437,11 @@ const questions = {
   merge: (t) => 'Merge “' + t.goalTitle + '” into the branch ' + t.base + ' in ' + t.cwd + '?',
 };
 const visits = {
+  folder: () => {
+    openGoalDialog(board.goal);
+    $('goalFolder').focus();
+    $('goalFolder').select();
+  },
   open: (t) => openGoal(t.goal),
   'open-task': (t) => openGoal(t.goal, t.n),
   'add-task': (t) => {
@@ -463,7 +468,18 @@ const visits = {
   session: (t) => openSession(t.session, 'all'),
   slots: (t) => openMachineDialog(t),
   transcript: (t) => openSession(t.session, 'workers'),
+  terminal: (t) => openTerminal(goalId, t.n),
 };
+/** Whether the agent of a task can be shown in Rex. */
+const inTerminal = (t) => settings.rex && canChange() && t.runner?.agent && !t.runner.machine;
+async function openTerminal(id, n, session = '') {
+  try {
+    const r = await api('terminal', { id, n, session });
+    if (!r.shown) toast('Opened in Rex, in the session “' + r.place + '”.');
+  } catch (e) {
+    toast(e.message);
+  }
+}
 /** Run one action for the card, row or header `el`, which stays inactive until it is over. */
 async function perform(el, t, verb, answer) {
   if (visits[verb]) return visits[verb](t);
@@ -553,6 +569,8 @@ const answerForm = (title, question, scope) =>
 const MOST = 10000;
 const PLUS =
   '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 14 14"><path d="M7 2.5v9M2.5 7h9" /></svg>';
+const FOLDER =
+  '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 14 14"><path d="M1.5 3.5h4l1.3 1.5h5.7v6.5h-11z" /></svg>';
 const CROSS =
   '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 14 14"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7" /></svg>';
 const CHEVRON =
@@ -791,7 +809,7 @@ function cardMarkup(i) {
   const actions = canChange() ? c.change + (c.visit || '') + (c.last || '') : (c.visit || '') + (c.last || '');
   return (
     '<article class="card" tabindex="-1"><h3><button class="cardTitle" data-key="title"><span>' +
-    esc(c.main) +
+    inline(c.main, esc, false) +
     '</span>' +
     CHEVRON +
     '</button></h3><div class="cardHead">' +
@@ -808,7 +826,7 @@ function cardMarkup(i) {
     '</span></div><div class="cardBody">' +
     (c.code ? '<code>' + esc(c.code) + '</code>' : '') +
     (c.list || '') +
-    (c.more ? '<p class="soft">' + esc(c.more) + '</p>' : '') +
+    (c.more ? '<div class="soft text">' + rich(c.more) + '</div>' : '') +
     (c.fold || '') +
     (actions ? '<div class="acts">' + actions + '</div>' : '') +
     '</div></article>'
@@ -1243,6 +1261,7 @@ const looked = new Set(),
 /** A goal that an agent suggested, in its vision: why, and all it would do once it is unfolded. */
 function suggestionMarkup(i) {
   const open = looked.has(i.goal),
+    [about, details] = parts(i.text),
     key = (name) => '" data-key="' + name + ':' + esc(i.goal) + '"';
   return (
     '<div class="suggestion" data-goal="' +
@@ -1256,7 +1275,7 @@ function suggestionMarkup(i) {
     '"><span>' +
     esc(i.goalTitle) +
     '</span><small>' +
-    esc(i.why || i.text || (i.by && 'From ' + i.by)) +
+    esc(plain(i.why || parts(i.text)[0] || (i.by && 'From ' + i.by))) +
     '</small></button>' +
     (canChange()
       ? '<button class="start' + key('start') + ' data-do="active">Start</button><button class="bare drop' + key('drop') + ' data-do="discard" aria-label="Discard ' + esc(i.goalTitle) + '" title="Discard">' + CROSS + '</button>'
@@ -1264,9 +1283,10 @@ function suggestionMarkup(i) {
     '</div>' +
     (open
       ? '<div class="more">' +
-        (i.text ? '<p class="soft">' + esc(i.text) + '</p>' : '') +
+        (about ? '<div class="text">' + rich(about) + '</div>' : '') +
         (aimsOf(i).length ? '<div><h4>Done when</h4>' + aimsMarkup(i) + '</div>' : '') +
         (runsOf(i).length ? runsMarkup(i) : '') +
+        (details ? '<details><summary>' + CHEVRON + 'Details for the agents</summary><div class="text">' + rich(details) + '</div></details>' : '') +
         '<p class="soft">' +
         esc(
           [
@@ -1579,7 +1599,7 @@ function feedback(text) {
   const [, lead, output] = /^(The check failed[^:]*\(exit -?\d+\)): ([^]*)$/.exec(text) || [];
   return (
     '<div><h4 class="cap">Feedback</h4><div class="text">' +
-    (lead ? esc(lead) + '<pre class="output">' + esc(output || 'No output') + '</pre>' : rich(text, '')) +
+    (lead ? '<p>' + esc(lead) + '</p><pre class="output">' + esc(output || 'No output') + '</pre>' : rich(text)) +
     '</div></div>'
   );
 }
@@ -1587,7 +1607,7 @@ function taskBody(t) {
   if (full?.n !== t.n) return '<div class="taskBody"><p class="soft">Loading…</p></div>';
   const field = (name, text) =>
     text
-      ? '<div><h4 class="cap">' + name + '</h4><div class="text">' + rich(text, '') + '</div></div>'
+      ? '<div><h4 class="cap">' + name + '</h4><div class="text">' + rich(text) + '</div></div>'
       : '';
   const acts = !canChange()
     ? ''
@@ -1607,7 +1627,8 @@ function taskBody(t) {
   const changed = full.commit || ['checking', 'failed', 'asking'].includes(t.state);
   const visit =
     (board.goal.isolate && t.kind === 'work' && changed ? actButton('diff', 'Show changes') : '') +
-    (full.session ? actButton('transcript', 'Open transcript') : '');
+    (full.session ? actButton('transcript', 'Open transcript') : '') +
+    (inTerminal(t) ? actButton('terminal', t.state === 'running' ? 'Watch in terminal' : 'Open in terminal') : '');
   return (
     '<div class="taskBody">' +
     field('Brief', full.brief) +
@@ -1637,7 +1658,7 @@ function taskMarkup(t) {
     // An instruction may name the item only further down.
     esc(t.title + (t.item && !t.title.includes(t.item) ? ' · ' + t.item : '')) +
     '</strong>' +
-    (line ? '<span class="line' + (t.state === 'asking' ? ' ask' : lostAt(t) ? ' whole' : '') + '">' + esc(line) + '</span>' : '') +
+    (line ? '<span class="line' + (t.state === 'asking' ? ' ask' : lostAt(t) ? ' whole' : '') + '">' + esc(plain(line)) + '</span>' : '') +
     '</span><span class="taskMeta">' +
     taskMeta(t) +
     '<span class="num">#' +
@@ -1838,6 +1859,7 @@ function renderHead() {
       '<div class="stats">' +
       (quiet(g) || !live(g) ? '' : '<b>' + c.done + ' of ' + live(g) + ' done</b>') +
       (vision ? '<b>Vision</b>' + (metText(g) && '<span>' + esc(metText(g)) + '</span>') : '') +
+      (may ? '<button class="quiet where" data-do="folder" data-key="folder" title="' + esc(g.cwd) + '" aria-label="Folder ' + esc(folderName(g.cwd)) + '. Change">' + FOLDER + esc(folderName(g.cwd)) + '</button>' : '<span>in ' + esc(folderName(g.cwd)) + '</span>') +
       (state ? pill(...state) : '') +
       (g.watch && !changed?.merged && g.state === 'active' ? watchPill(g) : '') +
       waitPill(g) +
@@ -1872,15 +1894,19 @@ function renderHead() {
           '</section>'
         : '') +
       (g.brief
-        ? '<div><p id="briefText" class="' +
-          (briefOpen ? '' : 'clamp') +
+        ? '<div><div id="briefText" class="text' +
+          (briefOpen || suggested ? '' : ' clamp') +
           '">' +
-          esc(g.brief) +
-          '</p><button class="quiet" id="briefToggle" data-key="brief" aria-controls="briefText" aria-expanded="' +
-          briefOpen +
-          '">' +
-          (briefOpen ? 'Show less' : 'Show more') +
-          '</button></div>'
+          rich(g.brief) +
+          '</div>' +
+          (suggested
+            ? ''
+            : '<button class="quiet" id="briefToggle" data-key="brief" aria-controls="briefText" aria-expanded="' +
+              briefOpen +
+              '">' +
+              (briefOpen ? 'Show less' : 'Show more') +
+              '</button>') +
+          '</div>'
         : '') +
       '</div>',
   );
@@ -1936,7 +1962,10 @@ const judged = (g) =>
 // The toggle is only useful for a brief that does not fit.
 function fitBrief() {
   const text = $('briefText');
-  if (text) $('briefToggle').hidden = !briefOpen && text.scrollHeight <= text.clientHeight + 1;
+  if (!$('briefToggle')) return;
+  const cut = text.scrollHeight > text.clientHeight + 1;
+  $('briefToggle').hidden = !briefOpen && !cut;
+  text.classList.toggle('faded', cut);
 }
 window.addEventListener('resize', fitBrief);
 const leads = {
@@ -1981,7 +2010,7 @@ function renderSide() {
     '<li><span class="entryText"><strong>' +
     esc(lead) +
     '</strong> ' +
-    rich(text, '') +
+    words(text) +
     '</span><small>' +
     esc(ago(at, true)) +
     '</small></li>';
@@ -2016,7 +2045,7 @@ function renderSide() {
               '">#' +
               a.task +
               '</a> ' +
-              rich(assumption(a), '') +
+              words(assumption(a)) +
               '</span><small>' +
               esc(ago(a.at, true)) +
               '</small>' +
@@ -2374,7 +2403,7 @@ function showSetup() {
     runners = readRunners(),
     n = $('startEach').checked ? items().length : lines('goalTasks').length;
   $('setupLine').textContent = [
-    edited ? '' : folderName($('goalFolder').value.trim() || settings.root || ''),
+    folderName($('goalFolder').value.trim() || settings.root || ''),
     runners.length ? joined([...new Set(runners.map(runnerName))]) : 'No agent chosen',
     vision ? '' : $('goalWrite').checked ? 'may edit files' : 'read-only',
   ]
@@ -2741,9 +2770,14 @@ function openGoalDialog(goal = null, from = null, vision = '') {
   $('filesRow').hidden = true;
   $('filesPattern').value = $('filesNote').textContent = '';
   tryTouched = false;
-  $('goalFolder').value = goal ? '' : from ? from.cwd || settings.root : home ? home.cwd : defaultFolder();
-  $('goalFolder').required = !goal;
-  $('goalRoot').textContent = 'Workspace root · ' + settings.root;
+  $('goalFolder').value = goal ? goal.cwd : from ? from.cwd || settings.root : home ? home.cwd : defaultFolder();
+  $('goalFolder').required = true;
+  $('goalFolder').disabled = !!goal?.rooted;
+  $('goalRoot').textContent = goal?.rooted
+    ? 'Its work is in the repository of this folder. Duplicate it to work in another one.'
+    : goal && formVision
+      ? 'What agents suggested moves along. Goals that started stay where they are.'
+      : 'Any folder in ' + settings.root;
   $('goalAgents').value = base.maxAgents || last.agents || 4;
   $('goalMode').value = base.mode || (last.mode in modeHelp ? last.mode : 'ask');
   $('goalBudget').value = base.budget || last.limit || 200;
@@ -2775,11 +2809,11 @@ function openGoalDialog(goal = null, from = null, vision = '') {
   if (!goal?.repository) checkFolder(goal ? goal.cwd : $('goalFolder').value.trim());
   $('goalReview').checked = base.review ?? readRunners().length > 1;
   reviewTouched = base.review !== undefined;
-  $('folderField').hidden = $('startField').hidden = !!goal;
+  $('startField').hidden = !!goal;
   $(from?.lines?.length ? 'startEach' : from?.tasks?.length ? 'startTasks' : from?.watch?.minutes && !from.total ? 'startNone' : 'startPlan').checked = true;
   showDone();
+  loadFolders();
   if (!goal) {
-    loadFolders();
     // A copy keeps the agent that all its tasks had.
     const who = new Set((from?.tasks || []).map((t) => t.who || ''));
     loadLibrary().then(() => offerSaved('goalWho', readRunners(), from?.who || (who.size === 1 ? [...who][0] : '')));
@@ -2860,6 +2894,8 @@ $('goalForm').onsubmit = (e) => {
     if (edited) {
       // Runners this dialog cannot show stay as they are, unless the rows were changed.
       if (JSON.stringify(runners) !== before) data.runners = runners;
+      const cwd = $('goalFolder').value.trim();
+      if (cwd !== edited.cwd) data.cwd = cwd;
       await goalAction('update', { id: edited.id, ...data });
       $('goalDialog').close();
       await reload();

@@ -907,15 +907,77 @@ a:focus-visible,
 .copy:hover {
   color: var(--text);
 }
+/* What agents write. */
 .text {
-  white-space: pre-wrap;
+  line-height: 1.6;
   overflow-wrap: anywhere;
   text-wrap: pretty;
 }
+.text > * + *,
+.text :is(li, blockquote) > * + * {
+  margin-top: 10px;
+}
+/* Lines that someone aligned by hand stay so. */
+.text p,
+.text li {
+  white-space: pre-wrap;
+}
 .text .heading {
-  display: block;
-  margin-top: 8px;
   font-size: 15px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+.text > * + .heading {
+  margin-top: 20px;
+}
+.text :is(.h1, .h2) {
+  font-size: 17px;
+  letter-spacing: -0.2px;
+}
+.text :is(ul, ol) {
+  margin-bottom: 0;
+  padding-left: 22px;
+}
+.text li + li {
+  margin-top: 5px;
+}
+.text li > :is(ul, ol) {
+  margin-top: 5px;
+}
+.text li::marker {
+  color: var(--mute);
+}
+.text a {
+  color: var(--blue);
+}
+.text blockquote {
+  margin: 0;
+  padding-left: 14px;
+  border-left: 3px solid var(--line);
+  color: var(--soft);
+}
+.text hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+.text .table {
+  overflow-x: auto;
+}
+.text table {
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.text :is(th, td) {
+  min-width: 90px;
+  padding: 7px 16px 7px 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: break-word;
+}
+.text th {
+  font-weight: 600;
+  color: var(--mute);
 }
 pre,
 code {
@@ -943,8 +1005,6 @@ mark {
 }
 #liveAnswer {
   margin-top: 22px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 #liveAnswer:empty {
   display: none;
@@ -1771,9 +1831,25 @@ summary.cap {
   font-size: 13px;
 }
 .suggestion .soft {
-  color: var(--soft);
-  white-space: pre-line;
+  color: var(--mute);
   overflow-wrap: anywhere;
+}
+.suggestion summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--hit);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mute);
+  cursor: pointer;
+  list-style: none;
+}
+.suggestion summary::-webkit-details-marker {
+  display: none;
+}
+.suggestion details[open] .chevron {
+  rotate: 90deg;
 }
 #goalRows > .vision .foot {
   min-height: 44px;
@@ -1925,6 +2001,18 @@ summary.cap {
 #goalBody.vision #workToggle {
   justify-self: start;
 }
+#goalView .where {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0 -6px;
+}
+.where svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.3;
+  stroke-linejoin: round;
+}
 .crumb {
   font-size: 13px;
   color: var(--mute);
@@ -2044,15 +2132,13 @@ summary.cap {
 }
 #briefText {
   max-width: 75ch;
-  color: var(--soft);
-  overflow-wrap: anywhere;
-  white-space: pre-line;
 }
 #briefText.clamp {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
+  max-height: 11.2em;
   overflow: hidden;
+}
+#briefText.clamp.faded {
+  mask-image: linear-gradient(#000 60%, transparent);
 }
 #goalView #briefToggle {
   margin-left: -6px;

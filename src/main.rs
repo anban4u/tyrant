@@ -2,6 +2,7 @@ mod agents;
 mod cli;
 mod connect;
 mod files;
+mod follow;
 mod goals;
 mod host;
 mod library;
@@ -64,6 +65,8 @@ fn main() -> Result<(), Error> {
             "claude-usage" => mode = "claude-usage",
             "check" => mode = "check",
             "worker" => mode = "worker",
+            // What an agent does, in a terminal.
+            "follow" => mode = "follow",
             // For the Tyrant of another computer, over SSH.
             "host" => mode = "host",
             "--run" => run = PathBuf::from(args.next().ok_or("Expected run directory")?),
@@ -114,6 +117,9 @@ fn main() -> Result<(), Error> {
     }
     if mode == "worker" {
         return worker::run(&run);
+    }
+    if mode == "follow" {
+        return Ok(follow::run(run)?);
     }
     if mode == "host" {
         return Ok(host::serve(&dir, &home)?);
@@ -206,6 +212,7 @@ fn main() -> Result<(), Error> {
         profiles: profiles.iter().map(|(p, _)| p.clone()).collect(),
         read_only,
         rex,
+        terminals: Default::default(),
         lib: shared.clone(),
         jobs: Default::default(),
         nonce: nonce.clone(),

@@ -83,6 +83,8 @@ const SUGGESTION: &str = "An agent suggested this goal and the human started it:
 const ABSENCE: i64 = 10 * 60_000;
 const NO_VERDICT: &str = "The reviewer gave no verdict.";
 const NO_REVIEW: &str = "No reviewer could check this work:";
+const ROOTED: &str = "The work of this goal is in the repository of its folder. Duplicate the goal to work in another one.";
+const BUSY: &str = "Agents are at work in this folder. Change it once they are done.";
 const STARTED: &str = "Agents already work on this goal. Start a new goal to change this.";
 /// Every table, with what each column is for.
 const SCHEMA: &str = include_str!("goals/schema.sql");
@@ -199,11 +201,13 @@ Rules
 {"status":"done","summary":"what you did and what you found, in a few sentences","notes":["a fact other agents need"],"tasks":[]}
 ```
 
+The human reads the summary, the question and the titles of tasks. Write them in everyday words and short sentences, what matters most first. Use Markdown, such as lists and `code`, where it makes them easier to read.
+
 "status" is "done", "blocked" (then add "ask":{"question":"...","options":["..."]}) or "failed". "notes" and "tasks" are optional. Each task is {"title":"...","brief":"...","after":[indexes of earlier tasks in this list, starting at 1]}.
 "#;
 const ASK: &str = "If you need a decision that only the human can make, stop and ask it in your report. Do not guess.";
 const DECIDE: &str = "The human is not available. If something is unclear, choose the option that is easiest to undo, go on, and report the choice as a note that starts with \"Assumption:\".";
-const PLAN: &str = r#"This is a planning task: do not do the work. Break the goal into the smallest set of independent tasks, each doable by one agent in one sitting, and return them under "tasks"."#;
+const PLAN: &str = r#"This is a planning task: do not do the work. Break the goal into the smallest set of independent tasks, each doable by one agent in one sitting, and return them under "tasks". The human approves them by their titles: say in everyday words what each one brings. Begin each brief with one or two such sentences, and put the details for the agent below a heading: ## Details"#;
 const REVIEW: &str = r#"This is a review task: check the work described under "Work to review" against the goal and the task. Add "verdict":"pass" or "verdict":"fail" to your report, and put what must change in "summary" if it fails."#;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -292,6 +296,8 @@ impl Mode {
 /// Fields left out keep their value.
 #[derive(Default)]
 pub struct Edit {
+    /// Where it works, which exists.
+    pub cwd: Option<String>,
     pub title: Option<String>,
     pub brief: Option<String>,
     pub write: Option<bool>,
@@ -691,7 +697,7 @@ fn plain(text: &str) -> String {
     words.join(" ").to_lowercase()
 }
 /// Everything on one line, so that it can be one entry of a list or a heading.
-fn line(text: &str) -> String {
+pub fn line(text: &str) -> String {
     let words = text.split(|c: char| c.is_whitespace() || c.is_control());
     let words: Vec<_> = words.filter(|w| !w.is_empty()).collect();
     words.join(" ")
@@ -1757,7 +1763,7 @@ fn cards(c: &Connection, goals: &[Value]) -> Result<(Vec<Value>, usize)> {
         if ord == 4 {
             let g = self::goal(c, card["goal"].as_str().unwrap_or(""))?;
             let (brief, why) = g.brief.rsplit_once(visions::WHY).unwrap_or((&g.brief, ""));
-            card["text"] = json!(clip(brief, 600));
+            card["text"] = json!(clip(brief, 8000));
             card["why"] = json!(clip(why, 600));
             card["plan"] = json!(extra > 0);
             card["write"] = json!(g.write);
@@ -2179,7 +2185,13 @@ impl Store {
         Ok(id)
     }
     pub fn update(&self, id: &str, e: &Edit) -> Result<()> {
-        let old = goal(&self.db.lock().unwrap(), id)?;
+        let mut old = goal(&self.db.lock().unwrap(), id)?;
+        let moves = e.cwd.as_ref().filter(|cwd| **cwd != old.cwd);
+        let new = moves.and_then(|cwd| tree::probe(Path::new(cwd)));
+        if let Some(cwd) = moves {
+            old.cwd = cwd.clone();
+            old.base_commit = new.as_ref().map_or("", |p| &p.commit).into()
+        }
         let runners = e.runners.as_ref().unwrap_or(&old.runners);
         let far = runners.iter().any(|r| !r.machine.is_empty());
         if let Some(runners) = &e.runners {
@@ -2193,11 +2205,14 @@ impl Store {
             None
         };
         self.write(|tx| {
+            if let Some(cwd) = moves {
+                resettle(tx, id, cwd, new.as_ref())?
+            }
             let old = goal(tx, id)?;
             // Edits that are allowed later stay out of the human's checkout, unless they want it so.
             let opens = e.write == Some(true) && !old.write;
             let apart = e.isolate.unwrap_or(old.isolate || opens && place.is_some());
-            let isolate = if started(tx, id)? {
+            let isolate = if started(tx, id)? && moves.is_none() {
                 if apart != old.isolate && !(apart && opens) {
                     return Err(STARTED.into());
                 }
@@ -3621,6 +3636,7 @@ impl Store {
             .optional()?
             .ok_or("Unknown goal")?;
         goal["started"] = json!(started(&db, id)?);
+        goal["rooted"] = json!(rooted(&db, id)?);
         waiting(&db, &mut goal, &self.limits(&db)?)?;
         let (tasks, found) = self.tasks(&db, id, view)?;
         let sql = "SELECT at,task,text FROM notes WHERE goal=? ORDER BY rowid DESC LIMIT 200";
@@ -3794,6 +3810,34 @@ fn group(tx: &Transaction, id: &str, n: i64, key: &str) -> Result<Vec<i64>> {
     let mut all = collect(tx, sql, params![id, t.state], task_row)?;
     all.retain(|t| about(t).as_ref() == Some(&this));
     Ok(all.into_iter().map(|t| t.n).collect())
+}
+/// Whether work of it is in the repository of its folder, here or on another machine.
+fn rooted(c: &Connection, id: &str) -> Result<bool> {
+    let sql = "SELECT EXISTS(SELECT 1 FROM tasks WHERE goal=?1 AND apart)
+        OR EXISTS(SELECT 1 FROM homes WHERE goal=?1)";
+    Ok(c.query_row(sql, [id], |r| r.get(0))?)
+}
+/// From now on it works in `cwd`, from the commit that is there today. What agents suggested for a
+/// vision moves along with it, as long as nobody started it.
+fn resettle(tx: &Transaction, id: &str, cwd: &str, place: Option<&tree::Place>) -> Result<()> {
+    let old = goal(tx, id)?;
+    let sql = "SELECT EXISTS(SELECT 1 FROM tasks WHERE goal=? AND state='running')";
+    if tx.query_row(sql, [id], |r| r.get(0))? {
+        return Err(BUSY.into());
+    }
+    if rooted(tx, id)? {
+        return Err(ROOTED.into());
+    }
+    // Tasks get copies where they can, unless the human did not want any.
+    let none = tree::Place::default();
+    let p = place.unwrap_or(&none);
+    let sql = "UPDATE goals SET cwd=?2,base=?3,base_commit=?4,folder=?5,
+        isolate=(write AND ?4!='' AND (isolate OR base_commit=''))
+        WHERE id=?1 OR vision=?1 AND state='suggested' AND cwd=?6";
+    tx.execute(sql, params![id, cwd, p.branch, p.commit, p.folder, old.cwd])?;
+    // What was tested is somewhere else.
+    watch::again(tx, id, 0, true)?;
+    event(tx, id, 0, "goal.moved", &format!("Works in {cwd} now"))
 }
 fn started(c: &Connection, id: &str) -> Result<bool> {
     let sql = "SELECT EXISTS(SELECT 1 FROM tasks WHERE goal=? AND starts>0)";
@@ -6073,7 +6117,7 @@ mod tests {
             (&card["title"], &card["visionTitle"]),
             (&json!("An agent suggests a goal"), &json!("Home"))
         );
-        assert_eq!(card["text"].as_str().unwrap().chars().count(), 601);
+        assert!(card["text"].as_str().unwrap().chars().count() > 601);
         assert_eq!(
             [&card["count"], &card["plan"], &card["write"], &card["by"]],
             [
@@ -6279,6 +6323,61 @@ mod tests {
         assert_eq!(begin(&s, &id).spec["place"], json!(id));
         end(&s, &id, 2, json!({"status":"done","verdict":"pass"}));
         assert_eq!(state(&s, &id, 1), "done");
+    }
+    #[test]
+    fn a_folder_changes_until_work_is_in_its_repository() {
+        let lab = tree::tests::Lab::new();
+        let (plain, repo) = (lab.root.to_string_lossy(), lab.trees.repo.to_string_lossy());
+        let (s, own) = setup(false, false, &[new("a", &[])]);
+        let to = |id: &str, cwd: &str| {
+            let cwd = Some(cwd.into());
+            s.update(
+                id,
+                &Edit {
+                    cwd,
+                    ..Default::default()
+                },
+            )
+        };
+        let at = |id: &str| {
+            let g = goal(&s.db.lock().unwrap(), id).unwrap();
+            (g.cwd, g.base_commit, g.isolate)
+        };
+        let here = |isolate| (repo.to_string(), lab.trees.base.clone(), isolate);
+        // What was only suggested for a vision moves along, if it was in the same place.
+        let idea = suggest(&s, "Later").unwrap();
+        let sql = "UPDATE goals SET cwd='/else' WHERE id=?";
+        let other = suggest(&s, "Elsewhere").unwrap();
+        s.write(|tx| Ok(tx.execute(sql, [&other])?)).unwrap();
+        to("home", &repo).unwrap();
+        assert_eq!((at("home"), at(&idea)), (here(false), here(true)));
+        assert_eq!(
+            (at(&other).0.as_str(), at(&own).0.as_str()),
+            ("/else", "/work")
+        );
+        assert_eq!(events(&s, "home", "goal.moved"), 1);
+        // Without a repository there are no copies.
+        to(&idea, &plain).unwrap();
+        assert_eq!(at(&idea), (plain.to_string(), String::new(), false));
+        to(&idea, &repo).unwrap();
+        assert_eq!(at(&idea), here(true));
+        // Not while an agent is there, and not once its work is.
+        begin(&s, &own);
+        assert_eq!(to(&own, &repo).unwrap_err().to_string(), BUSY);
+        end(&s, &own, 1, json!({"status":"done"}));
+        to(&own, &repo).unwrap();
+        assert_eq!(at(&own), here(false));
+        s.set_state(&idea, "active", false).unwrap();
+        assert_eq!(s.detail(&idea).unwrap()["goal"]["rooted"], false);
+        let n = begin(&s, &idea).n;
+        end(&s, &idea, n, json!({"status":"done"}));
+        let sql = "UPDATE tasks SET state='todo',phase='',apart=1 WHERE goal=? AND n=?";
+        s.write(|tx| Ok(tx.execute(sql, params![idea, n])?))
+            .unwrap();
+        assert_eq!(to(&idea, &plain).unwrap_err().to_string(), ROOTED);
+        assert_eq!(s.detail(&idea).unwrap()["goal"]["rooted"], true);
+        // The same folder is no move.
+        to(&idea, &repo).unwrap();
     }
     #[test]
     fn suggestions_are_bounded() {

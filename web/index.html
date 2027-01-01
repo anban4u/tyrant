@@ -7,6 +7,7 @@
     <title>Tyrant</title>
     <link rel="icon" type="image/svg+xml" href="/logo.svg" />
     <link rel="stylesheet" href="/style.css" />
+    <script defer src="/text.js"></script>
     <script defer src="/app.js"></script>
     <script defer src="/goals.js"></script>
   </head>
@@ -290,9 +291,9 @@
           <p class="sub" id="labelsHelp"></p>
         </div>
         <div id="folderField">
-          <label>Working directory<input id="goalFolder" list="folders" placeholder="Project folder" /></label>
+          <label>Folder<input id="goalFolder" list="folders" placeholder="Project folder" /></label>
           <datalist id="folders"></datalist>
-          <div id="goalRoot" class="sub"></div>
+          <p id="goalRoot" class="sub"></p>
         </div>
         <fieldset>
           <legend>Agents</legend>

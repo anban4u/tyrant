@@ -1,13 +1,6 @@
 'use strict';
 /* What others see of the goals that were shared with them. It only reads. */
 const $ = (id) => document.getElementById(id);
-const esc = (s) =>
-  String(s ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
 const plural = (n, one) => n + ' ' + one + (n === 1 ? '' : 's');
 const pill = ([tone, text]) => '<span class="pill ' + tone + '">' + text + '</span>';
 function ago(t) {
@@ -18,19 +11,6 @@ function ago(t) {
   if (m < 7 * 1440) return Math.floor(m / 1440) + 'd ago';
   return new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 }
-/** Text of an agent, with the little formatting that it uses. */
-const rich = (text) =>
-  text
-    .split('```')
-    .map((part, i) =>
-      i % 2
-        ? '<pre>' + esc(part.replace(/^[\w+.-]*\n/, '').trimEnd()) + '</pre>'
-        : esc(part)
-            .replace(/^#{1,4} (.+)$/gm, '<strong class="heading">$1</strong>')
-            .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
-            .replace(/`([^`\n]+)`/g, '<code>$1</code>'),
-    )
-    .join('');
 // The address says which goal this is. Without one it is the list.
 const goalId = /^\/g\/([^/]+)$/.exec(location.pathname)?.[1];
 let view = null,
@@ -217,7 +197,7 @@ function goalMarkup({ goal: g, tasks, notes, changes }) {
             (n) =>
               '<li><span class="entryText">' +
               (n.task ? '<strong>#' + n.task + '</strong> ' : '') +
-              rich(n.text) +
+              words(n.text) +
               '</span><small>' +
               ago(n.at) +
               '</small></li>',

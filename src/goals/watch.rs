@@ -84,10 +84,20 @@ const MET: &str = "SELECT count(*) FROM goals k LEFT JOIN watches x ON x.goal=k.
     WHERE k.vision=? AND (k.state='done' OR x.state='holds')";
 const JUDGE: &str = r#"Check each aim yourself, in the files and with commands that only read. What agents say they did is no proof. An aim that you cannot verify is not met.
 
-Add one entry for each of these aims to your report, with its number: "aims":[{"aim":1,"met":true,"proof":"what you saw and where"}]. If it is not met, "proof" says what is missing."#;
+Add one entry for each of these aims to your report, with its number: "aims":[{"aim":1,"met":true,"proof":"what you saw and where"}]. If it is not met, "proof" says what is missing. The human reads it: one to three short sentences, the most important first."#;
 const DISCOVER: &str = r#"This is a task about what to do next: change nothing. Find what stands between today and the aims, and suggest the goals that bring them closest. Return them under "goals" in your report:
 
-"goals":[{"title":"...","brief":"what to do and what to leave alone","done":[{"aim":"..."}],"why":"how it brings the vision closer","labels":["..."],"write":true}]
+"goals":[{"title":"...","why":"...","today":"...","after":"...","steps":["..."],"avoid":["..."],"done":[{"aim":"..."}],"labels":["..."],"write":true}]
+
+The human decides from "title", "why", "today", "after" and the aims alone, often in a few seconds and without knowing the code. Write these in everyday words and short sentences, without names of files, functions or settings:
+- "title": what is better once it is reached, in at most ten words.
+- "why": one sentence on how that brings the vision closer.
+- "today": one to three sentences on what goes wrong or is missing now, with an example of what the human runs into.
+- "after": one to three sentences on what the human or a user can do then.
+
+The agents that do the work read these as well, and the details are for them:
+- "steps": what to do, one thing each, with every file name, command and decision they need.
+- "avoid": what to leave alone, if anything.
 
 - One to five goals, the most valuable first. Fewer is better.
 - "done" lists one to six aims that tell when the goal is reached. Add "command":"..." to an aim that a shell command can verify, and "taste":true to one that only the human can judge. An agent verifies the others.

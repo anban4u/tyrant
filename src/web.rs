@@ -25,6 +25,7 @@ pub struct App {
     pub data_dir: PathBuf,
     pub read_only: bool,
     pub rex: bool,
+    pub terminals: crate::follow::Open,
     pub lib: Arc<RwLock<Library>>,
     pub jobs: Jobs,
     pub nonce: String,
@@ -296,6 +297,12 @@ impl App {
                     "text/html; charset=utf-8",
                     include_str!("../web/index.html").replace("__NONCE__", &self.nonce),
                 ),
+                "/text.js" => respond(
+                    req,
+                    200,
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/text.js"),
+                ),
                 "/app.js" => respond(
                     req,
                     200,
@@ -459,6 +466,16 @@ impl App {
             "/api/panes" if self.rex => connect::panes(),
             "/api/preview" if self.rex => connect::pane_action(&b, false),
             "/api/focus" if self.rex && !self.read_only => connect::pane_action(&b, true),
+            // The agent of a task, in Rex.
+            "/api/terminal" if self.rex && !self.read_only => {
+                let n = b["n"].as_i64().ok_or("Unknown task")?;
+                let v = self.goals.task(id, n).map_err(|e| e.to_string())?;
+                let (task, session) = (&v["task"], string(&b, "session"));
+                if !session.is_empty() && session != string(task, "session") {
+                    return Err("This was an earlier attempt. Open the task for the latest.".into());
+                }
+                crate::follow::open(&self.terminals, &self.data_dir.join("runs"), task)
+            }
             "/api/action" if !self.read_only => self.action(&b),
             "/api/overview" => self.overview(b["since"].as_i64()),
             "/api/task" => {
@@ -766,6 +783,7 @@ impl App {
         let some = |key: &str| Some(&b[key]).filter(|v| !v.is_null());
         let agents = "Allow 1–64 agents per goal";
         Ok(Edit {
+            cwd: None,
             title: some("title").map(title).transpose()?,
             brief: some("brief").map(brief).transpose()?,
             write: flag(&b["write"])?,
@@ -876,7 +894,13 @@ impl App {
                     .map(|n| json!({"n":n}))
                     .map_err(|e| e.to_string());
             }
-            "update" => store.update(id, &self.edit(b)?),
+            "update" => {
+                let mut e = self.edit(b)?;
+                if !b["cwd"].is_null() {
+                    e.cwd = Some(self.folder(b)?.to_string_lossy().into())
+                }
+                store.update(id, &e)
+            }
             "state" => match string(b, "state") {
                 s @ ("active" | "paused" | "done") => {
                     store.set_state(id, s, flag(&b["discard"])?.unwrap_or(false))

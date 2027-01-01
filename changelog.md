@@ -4,6 +4,17 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 14:29 "Open in terminal" on a task and on its session (with `--rex`): a tab in the Rex session
+  "Tyrant agents" that shows what the agent says and does while it works, or goes on with
+  its conversation afterwards. Work that was done in a copy can only be read again.
+- 14:25 What agents write is drawn as Markdown everywhere: headings, lists, tables, quotes, code
+  and links in transcripts, briefs, results, notes and cards (`web/text.js`, no library).
+  Agents that suggest a goal say what is wrong today and what is better afterwards in
+  everyday words, and the details for agents are folded below. The same goes for summaries,
+  questions and plans.
+- 14:21 The folder of a vision or a goal can be changed: click it under the title, or
+  `tyrant goal folder ID DIR`. Suggestions move along with their vision. A goal whose
+  work is in a repository already stays there.
 - 13:37 Visions come first. Command lists them, each with its goals, what agents suggest for
   it (start or discard it right there) and **Add a goal**. Suggestions are no longer among
   what needs the human. Every goal leads to a vision: a goal without one is refused, and

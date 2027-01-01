@@ -45,7 +45,7 @@ const KEEP_DAYS: i64 = 30;
 /// An agent that is silent for fewer minutes is only thinking.
 const QUIET: u64 = 10;
 /// Claude Code then ignores what the project itself wants it to run or allow.
-const OWN_SETTINGS: [&str; 3] = ["--setting-sources", "user", "--strict-mcp-config"];
+pub const OWN_SETTINGS: [&str; 3] = ["--setting-sources", "user", "--strict-mcp-config"];
 /// Plugins that bring a workflow of their own. They would have an agent ask, plan and hand out work,
 /// which Tyrant does. The human's own sessions keep them.
 const PLUGINS: &str = r#"{"enabledPlugins":{"superpowers@claude-plugins-official":false,"superpowers@superpowers-marketplace":false}}"#;

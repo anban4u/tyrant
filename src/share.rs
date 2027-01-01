@@ -192,6 +192,10 @@ impl Door {
         let parts: Vec<_> = url.split('/').collect();
         Ok(match parts[..] {
             ["", ""] => Some(page()),
+            ["", "text.js"] => {
+                let text = include_str!("../web/text.js");
+                Some(reply("text/javascript; charset=utf-8", text))
+            }
             ["", "share.js"] => {
                 let text = include_str!("../web/share.js");
                 Some(reply("text/javascript; charset=utf-8", text))
@@ -511,9 +515,16 @@ mod tests {
         }
         fn urls(&self) -> Vec<String> {
             let id = &self.id;
-            let mut all: Vec<_> = ["/", "/share.js", "/share.css", "/logo.svg", "/api/goals"]
-                .map(Into::into)
-                .into();
+            let mut all: Vec<_> = [
+                "/",
+                "/share.js",
+                "/text.js",
+                "/share.css",
+                "/logo.svg",
+                "/api/goals",
+            ]
+            .map(Into::into)
+            .into();
             all.extend(
                 ["", "/diff", "/task/1", "/task/2", "/task/3"]
                     .map(|x| format!("/api/goal/{id}{x}")),

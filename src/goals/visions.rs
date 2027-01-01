@@ -30,7 +30,25 @@ pub(super) fn parse(v: &Value) -> Vec<Found> {
         }
     };
     let one = |v: &Value| {
-        let (done, mut brief) = (&v["done"], st(&v["brief"], 6000));
+        let done = &v["done"];
+        let mut brief = st(&v["brief"], 6000);
+        // What the human reads first, and below the first heading what only agents need.
+        let told = [("**Today:** ", "today"), ("**Afterwards:** ", "after")];
+        for (name, key) in told.iter().rev() {
+            let text = st(&v[*key], 1000);
+            if !text.is_empty() {
+                brief = format!("{name}{text}\n\n{brief}").trim().into()
+            }
+        }
+        for (name, key) in [("What to do", "steps"), ("What to leave alone", "avoid")] {
+            let all = strings(&v[key], 20, 1000);
+            if !all.is_empty() {
+                let all: Vec<_> = all.iter().map(|s| format!("- {}", line(s))).collect();
+                brief = format!("{brief}\n\n## {name}\n\n{}", all.join("\n"))
+                    .trim()
+                    .into()
+            }
+        }
         let single = [done.clone()];
         let aims = done.as_array().map_or(&single[..], |all| all);
         let why = st(&v["why"], 600);
@@ -147,7 +165,7 @@ pub(super) fn section(c: &Connection, g: &Goal) -> Result<String> {
     let v = goal(c, &g.vision)?;
     let done = v.watch.map(|w| w.section()).unwrap_or_default();
     Ok(format!(
-        "{}\n\n{}\n\nIt is reached when:\n\n{}\n\nIf you find work that serves it but not your goal, do not do it. Add it to your report as \"goals\":[{{\"title\":\"...\",\"brief\":\"...\",\"done\":[{{\"aim\":\"how to tell that it is done\"}}],\"why\":\"...\"}}]. The human decides about it.",
+        "{}\n\n{}\n\nIt is reached when:\n\n{}\n\nIf you find work that serves it but not your goal, do not do it. Add it to your report as \"goals\":[{{\"title\":\"...\",\"why\":\"how it serves the vision, in one sentence\",\"today\":\"what goes wrong or is missing\",\"after\":\"what the human can do then\",\"steps\":[\"what agents have to do\"],\"done\":[{{\"aim\":\"how to tell that it is done\"}}]}}]. The human decides about it: use everyday words and short sentences, and keep names of files and functions to \"steps\".",
         line(&v.title),
         clip(&v.brief, 4000),
         done
@@ -344,6 +362,17 @@ mod tests {
         s.look_now(&v).unwrap();
         assert!(s.look(&v).unwrap().is_some());
         s.set_state(&mine, "done", false).unwrap();
+    }
+    #[test]
+    fn a_suggestion_says_first_what_the_human_needs() {
+        let found = parse(&json!([
+            {"title":"T","why":"It helps.","today":"It is slow.","after":"It is fast.","steps":["Change `a.rs`","Two\nlines"],"avoid":["b.rs"],"done":"x"},
+            {"title":"Old","brief":"Do it.","why":"So.","done":"x"}]));
+        assert_eq!(
+            found[0].brief,
+            "**Today:** It is slow.\n\n**Afterwards:** It is fast.\n\n## What to do\n\n- Change `a.rs`\n- Two lines\n\n## What to leave alone\n\n- b.rs\n\nWhy: It helps."
+        );
+        assert_eq!(found[1].brief, "Do it.\n\nWhy: So.");
     }
     #[test]
     fn visions_have_rules() {
