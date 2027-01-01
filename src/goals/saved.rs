@@ -142,6 +142,13 @@ pub(super) fn offer(c: &Connection, runners: &[Runner]) -> Result<String> {
         rows.trim_end()
     ))
 }
+/// Give one new instructions.
+pub(super) fn rework(tx: &Transaction, id: i64, how: &str) -> Result<()> {
+    drafts::ended(tx, id, how)?;
+    let sql = "UPDATE saved SET how=?,changed=? WHERE id=?";
+    tx.execute(sql, params![how, now(), id])?;
+    Ok(())
+}
 impl Store {
     /// All of them with their record: the tasks since the last change of how they work, as the
     /// scorecard counts them.
@@ -152,7 +159,9 @@ impl Store {
             (SELECT count(*) FROM outcomes WHERE who=s.id AND at>=s.changed AND retries=0
              AND result NOT IN ('limited','asked','cancelled')) fresh,
             (SELECT count(*) FROM outcomes WHERE who=s.id AND at>=s.changed AND retries=0
-             AND result='passed') passed
+             AND result='passed') passed,
+            (SELECT json_object('fresh',fresh,'passed',passed) FROM versions WHERE saved=s.id AND how!=s.how
+             ORDER BY id DESC LIMIT 1) before
             FROM saved s WHERE NOT gone ORDER BY name COLLATE NOCASE";
         collect(&self.db.lock().unwrap(), sql, [], |r| {
             let s = saved(r)?;
@@ -160,7 +169,8 @@ impl Store {
                 json!({"id":r.get::<_, i64>("id")?,"name":s.name,"good":s.good,"how":s.how,
                 "agent":s.agent,"model":s.model,"write":s.write,"open":r.get::<_, i64>("open")?,
                 "fresh":r.get::<_, i64>("fresh")?,"passed":r.get::<_, i64>("passed")?,
-                "changed":r.get::<_, i64>("changed")?}),
+                "changed":r.get::<_, i64>("changed")?,
+                "before":decode::<Value>(r.get::<_, Option<String>>("before")?.unwrap_or_default())}),
             )
         })
     }
@@ -181,6 +191,11 @@ impl Store {
                     tx.query_row(sql, [], |r| r.get(0))?
                 }
             };
+            let sql = format!("SELECT NOT({}) FROM saved WHERE id=?1", ANEW);
+            let row = params![id, 0, s.how, s.agent, s.model, s.write];
+            if tx.query_row(&sql, row, |r| r.get(0)).optional()? == Some(true) {
+                drafts::ended(tx, id, &s.how)?
+            }
             let sql = format!(
                 "UPDATE saved SET name=?1,good=?2,how=?3,agent=?4,model=?5,write=?6,
                  changed=iif({ANEW},changed,?7) WHERE id=?8 AND NOT gone"

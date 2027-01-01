@@ -1239,6 +1239,17 @@ fn show_inbox(v: &Value, look: Look) -> String {
                 let text = s(i, "text") + "\nChoose agents in the settings of the goal";
                 (text, format!("done {id}"))
             }
+            "better" => {
+                head("Saved agent", &s(i, "title"));
+                let text = format!(
+                    "{} of its last {} tasks failed the first time. {}\nNew instructions:\n{}",
+                    int(i, "failed"),
+                    int(i, "of"),
+                    s(i, "text"),
+                    s(i, "how")
+                );
+                (text + "\nDecide about it in Tyrant", String::new())
+            }
             "watch" => {
                 head("Kept alive", &place(""));
                 let text = match int(i, "rounds") {
@@ -1413,8 +1424,15 @@ fn show_agents(v: &Value) -> String {
             0 => String::new(),
             n => format!(" · {} of {n} passed first time", int(a, "passed")),
         };
+        let before = match int(&a["before"], "fresh") {
+            0 => String::new(),
+            n => format!(
+                " · before the last change {} of {n}",
+                int(&a["before"], "passed")
+            ),
+        };
         format!(
-            "{}\n    {}\n    {by} · {edits}{record}\n",
+            "{}\n    {}\n    {by} · {edits}{record}{before}\n",
             s(a, "name"),
             s(a, "good")
         )

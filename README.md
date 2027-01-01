@@ -138,6 +138,11 @@ like, which provider and model it needs. "Add five to start with" gives you
   names none goes to any agent of the goal.
 - Each one shows how many of its tasks passed the first time since you last
   changed how it works, so you can see whether a change helped.
+- **They get better.** When three of its last six tasks failed the first time, an
+  agent looks at what went wrong and proposes new instructions. A card shows what
+  would change, and you use it, edit it first or keep what you have. The record
+  starts again with each version, next to the one before, and **Go back** returns
+  to that. If the instructions were not the reason, you are not asked.
 - In **New agent** they set up a conversation: the instructions follow your task.
 - Only you can change the library. Reviews do not use it yet.
 

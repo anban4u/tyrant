@@ -142,6 +142,20 @@ operator manages; sessions are detail underneath it.
   every ten minutes. What is not known counts as different. Two goals may still
   use different accounts, because the human chose them. Goals from before keep
   the first account they had.
+- **Saved agents improve from their record** (`src/goals/drafts.rs`). Each failed
+  first attempt keeps what it was told. Three among the last six tasks since the
+  instructions changed, or since the human last decided, add one task of the kind
+  `improve` to the goal where the last one failed. Crashes, limits, questions and
+  merge conflicts do not count. Its prompt has the instructions, earlier versions
+  with their records, and the failures, all quoted: also those from other goals,
+  so the provider that writes the proposal may see parts of them. The answer is a
+  proposal and never more, because it comes from text that agents wrote. It is
+  dropped if the instructions changed meanwhile, and a run that fails is never
+  retried or reported to the human. `versions` has the record of every version.
+- **Plugins with a workflow of their own are off** for the agents of goals, by
+  `--settings` for that run only. Superpowers is the one that is known: it has an
+  agent ask, plan and hand out work, which Tyrant does. Sessions started with New
+  agent keep it.
 - **Goals that are kept alive** (`src/goals/watch.rs`) have a row in `watches`: the
   command, the instruction, the interval and what the last look found. A look is
   due when its time has come and no task is open. The thread that lands a goal's

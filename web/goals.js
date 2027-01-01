@@ -335,6 +335,8 @@ const changes = {
     goalAction('update', { id: t.goal, budget: Math.min(MOST, Math.max(t.budget, t.used) + 100) }),
   merge: (t) => goalAction('merge', { id: t.goal }),
   look: (t) => goalAction('look', { id: t.goal }),
+  'use-draft': (t) => goalAction('use-draft', { draft: t.draft }),
+  'keep-agent': (t) => goalAction('keep-agent', { draft: t.draft }),
   allow: decideApproval('accept'),
   decline: decideApproval('decline'),
   'resume-account': ({ machine, agent, profile }) =>
@@ -386,6 +388,7 @@ const visits = {
       (e) => toast(e.message),
     ),
   instruction: (t) => openEachDialog(t),
+  'edit-draft': (t) => openLibrary({ id: t.agentId, how: t.how }),
   share: () => openShareDialog(),
   diff: (t) => openDiff(t.goal, t.n, t.n ? '#' + t.n + ' ' + t.title : t.goalTitle),
   session: (t) => openSession(t.session, 'all'),
@@ -598,6 +601,18 @@ const cards = {
     visit: actButton('open', 'Open'),
     last: actButton('settings', 'Settings') + actButton('done', 'Mark goal done'),
   }),
+  better: (i) => ({
+    pill: pill('s1', 'Saved agent'),
+    main: '“' + i.title + '” could work better',
+    list:
+      '<p class="soft">' +
+      esc(i.failed + ' of its last ' + i.of + ' tasks failed the first time. ' + i.text) +
+      '</p><p class="rewrite">' +
+      rewrite(i.was, i.how) +
+      '</p>',
+    change: actButton('use-draft', 'Use it', 'primary') + actButton('keep-agent', 'Keep as it is'),
+    last: actButton('edit-draft', 'Edit first'),
+  }),
   budget: (i) => ({
     pill: pill('s0', 'Task limit'),
     main: 'This goal reached its limit of ' + plural(i.budget, 'task') + (i.daily ? ' a day' : ''),
@@ -680,6 +695,39 @@ const cards = {
     visit: actButton('session', 'Open session'),
   }),
 };
+/** What changes from one text to another, sentence by sentence. */
+function rewrite(was, now) {
+  const parts = (text) => text.match(/\n|[^.!?\n]+(?:[.!?]+|(?=\n)|$)[ ]*|[.!?]+[ ]*/g) || [];
+  const a = parts(was),
+    b = parts(now),
+    put = (tag, all) => (all.length ? '<' + tag + '>' + esc(all.join('')) + '</' + tag + '>' : '');
+  if (a.length * b.length > 1e6) return put('del', a) + '\n' + put('ins', b);
+  const same = (i, j) => a[i].trim() === b[j].trim();
+  // The length of what both have in common from here on.
+  const left = Array.from({ length: a.length + 1 }, () => new Uint32Array(b.length + 1));
+  for (let i = a.length - 1; i >= 0; i--)
+    for (let j = b.length - 1; j >= 0; j--)
+      left[i][j] = same(i, j) ? left[i + 1][j + 1] + 1 : Math.max(left[i + 1][j], left[i][j + 1]);
+  let out = '',
+    gone = [],
+    come = [];
+  const flush = () => {
+    out += put('del', gone) + put('ins', come);
+    gone = [];
+    come = [];
+  };
+  for (let i = 0, j = 0; i < a.length || j < b.length; ) {
+    if (i < a.length && j < b.length && same(i, j)) {
+      flush();
+      out += esc(b[j]);
+      i++;
+      j++;
+    } else if (j >= b.length || (i < a.length && left[i + 1][j] >= left[i][j + 1])) gone.push(a[i++]);
+    else come.push(b[j++]);
+  }
+  flush();
+  return out;
+}
 function cardMarkup(i) {
   const c = cards[i.kind](i);
   const actions = canChange() ? c.change + (c.visit || '') + (c.last || '') : c.visit || '';
@@ -689,7 +737,7 @@ function cardMarkup(i) {
     '<span class="where">' +
     (i.goal
       ? '<a href="#/goal/' + esc(i.goal) + '">' + esc(i.goalTitle) + '</a>'
-      : i.session
+      : i.session || i.draft
         ? '<span>' + esc(i.title) + '</span>'
         : '') +
     (i.task && i.count === 1 ? '<i aria-hidden="true">›</i><span>#' + i.task + ' ' + esc(i.title) + '</span>' : '') +
@@ -1334,7 +1382,7 @@ function taskChips(t) {
   return (
     (t.who ? pill('s3', t.who) : '') +
     (runner ? pill('s3', runnerName(runner)) : waiting && !t.who ? pill('s3', 'Any') : '') +
-    (t.kind === 'plan' ? pill('s3', 'Plan') : t.kind === 'review' ? pill('s3', 'Review') : '') +
+    (t.kind === 'plan' ? pill('s3', 'Plan') : t.kind === 'review' ? pill('s3', 'Review') : t.kind === 'improve' ? pill('s3', 'Improve') : '') +
     pill(tone, label)
   );
 }
@@ -2637,12 +2685,18 @@ function showLibrary() {
             a.write ? 'may edit files' : 'read-only',
             a.open && plural(a.open, 'open task'),
             a.fresh && a.passed + ' of ' + plural(a.fresh, 'task') + ' passed first time',
+            a.before && 'before the last change ' + a.before.passed + ' of ' + a.before.fresh,
           ]
             .filter(Boolean)
             .join(' · '),
         ) +
         '</small></div>' +
-        (canChange() ? '<div>' + actButton('edit', 'Edit', 'quiet') + actButton('delete', 'Delete', 'quiet') + '</div>' : '') +
+        (canChange()
+          ? '<div>' +
+            (a.before ? actButton('back', 'Go back', 'quiet') : '') +
+            actButton('edit', 'Edit', 'quiet') + actButton('delete', 'Delete', 'quiet') +
+            '</div>'
+          : '') +
         '</li>',
     ]),
   );
@@ -2668,12 +2722,16 @@ $('savedAgent').onchange = () => {
   $('savedModel').disabled = !$('savedAgent').value;
   if (!$('savedAgent').value) $('savedModel').value = '';
 };
-$('openLibrary').onclick = async () => {
+/** With `draft`, the form has other instructions for one of them. */
+async function openLibrary(draft = null) {
   await loadLibrary();
   showLibrary();
-  editSaved();
+  const agent = library.find((a) => a.id === draft?.id);
+  editSaved(agent && { ...agent, how: draft.how });
   $('libraryDialog').showModal();
-};
+  if (agent) $('savedHow').focus();
+}
+$('openLibrary').onclick = () => openLibrary();
 $('addSaved').onclick = () => editSaved(null, true);
 $('cancelSaved').onclick = () => editSaved();
 $('addStarters').onclick = async () => {
@@ -2692,6 +2750,17 @@ $('savedRows').onclick = async (e) => {
   if (!b) return;
   const agent = library.find((a) => String(a.id) === b.closest('li').dataset.key);
   if (b.dataset.do === 'edit') return editSaved(agent);
+  if (b.dataset.do === 'back') {
+    if (!confirm('Return “' + agent.name + '” to its instructions before the last change?')) return;
+    try {
+      await goalAction('restore-agent', { agentId: agent.id });
+    } catch (e) {
+      toast(e.message);
+    }
+    editSaved();
+    await loadLibrary();
+    return showLibrary();
+  }
   const open = agent.open ? ' Its ' + plural(agent.open, 'open task') + ' will still use it.' : '';
   if (!confirm('Delete “' + agent.name + '”?' + open)) return;
   try {

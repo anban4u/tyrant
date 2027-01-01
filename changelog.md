@@ -4,6 +4,10 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 08:30 Saved agents improve: after three failures among the last six tasks an agent
+  proposes new instructions, which the human uses, edits or declines
+  (`src/goals/drafts.rs`). Each version has its own record, and Go back returns to
+  the one before. Agents of goals run without the Superpowers plugin.
 - 08:18 Goals that are kept alive: a command or an agent looks again and again, and
   work starts only when something is wrong (`src/goals/watch.rs`, **Keep alive**,
   `tyrant goal watch`, `--watch`, `--then`, `--every`). The card of a goal offers the

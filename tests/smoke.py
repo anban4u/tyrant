@@ -41,6 +41,8 @@ def work(prompt):
  own,title=task(prompt)
  answer=re.search('^Answer: (.*)',own,re.M)
  done=dict(status='done',summary='Finished: '+title,notes=['note from '+title])
+ if 'This is a task about instructions' in own:
+  return dict(status='done',summary='It guessed where it should have looked.',how='Look at the source, and say where.\nNever guess.')
  pause=re.search(r'\[fake:sleep:(\d+)\]',own)
  if pause:time.sleep(int(pause.group(1)))
  # Files to write: from a marker, or by the title of the task.
@@ -83,6 +85,7 @@ def work(prompt):
    done['tasks']=[dict(title='Step one',brief='First'),dict(title='Step two',brief='Second',after=[1]),dict(title='Step three',brief='Third',after=[1,2])]
   return done
  if '[fake:fail]' in own:sys.exit(1)
+ if '[fake:giveup]' in own:return dict(status='failed',summary='The page names no source')
  if '[fake:slow]' in own:time.sleep(2)
  asks=re.search(r'\[fake:ask(?::([^\]]*))?\]',own)
  if asks:
@@ -359,6 +362,8 @@ CODEX=dict(agent='Codex',profile='',model='')
 CLAUDE=dict(agent='Claude Code',profile='',model='')
 # What keeps the settings of a project away from Claude Code.
 OWN=['--setting-sources','user','--strict-mcp-config']
+# Plugins with a workflow of their own are off for the agents of goals.
+OFF=['--settings',json.dumps(dict(enabledPlugins={'superpowers@'+m:False for m in ('claude-plugins-official','superpowers-marketplace')}),separators=(',',':'))]
 def create(title,*briefs,**data):
     data=dict(dict(action='create',title=title,brief='Test goal',cwd='.',write=False,maxAgents=8,review=False,plan=False,runners=[CODEX,CLAUDE]),**data)
     return goal(**dict(dict(tasks=[dict(title=f'{title} {i}',brief=b) for i,b in enumerate(briefs,1)]),**data))['id']
@@ -1147,9 +1152,9 @@ def trees(root,data):
         own=['Bash(cargo test:*)','Bash(npm run lint:*)']
         used=[json.loads((data/'runs'/f'{review}-{n}-1'/'spec.json').read_text()) for n in (1,2,3)]
         assert used[0]['cwd']==str(tree/review/'app') and not used[0]['write']
-        assert argv[used[0]['cwd']]==[*OWN,'--allowedTools',*own]
+        assert argv[used[0]['cwd']]==[*OWN,*OFF,'--allowedTools',*own]
         rows=[r['args'] for r in map(json.loads,(root/'argv').read_text().splitlines()) if r['cwd']==seen['cwd']]
-        assert rows==[[*OWN,'--allowedTools',*own],[*OWN,'--allowedTools',*[f'Bash(git {x}:*)' for x in ('diff','log','show')],*own]]
+        assert rows==[[*OWN,*OFF,'--allowedTools',*own],[*OWN,*OFF,'--allowedTools',*[f'Bash(git {x}:*)' for x in ('diff','log','show')],*own]]
         # Cancelling stops a check and leaves nothing behind.
         until(lambda:pid.exists() and pid.read_text().strip())
         assert states(halt)==['running']
@@ -1347,6 +1352,40 @@ def library(root,data):
         assert len(api('agents')['agents'])==1
         goal(400,**dict(ok,name='No'))
 
+def failing(name,count=3):
+    """Work of a saved agent that fails the first time, until it is given up."""
+    g=create(f'Work of {name}',runners=[CODEX,CLAUDE],tasks=[dict(title=f'Read page {i}',brief='[fake:giveup]',agent=name) for i in range(count)])
+    until(lambda:states(g)==['failed']*count+['done'])
+    return g
+def better(root,data):
+    """A saved agent whose work fails gets better instructions, if the human wants them."""
+    def tyrant(*args,code=0):return command(root,*args,code=code)
+    def proposals():return [i for i in api('overview')['inbox'] if i['kind']=='better']
+    with served(root,'--max-agents','16'):
+        how='Look at the source.\nNever guess.'
+        a=goal(action='save-agent',name='Check claims',good='Whether a text is true',how=how)['agentId']
+        g=failing('Check claims')
+        t=api('task',id=g,n=4)['task']
+        assert (t['kind'],t['title'])==('improve','Improve \u201cCheck claims\u201d') and '3 of its last 3 tasks' in t['brief']
+        [card]=proposals()
+        assert card['was']==how and card['how'].startswith('Look at the source, and say where.')
+        out=tyrant('inbox')
+        assert 'Saved agent  Check claims' in out and '3 of its last 3 tasks failed the first time. It guessed' in out
+        assert api('agents')['agents'][0]['how']==how
+        goal(action='use-draft',draft=card['draft'])
+        goal(400,action='use-draft',draft=card['draft'])
+        goal(400,action='keep-agent')
+        [now]=api('agents')['agents']
+        assert now['how']==card['how'] and now['fresh']==0 and now['before']==dict(fresh=3,passed=0) and not proposals()
+        g=create('Better',runners=[CLAUDE],tasks=[dict(title='Read',brief='plain',agent='Check claims')])
+        settle(g,'done')
+        assert '1 of 1 passed first time \u00b7 before the last change 0 of 3' in tyrant('agents')
+        goal(action='restore-agent',agentId=a)
+        assert api('agents')['agents'][0]['how']==how
+        failing('Check claims')
+        goal(action='keep-agent',draft=proposals()[0]['draft'])
+        assert not proposals() and api('agents')['agents'][0]['how']==how
+
 def kept(root,data):
     """Goals that are kept alive: a command that fails starts work, and the human merges it."""
     def tyrant(*args,code=0):return command(root,*args,code=code)
@@ -1443,6 +1482,12 @@ def kept(root,data):
         seen(b,'holds')
         assert not inbox(b)
 
+def improved(width,root):
+    """Two proposals for saved agents, for the browser check."""
+    for name in ('Check claims','Find the cause'):
+        goal(action='save-agent',name=name,good='Whether a text is true',how='Look at the source.\nNever guess.')
+        failing(name)
+    return dict(ids={})
 def living(width,root):
     """Goals that are kept alive, in the states that the page has for them, for the browser check."""
     data=root/'.tyrant'
@@ -1514,7 +1559,7 @@ def reviewing(root,data):
             r,=[r for r in map(json.loads,(mill/'reviews').read_text().splitlines()) if '# Goal: '+title in r['prompt']]
             assert f'git diff tyrant/{g}...HEAD' in r['prompt'] and '+look here' in r['prompt'] and r['cwd'].endswith(g+'-2-1/app')
             args,=[r['args'] for r in map(json.loads,(mill/'argv').read_text().splitlines()) if g in r['cwd']]
-            assert args==[*OWN,'--allowedTools',*[f'Bash(git {x}:*)' for x in ('diff','log','show')]]
+            assert args==[*OWN,*OFF,'--allowedTools',*[f'Bash(git {x}:*)' for x in ('diff','log','show')]]
             assert git(top,'show',f'tyrant/{g}:app/{title}.txt')=='look here'
         settle(half,'failed')
         assert 'half.txt' in api('goal-diff',id=half,n=1)['stat']
@@ -2297,7 +2342,7 @@ def browser(width,part,*command):
                 # A folder for the suggestions of the dialog.
                 (root/'workspace/lately').mkdir()
                 (root/'.codex/sessions'/f'rollout-{B[:-1]}3.jsonl').write_text(json.dumps(dict(type='session_meta',timestamp='2020-01-01T10:00:00Z',payload=dict(id=B[:-1]+'3',cwd=str(root/'workspace/lately'))))+'\n'+json.dumps(dict(type='response_item',timestamp='2020-01-01T10:00:00Z',payload=dict(type='message',role='user',content='Look at the invoices')))+'\n')
-            seeds=json.dumps(dict(root=str(root)) if part in ('machines','library') else matters(width) if part=='attention' else lists(width,root) if part=='each' else shared(root) if part=='share' else living(width,root) if part=='kept' else dict(board(width,root/'.tyrant'),root=str(root)))
+            seeds=json.dumps(dict(root=str(root)) if part in ('machines','library') else matters(width) if part=='attention' else lists(width,root) if part=='each' else shared(root) if part=='share' else living(width,root) if part=='kept' else improved(width,root) if part=='better' else dict(board(width,root/'.tyrant'),root=str(root)))
             p=subprocess.Popen([*command,base,width,part],env=dict(os.environ,TYRANT_GOALS=seeds))
             try:
                 while p.poll() is None:
@@ -2343,7 +2388,7 @@ def leave(*_):
     sys.exit(1)
 
 # The longest first, so that none of them is left to run alone at the end.
-PARTS=dict(cli=cli,library=library,kept=kept,share=share,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,again=again,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
+PARTS=dict(cli=cli,library=library,better=better,kept=kept,share=share,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,again=again,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
 def main():
     args=sys.argv[1:]
     if args[:1]==['demo']:return demo(int((args[1:] or [4318])[0]))
@@ -2351,7 +2396,7 @@ def main():
     if args[:1]==['browser']:browser(*args[1:])
     elif args and args[0] in PARTS:
         with home() as root:PARTS[args[0]](root,root/'.tyrant')
-    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Attention at','attention'),('Width','all'),('Machines at','machines'),('Items at','each'),('Library at','library'),('Kept alive at','kept'),('Sharing at','share')) for w in ('1360','768','390')})
+    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Attention at','attention'),('Width','all'),('Machines at','machines'),('Items at','each'),('Library at','library'),('Kept alive at','kept'),('Better at','better'),('Sharing at','share')) for w in ('1360','768','390')})
     else:
         together({name:[name] for name in PARTS})
         print('Tyrant smoke checks passed')

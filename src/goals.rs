@@ -18,6 +18,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+mod drafts;
 mod each;
 mod rules;
 mod saved;
@@ -112,6 +113,9 @@ PRAGMA user_version=1;"#;
 /// `saved` is the library of agents, see `Saved`, where `changed` is when one last became another.
 /// `watches` are the goals that are kept alive, see `Watch`: when the `next` look is due, what the
 /// last one found, how often in a row it failed and led to work, and the `last` task of those.
+/// `versions` are earlier instructions of saved agents, with their record. `drafts` are better ones
+/// that an agent was `asked` for by task `n` and `made`, until the human `used` them or `kept` what
+/// there `was`. `none` came of the others.
 const EXTRA: &str = "CREATE INDEX IF NOT EXISTS events_kind ON events(kind,at,goal);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,goal TEXT NOT NULL,n INTEGER NOT NULL);
 INSERT OR IGNORE INTO sessions SELECT session,goal,n FROM tasks WHERE session!='';
@@ -149,7 +153,12 @@ CREATE TABLE IF NOT EXISTS saved(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT 
 CREATE TABLE IF NOT EXISTS watches(goal TEXT PRIMARY KEY,minutes INTEGER NOT NULL,probe TEXT NOT NULL,
  task TEXT NOT NULL,next INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL DEFAULT '',
  strikes INTEGER NOT NULL DEFAULT 0,rounds INTEGER NOT NULL DEFAULT 0,last INTEGER NOT NULL DEFAULT 0,
- text TEXT NOT NULL DEFAULT '',at INTEGER NOT NULL DEFAULT 0);";
+ text TEXT NOT NULL DEFAULT '',at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS versions(id INTEGER PRIMARY KEY AUTOINCREMENT,saved INTEGER NOT NULL,
+ how TEXT NOT NULL,fresh INTEGER NOT NULL,passed INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS drafts(id INTEGER PRIMARY KEY AUTOINCREMENT,saved INTEGER NOT NULL,
+ goal TEXT NOT NULL,n INTEGER NOT NULL,state TEXT NOT NULL,was TEXT NOT NULL,how TEXT NOT NULL DEFAULT '',
+ why TEXT NOT NULL DEFAULT '',at INTEGER NOT NULL,failed INTEGER NOT NULL,tasks INTEGER NOT NULL);";
 /// The first accounts were all on this computer, and their key did not say so. The table is made
 /// again by `EXTRA`.
 const OLD_ACCOUNTS: &str = "BEGIN; ALTER TABLE accounts RENAME TO old_accounts;";
@@ -210,11 +219,13 @@ const COLUMNS: [(&str, &str, &str); 37] = [
     ("tasks", "who", "INTEGER NOT NULL DEFAULT 0"),
 ];
 /// The same for the tables of `EXTRA`. `asked` is the whole question that a rule answers, and
-/// `absent` says that an account rests because its agent is not installed.
-const LATER: [(&str, &str, &str); 3] = [
+/// `absent` says that an account rests because its agent is not installed. `why` is what a failed
+/// attempt was told.
+const LATER: [(&str, &str, &str); 4] = [
     ("rules", "asked", "TEXT NOT NULL DEFAULT ''"),
     ("accounts", "absent", "INTEGER NOT NULL DEFAULT 0"),
     ("outcomes", "who", "INTEGER NOT NULL DEFAULT 0"),
+    ("outcomes", "why", "TEXT NOT NULL DEFAULT ''"),
 ];
 const PROPOSED: &str = "UPDATE tasks SET theirs=1 WHERE origin IN ('plan','work')
     OR goal IN (SELECT id FROM goals WHERE state='suggested');";
@@ -496,6 +507,8 @@ pub struct Report {
     pub options: Vec<String>,
     pub tasks: Vec<NewTask>,
     pub verdict: String,
+    /// New instructions for a saved agent.
+    pub how: String,
     /// There was no valid report. The summary is the end of the reply, or a generic failure.
     pub unreported: bool,
 }
@@ -964,6 +977,7 @@ pub fn parse_report(text: &str, exit_ok: bool) -> Report {
         options: vec![],
         tasks: vec![],
         verdict: String::new(),
+        how: String::new(),
         unreported: false,
     };
     let v = block(text).unwrap_or_default();
@@ -991,6 +1005,7 @@ pub fn parse_report(text: &str, exit_ok: bool) -> Report {
     };
     r.summary = st(&v["summary"], 4000);
     r.notes = strings(&v["notes"], 20, 500);
+    r.how = st(&v["how"], 40_000);
     let ask = &v["ask"];
     r.question = st(
         if ask.is_string() {
@@ -1458,6 +1473,11 @@ fn missing(tx: &Transaction, id: &str, t: &Task, why: &str) -> Result<()> {
 /// up. Work that no review could check needs the human.
 fn fail(tx: &Transaction, goal: &str, t: &Task, reason: &str, feedback: &str) -> Result<()> {
     scores::note(tx, goal, t, reason)?;
+    let sql = "UPDATE outcomes SET why=? WHERE run=? AND result=? AND why=''";
+    tx.execute(sql, params![clip(feedback, 1000), t.run, reason])?;
+    if t.who != 0 {
+        drafts::consider(tx, goal, t)?
+    }
     tx.execute(
         "UPDATE tasks SET attempts=attempts+1,feedback=?,land=0 WHERE goal=? AND n=?",
         params![feedback, goal, t.n],
@@ -1784,6 +1804,10 @@ fn cards(c: &Connection, goals: &[Value]) -> Result<(Vec<Value>, usize)> {
         let id = id.as_str().unwrap_or("").to_owned();
         behind += 1;
         all.push(((2, at.as_i64().unwrap_or(0), id, 0), card))
+    }
+    for (i, (at, card)) in drafts::cards(c)?.into_iter().enumerate() {
+        behind += 1;
+        all.push(((4, at, String::new(), i as i64), card))
     }
     let mut finished = vec![];
     let mut whole = c.prepare_cached(&format!("{VIEW} {WHOLE}"))?;
@@ -3126,6 +3150,10 @@ impl Store {
             }
             if let Some(at) = end.limited {
                 return postpone(tx, id, &t, at, &end.error);
+            }
+            if t.kind == "improve" {
+                drafts::finished(tx, id, &t, &r)?;
+                return finish(tx, id);
             }
             for text in &r.notes {
                 let text = &undecided(text);

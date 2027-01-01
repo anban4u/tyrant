@@ -46,6 +46,9 @@ const KEEP_DAYS: i64 = 30;
 const QUIET: u64 = 10;
 /// Claude Code then ignores what the project itself wants it to run or allow.
 const OWN_SETTINGS: [&str; 3] = ["--setting-sources", "user", "--strict-mcp-config"];
+/// Plugins that bring a workflow of their own. They would have an agent ask, plan and hand out work,
+/// which Tyrant does. The human's own sessions keep them.
+const PLUGINS: &str = r#"{"enabledPlugins":{"superpowers@claude-plugins-official":false,"superpowers@superpowers-marketplace":false}}"#;
 /// What a reviewer in Claude Code may run to see the change.
 const LOOK: [&str; 3] = ["git diff", "git log", "git show"];
 
@@ -131,6 +134,9 @@ fn agent(dir: &Path) -> Result<i32> {
         let trust = spec["trust"] == true && kind != "review";
         if !trust || trees.as_ref().is_some_and(|t| !t.plain(get("place"))) {
             cmd.args(OWN_SETTINGS);
+        }
+        if !matches!(kind, "turn" | "follow-up") {
+            cmd.args(["--settings", PLUGINS]);
         }
         let look = if sees { &LOOK[..] } else { &[] };
         let own = spec["commands"].as_array().into_iter().flatten();

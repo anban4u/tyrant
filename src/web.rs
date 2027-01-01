@@ -920,6 +920,11 @@ impl App {
                     .map(|n| json!({"agentId":n}))
                     .map_err(|e| e.to_string());
             }
+            "use-draft" | "keep-agent" => {
+                let draft = b["draft"].as_i64().ok_or("Unknown proposal")?;
+                store.decide_draft(draft, action == "use-draft")
+            }
+            "restore-agent" => store.go_back(b["agentId"].as_i64().ok_or("Unknown agent")?),
             "remove-agent" => store.remove_agent(b["agentId"].as_i64().ok_or("Unknown agent")?),
             "add-rule" => {
                 return store

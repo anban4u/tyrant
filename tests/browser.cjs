@@ -779,6 +779,42 @@ const width = Number(process.argv[3]);
       assert.match(confirmed.join(), /^Delete the rule “Which currency/);
       await click('#rulesDialog [data-close]');
     }
+    // Better instructions for saved agents.
+    async function better() {
+      const of = (name) => page.locator('#inbox article').filter({ hasText: '“' + name + '” could work better' });
+      await page.goto(process.argv[2] + '/#/command');
+      const claims = of('Check claims'),
+        cause = of('Find the cause');
+      await claims.waitFor();
+      assert.match(await claims.innerText(), /3 of its last 3 tasks failed the first time\. It guessed/);
+      assert.equal(await claims.locator('del').innerText(), 'Look at the source.');
+      assert.equal(await claims.locator('ins').innerText(), 'Look at the source, and say where.');
+      assert.match(await claims.locator('.rewrite').innerText(), /\nNever guess\.$/);
+      await fitsIn('#inbox');
+      await targets('#inbox');
+      await shot('better');
+      await claims.locator('[data-do=use-draft]').click();
+      await gone(claims);
+      await cause.locator('[data-do=edit-draft]').click();
+      await page.waitForSelector('#libraryDialog[open]');
+      assert.equal(await page.inputValue('#savedName'), 'Find the cause');
+      assert.equal(await page.inputValue('#savedHow'), 'Look at the source, and say where.\nNever guess.');
+      await page.fill('#savedHow', 'Look twice.');
+      await click('#saveSaved');
+      const row = page.locator('#savedRows li').filter({ hasText: 'Find the cause' });
+      await row.locator('small:text("before the last change 0 of 3")').waitFor();
+      await fitsIn('#libraryDialog');
+      await targets('#libraryDialog');
+      await shot('betterrows');
+      confirmed.length = 0;
+      await row.locator('[data-do=back]').click();
+      await until(async () => !(await row.locator('[data-do=back]').count()));
+      assert.match(confirmed.join(), /^Return “Find the cause” to its instructions/);
+      await row.locator('[data-do=edit]').click();
+      assert.equal(await page.inputValue('#savedHow'), 'Look at the source.\nNever guess.');
+      await click('#libraryDialog [data-close]');
+      await gone(cause);
+    }
     // Goals that are kept alive.
     async function living() {
 
@@ -1123,7 +1159,7 @@ const width = Number(process.argv[3]);
       assert.equal(await page.locator('.goalRow .pill:text("Shared")').count(), 1);
     }
     // Checked against servers of their own, at the same time as the rest.
-    const own = { machines, attention, each, library, kept: living, share }[process.argv[4]];
+    const own = { machines, attention, each, library, kept: living, better, share }[process.argv[4]];
     if (own) {
       await own();
       assert.deepEqual(errors, []);
