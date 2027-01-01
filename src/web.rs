@@ -2,7 +2,8 @@ use crate::{
     agents::{self, Jobs},
     connect, files,
     goals::{
-        self, Decided, Each, Edit, Goal, NewTask, RuleEdit, Runner, Saved, View, Watch, Which,
+        self, Aim, Decided, Each, Edit, Goal, NewTask, RuleEdit, Runner, Saved, Seen, VISION, View,
+        Watch, Which, labels,
     },
     library::{self, Library, Organization, Session},
     tree::Stat,
@@ -109,15 +110,34 @@ fn instruction(v: &Value) -> Result<String, String> {
         "Enter the task for each item, of up to 16,000 characters",
     )
 }
-fn watch(v: &Value) -> Result<Watch, String> {
-    let watch = Watch {
-        minutes: v["minutes"].as_i64().ok_or("Say how often to look")?,
-        probe: text(
-            &v["check"],
-            0,
-            2000,
-            "Use a check of up to 2,000 characters",
+fn aim(v: &Value) -> Result<Aim, String> {
+    let words = "Use up to 2,000 characters for an aim";
+    let command = "Use a command of up to 2,000 characters";
+    Ok(Aim {
+        text: text(&v["text"], 0, 2000, words)?,
+        command: text(&v["command"], 0, 2000, command)?,
+        taste: flag(&v["taste"])?.unwrap_or(false),
+        live: flag(&v["live"])?.unwrap_or(false),
+    })
+}
+/// The human says what is missing from an aim, by its place.
+fn missing(v: &Value) -> Result<Seen, String> {
+    Ok(Seen {
+        aim: v["aim"].as_u64().ok_or("Unknown aim")? as usize,
+        met: false,
+        text: text(
+            &v["text"],
+            1,
+            4000,
+            "Say what is missing, in up to 4,000 characters",
         )?,
+    })
+}
+fn watch(v: &Value) -> Result<Watch, String> {
+    let aims = v["aims"].as_array().map_or(&[][..], |all| all);
+    let watch = Watch {
+        minutes: v["minutes"].as_i64().unwrap_or(0),
+        aims: aims.iter().map(aim).collect::<Result<_, _>>()?,
         task: text(
             &v["task"],
             0,
@@ -549,7 +569,7 @@ impl App {
             if i["kind"] == "ask" {
                 i["scope"] = json!(self.around(string(i, "goal")))
             }
-            if i["kind"] == "finished"
+            if (i["kind"] == "finished" || i["kind"] == "taste")
                 && let Some(base) = isolated.get(string(i, "goal"))
                 && let Some(changes) = self.changes(string(i, "goal"))
                 && changes["files"] != 0
@@ -772,6 +792,14 @@ impl App {
             follow: choice(&b["follow"], "run")?,
             approve: choice(&b["approve"], "auto")?,
             trust: flag(&b["trust"])?,
+            vision: some("vision")
+                .map(|v| text(v, 0, 20, "Unknown vision"))
+                .transpose()?,
+            labels: some("labels")
+                .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
+                .transpose()
+                .map_err(|_| "Invalid labels")?
+                .map(|all| labels(&all)),
             watch: match &b["watch"] {
                 Value::Null => None,
                 Value::Bool(false) => Some(None),
@@ -818,6 +846,12 @@ impl App {
                     suggested: flag(&b["suggested"])?.unwrap_or(false),
                     trust: e.trust.unwrap_or(false),
                     watch: e.watch.flatten(),
+                    vision: e.vision.unwrap_or_default(),
+                    labels: e.labels.unwrap_or_default(),
+                    kind: match string(b, "kind") {
+                        kind @ ("" | VISION) => kind.into(),
+                        _ => return Err("Unknown kind of goal".into()),
+                    },
                     by: text(&b["by"], 0, 80, "Use a name of up to 80 characters")?,
                     ..Default::default()
                 };
@@ -831,8 +865,9 @@ impl App {
                         .collect::<Result<_, _>>()?,
                 };
                 let plan = flag(&b["plan"])?.unwrap_or(false);
-                if goal.suggested && goal.watch.is_some() {
-                    return Err("Only the human can keep a goal alive".into());
+                let lasts = goal.watch.as_ref().is_some_and(|w| w.minutes > 0);
+                if goal.suggested && (lasts || goal.kind == VISION) {
+                    return Err("Only the human can keep a goal alive or have a vision".into());
                 }
                 let each = Some(&b["each"]).filter(|v| !v.is_null()).map(each);
                 let each = each.transpose()?;
@@ -948,6 +983,11 @@ impl App {
             "remove-rule" => store.remove_rule(b["rule"].as_i64().ok_or("Unknown rule")?),
             "merge" => store.merge(id),
             "look" => store.look_now(id),
+            "confirm" => {
+                let all = b["missing"].as_array().map_or(&[][..], |all| all);
+                let all: Vec<_> = all.iter().map(missing).collect::<Result<_, _>>()?;
+                store.confirm(id, &all)
+            }
             "resume-account" => {
                 let [machine, agent, profile] =
                     ["machine", "agent", "profile"].map(|k| string(b, k));

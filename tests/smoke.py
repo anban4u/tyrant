@@ -45,6 +45,13 @@ def work(prompt):
   return dict(status='done',summary='It guessed where it should have looked.',how='Look at the source, and say where.\nNever guess.')
  pause=re.search(r'\[fake:sleep:(\d+)\]',own)
  if pause:time.sleep(int(pause.group(1)))
+ # Aims that need a file, for an agent that judges them or looks for goals.
+ if 'Find out whether this' in own:
+  aims=re.findall(r'^(\d+)\. .*\[fake:needs:([^\]]+)\]',own,re.M)
+  return dict(done,aims=[dict(aim=int(n),met=Path(f).exists(),proof=('Saw ' if Path(f).exists() else 'There is no ')+f) for n,f in aims])
+ if 'what to do next' in own:
+  missing=[f for f in re.findall(r'^Aim \d+: .*\[fake:needs:([^\]]+)\]',own,re.M) if not Path(f).exists()]
+  return dict(done,goals=[dict(title='Make '+f,brief='Add the file.',done=[dict(aim='It is there [fake:needs:'+f+']'),dict(aim='It is a file',command='test -f '+f)],why='The vision needs it',labels=['files'],write=True) for f in missing])
  # Files to write: from a marker, or by the title of the task.
  files=dict(re.findall(r'\[fake:write:([^:\]]+):([^\]]*)\]',own))
  listed=Path.home()/'files.json'
@@ -1396,8 +1403,8 @@ def kept(root,data):
     runs=root/'looks'
     probe=f'pwd >>{runs}; test -f good.txt || {{ echo no good; exit 4; }}'
     with served(root,'--max-agents','16'):
-        every=dict(minutes=60,check=probe,task='[fake:write:good.txt:yes]')
-        for bad in [dict(minutes=0),dict(minutes='1'),dict(minutes=5,check=''),dict(check='',task=''),dict(check='x'*2001)]:
+        every=dict(minutes=60,aims=[dict(text='[fake:write:good.txt:yes]',command=probe)])
+        for bad in [dict(minutes=-1),dict(minutes=5,aims=[dict(text='x')]),dict(aims=[]),dict(task='x'),dict(aims=[{}]),dict(aims=[dict(command='x'*2001)]),dict(aims=[dict(command='x',taste=True)]),dict(aims=[dict(text='x',taste=True)])]:
             goal(400,action='create',title='Bad',cwd='live',runners=[CODEX],watch=dict(every,**bad))
         before=snapshot(top)
         g=isolated('live','Stay good',watch=every)
@@ -1406,14 +1413,14 @@ def kept(root,data):
         look(g)
         settle(g,'done')
         t=api('task',id=g,n=1)['task']
-        assert t['title'].startswith('Fix: pwd') and '> no good' in t['brief'] and 'exit code 4' in t['brief']
+        assert t['title'].startswith('Reach: ') and '> Exit 4. no good' in t['brief'] and '    pwd >>' in t['brief']
         # The work waits for the human, and nobody looks meanwhile.
         seen(g,'merge')
         assert snapshot(top)==before and [i['kind'] for i in inbox(g)]==['finished']
         count=len(runs.read_text().split())
         look(g)
         until(lambda:watch(g)['next']>0)
-        assert len(runs.read_text().split())==count==2 and set(runs.read_text().split())=={str((data/'trees').resolve()/g)}
+        assert len(runs.read_text().split())==count==3 and set(runs.read_text().split())=={str((data/'trees').resolve()/g)}
         goal(action='merge',id=g)
         seen(g,'holds')
         assert not inbox(g) and (top/'good.txt').exists()
@@ -1435,7 +1442,7 @@ def kept(root,data):
         look(g)
         seen(g,'holds')
         untroubled(g)
-        assert [e['text'] for e in api('goal',id=g)['events'] if e['kind']=='watch.holds']==['The command passes again']*2
+        assert [e['text'] for e in api('goal',id=g)['events'] if e['kind']=='watch.holds']==['All aims are met again']*2
         goal(action='state',id=g,state='done')
         until(lambda:[p.name for p in (data/'trees').glob(g+'*') if p.is_dir()]==[])
         look(g)
@@ -1443,36 +1450,37 @@ def kept(root,data):
         assert watch(g)['next']==0
 
         # Work that does not help ends with the human, from the command line here.
-        h=json.loads(tyrant('new','Never good','--watch','echo bad; exit 1','--then','Look into it','--every','1m','--with','codex','--json'))['id']
+        h=json.loads(tyrant('new','Never good','--test','echo bad; exit 1','--every','1m','--with','codex','--json'))['id']
         seen(h,'doubt')
         look(h)
         settle(h,'done')
         until(lambda:watch(h)['state']=='fails' and watch(h)['next']>0)
         until(lambda:edit(data,'UPDATE watches SET next=0 WHERE goal=?',[(h,)]) or watch(h)['state']=='stuck')
         assert states(h)==['done'] and inbox(h)[0]['kind']=='watch' and inbox(h)[0]['rounds']==1
-        assert 'Still failing after 1 try. Exit 1. bad' in tyrant('inbox') and f'watch {h} --now' in tyrant('inbox')
-        assert 'needs the human' in tyrant('wait',h,code=2)
-        assert tyrant('watch',h,'--now','--yes')=='Looking now.'
+        assert 'Not met after 1 try. echo bad; exit 1: Exit 1. bad' in tyrant('inbox') and f'aims {h} --now' in tyrant('inbox')
+        assert 'could not meet every aim' in tyrant('wait',h,code=2)
+        assert tyrant('aims',h,'--now','--yes')=='Testing it now.'
         settle(h,'done','done')
-        assert tyrant('watch',h,'--check','true','--every','15m','--yes')=='Kept alive.'
+        assert tyrant('aims',h,'--test','true','--yes')=='Saved.'
         seen(h,'holds')
-        assert 'holds' in tyrant('show',h) and 'Has to pass: true' in tyrant('show',h)
+        assert all(s in tyrant('show',h) for s in ('all aims met','Has to pass: true','✓ 1. passes: true','Tested again, every 1m'))
         assert tyrant('wait',h).startswith('Nothing to do now. The goal is kept alive.')
-        assert tyrant('watch',h,'--stop','--yes')=='No longer kept alive.'
-        assert watch(h) is None and [i['kind'] for i in inbox(h)]==['finished']
-        tyrant('watch',h,'--now','--yes',code=1)
+        assert tyrant('aims',h,'--every','never','--yes')=='Saved.'
+        seen(h,'holds')
+        assert watch(h)['minutes']==0 and [i['kind'] for i in inbox(h)]==['finished']
+        assert tyrant('wait',h).startswith('Finished.')
 
         # Without a command an agent looks. Agents themselves cannot set this up.
-        a=create('Read along',watch=dict(minutes=15,check='',task='Read the news'))
+        a=create('Read along',watch=dict(minutes=15,task='Read the news'))
         settle(a,'done')
         look(a)
         settle(a,'done','done')
         assert [t['title'] for t in tasks(a)]==['Read the news']*2 and not inbox(a)
-        assert 'Only the human can keep a goal alive' in tyrant('new','x','--then','y','--agent',code=1)
+        assert 'Only the human can keep a goal alive' in tyrant('new','x','--repeat','y','--agent',code=1)
         goal(400,action='create',title='Mine',cwd='live',runners=[CODEX],suggested=True,watch=every)
 
         # A branch that is gone is said, not guessed.
-        b=isolated('live','Follow',watch=dict(every,check='true'))
+        b=isolated('live','Follow',watch=dict(minutes=60,aims=[dict(command='true')]))
         seen(b,'holds')
         git(top,'branch','-m','main','trunk')
         look(b)
@@ -1481,6 +1489,69 @@ def kept(root,data):
         look(b)
         seen(b,'holds')
         assert not inbox(b)
+
+def aimed(root,data):
+    """Aims that a command, an agent and the human verify, and a vision whose goals agents find."""
+    def tyrant(*args,code=0):return command(root,*args,code=code)
+    def watch(g):return api('goal',id=g)['goal']['watch']
+    def seen(g,state):return until(lambda:watch(g)['state']==state and watch(g))
+    top=repository(root,'shop')
+    (root/'files.json').write_text(json.dumps({f'Make {n}.txt':{f'{n}.txt':n} for n in ('fast','clear')}))
+    with served(root,'--max-agents','16'):
+        # What only the human can judge comes last, and the work is merged after that.
+        aims=[dict(text='It has a page [fake:write:page.txt:hi][fake:needs:page.txt]'),dict(command='test -d app'),dict(text='It looks calm [fake:write:calm.txt:yes]',taste=True)]
+        g=isolated('shop','Nice page','Start',watch=dict(aims=aims))
+        w=seen(g,'ask')
+        assert [t['kind'] for t in tasks(g)]==['work','judge','work','judge'] and [(r['aim'],r['met'],r['text']) for r in w['results']]==[(0,True,'Saw page.txt'),(1,True,'')]
+        card,=inbox(g)
+        assert card['kind']=='taste' and [a['aim'] for a in card['asks']]==[2] and card['changes']['files']==1
+        assert 'Your judgment' in tyrant('inbox') and '· 3. It looks calm' in tyrant('show',g) and '(you judge)' in tyrant('show',g)
+        assert 'Only the human can judge' in tyrant('wait',g,code=2)
+        assert tyrant('confirm',g,'--agent',code=1)=="Only the human can do this. It is waiting in Tyrant's inbox."
+        assert tyrant('confirm',g,'--missing','3: Less red','--yes')=='Agents work on it.'
+        until(lambda:len(tasks(g))==6 and watch(g)['state']=='ask')
+        assert 'says what is missing:\n\nLess red' in api('task',id=g,n=5)['task']['brief']
+        assert tyrant('confirm',g,'--yes')=='Confirmed.'
+        assert seen(g,'merge')['tested'] if 'tested' in watch(g) else seen(g,'merge')
+        assert [i['kind'] for i in inbox(g)]==['finished'] and not (top/'page.txt').exists()
+        goal(action='merge',id=g)
+        # It was tested, so the merge ends it without another look.
+        seen(g,'holds')
+        assert len(tasks(g))==6 and (top/'calm.txt').exists() and not inbox(g)
+        goal(400,action='confirm',id=g)
+
+        # What is about something live is tested once it is merged.
+        h=isolated('shop','Live','[fake:write:live.txt:x]',watch=dict(aims=[dict(command=f'test -f {top}/live.txt',live=True)]))
+        seen(h,'merge')
+        assert states(h)==['done'] and inbox(h)[0]['kind']=='finished'
+        goal(action='merge',id=h)
+        assert seen(h,'holds')['results'][0]['met']
+
+        # A vision finds its goals, one after another, and starts none by itself.
+        v=json.loads(tyrant('vision','A shop people love','--brief','For everyone','--aim','It is fast [fake:needs:fast.txt]','--aim','It is clear [fake:needs:clear.txt]','--cwd','shop','--with','codex','--yes','--json'))['id']
+        found=until(lambda:[i for i in api('overview')['inbox'] if i['kind']=='goal' and i.get('vision')==v])
+        assert sorted(i['goalTitle'] for i in found)==['Make clear.txt','Make fast.txt'] and found[0]['labels']==['files'] and [t['kind'] for t in tasks(v)]==['judge','discover']
+        assert 'vision' in tyrant('list') and '[files]' in tyrant('list','--vision',v) and not any('Nice' in l for l in tyrant('list','--label','Files').splitlines())
+        fast,clear=[next(i['goal'] for i in found if i['goalTitle']==f'Make {n}.txt') for n in ('fast','clear')]
+        assert 'Has to pass: test -f fast.txt' in tyrant('show',fast)
+        goal(action='discard',id=clear)
+        goal(action='state',id=fast,state='active')
+        seen(fast,'merge')
+        assert 'It is fast' not in api('task',id=fast,n=1)['task']['brief']
+        assert len(tasks(v))==2
+        goal(action='merge',id=fast)
+        # One goal is reached, so it is worth looking on. The one that was discarded does not come back.
+        w=seen(v,'stuck')
+        assert [t['kind'] for t in tasks(v)]==['judge','discover']*2 and [r['met'] for r in w['results']]==[True,False] and 'No agent found another goal' in w['text']
+        mine=create('Mine','[fake:write:clear.txt:x]',cwd='shop',write=True,isolate=False,vision=v,labels=['Own','own','files'],watch=dict(aims=[dict(command='test -f clear.txt')]))
+        assert api('goal',id=mine)['goal']['labels']==['Own','files']
+        seen(v,'holds')
+        assert [i['kind'] for i in inbox(v)]==['finished']
+        assert tyrant('label',mine,'later','--yes')=='Saved.' and tyrant('move',mine,'--yes')=='Saved.'
+        m=api('goal',id=mine)['goal']
+        assert (m['labels'],m['vision'])==(['later'],'')
+        assert 'Only the human has visions' in tyrant('vision','x','--aim','y','--agent',code=1)
+        goal(400,action='create',title='No aims',cwd='shop',runners=[CODEX],kind='vision')
 
 def improved(width,root):
     """Two proposals for saved agents, for the browser check."""
@@ -1494,18 +1565,32 @@ def living(width,root):
     repository(root,'live'+width)
     def seen(g,state):until(lambda:api('goal',id=g)['goal']['watch']['state']==state)
     def look(g):edit(data,'UPDATE watches SET next=0 WHERE goal=?',[(g,)])
-    good=create(f'Backups are recent {width}',watch=dict(minutes=360,check='echo fine',task=''))
+    good=create(f'Backups are recent {width}',watch=dict(minutes=360,aims=[dict(command='echo fine')]))
     seen(good,'holds')
-    bad=create(f'The site answers {width}',watch=dict(minutes=60,check='echo "curl: (22) The requested URL returned error: 502"; exit 22',task=''))
+    bad=create(f'The site answers {width}',watch=dict(minutes=60,aims=[dict(command='echo "curl: (22) The requested URL returned error: 502"; exit 22')]))
     for _ in range(4):
         until(lambda:api('goal',id=bad)['goal']['watch']['next']>0 and all(s=='done' for s in states(bad)))
         look(bad)
         if api('goal',id=bad)['goal']['watch']['state']=='stuck':break
     until(lambda:look(bad) or api('goal',id=bad)['goal']['watch']['state']=='stuck')
-    merge=isolated('live'+width,f'The tests pass {width}',watch=dict(minutes=15,check='test -f good.txt',task='[fake:write:good.txt:yes]'))
+    merge=isolated('live'+width,f'The tests pass {width}',watch=dict(minutes=15,aims=[dict(text='[fake:write:good.txt:yes]',command='test -f good.txt')]))
     until(lambda:states(merge) or look(merge))
     seen(merge,'merge')
     return dict(ids=dict(good=good,bad=bad,merge=merge),folder='live'+width)
+
+def envisioned(width,root):
+    """A vision with goals in all states, and a goal that waits for the human's taste."""
+    repository(root,'shop'+width)
+    place=dict(cwd='shop'+width)
+    v=create(f'A shop that people love {width}',kind='vision',brief='Small shops should be able to sell without a manual.',tasks=[],watch=dict(aims=[dict(text='A new owner sells something within ten minutes [fake:needs:sell.txt]'),dict(text='The checks pass',command='test -d app'),dict(text='It feels friendly',taste=True)]),**place)
+    until(lambda:any(i['kind']=='goal' and i.get('vision')==v for i in api('overview')['inbox']))
+    done=create(f'Write the guide {width}','plain',vision=v,labels=['first use'],**place)
+    settle(done,'done')
+    goal(action='state',id=done,state='done')
+    create(f'Load in a second {width}','[fake:sleep:900]',vision=v,labels=['speed','mobile'],watch=dict(aims=[dict(text='The start page loads in a second',command='test -f speed')]),**place)
+    taste=create(f'Calm colours {width}','plain',vision=v,labels=['first use'],watch=dict(aims=[dict(text='The contrast is readable [fake:needs:app/line.txt]'),dict(text='The colours are calm',taste=True),dict(text='The icons fit together',taste=True)]),**place)
+    until(lambda:any(i['kind']=='taste' for i in inbox(taste)))
+    return dict(ids=dict(vision=v,taste=taste),folder='shop'+width)
 
 def reading(root,data):
     """Reading on another machine, and an account at its limit there."""
@@ -2342,7 +2427,7 @@ def browser(width,part,*command):
                 # A folder for the suggestions of the dialog.
                 (root/'workspace/lately').mkdir()
                 (root/'.codex/sessions'/f'rollout-{B[:-1]}3.jsonl').write_text(json.dumps(dict(type='session_meta',timestamp='2020-01-01T10:00:00Z',payload=dict(id=B[:-1]+'3',cwd=str(root/'workspace/lately'))))+'\n'+json.dumps(dict(type='response_item',timestamp='2020-01-01T10:00:00Z',payload=dict(type='message',role='user',content='Look at the invoices')))+'\n')
-            seeds=json.dumps(dict(root=str(root)) if part in ('machines','library') else matters(width) if part=='attention' else lists(width,root) if part=='each' else shared(root) if part=='share' else living(width,root) if part=='kept' else improved(width,root) if part=='better' else dict(board(width,root/'.tyrant'),root=str(root)))
+            seeds=json.dumps(dict(root=str(root)) if part in ('machines','library') else matters(width) if part=='attention' else lists(width,root) if part=='each' else shared(root) if part=='share' else living(width,root) if part=='kept' else envisioned(width,root) if part=='vision' else improved(width,root) if part=='better' else dict(board(width,root/'.tyrant'),root=str(root)))
             p=subprocess.Popen([*command,base,width,part],env=dict(os.environ,TYRANT_GOALS=seeds))
             try:
                 while p.poll() is None:
@@ -2388,7 +2473,7 @@ def leave(*_):
     sys.exit(1)
 
 # The longest first, so that none of them is left to run alone at the end.
-PARTS=dict(cli=cli,library=library,better=better,kept=kept,share=share,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,again=again,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
+PARTS=dict(cli=cli,library=library,better=better,kept=kept,aimed=aimed,share=share,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,again=again,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
 def main():
     args=sys.argv[1:]
     if args[:1]==['demo']:return demo(int((args[1:] or [4318])[0]))
@@ -2396,7 +2481,7 @@ def main():
     if args[:1]==['browser']:browser(*args[1:])
     elif args and args[0] in PARTS:
         with home() as root:PARTS[args[0]](root,root/'.tyrant')
-    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Attention at','attention'),('Width','all'),('Machines at','machines'),('Items at','each'),('Library at','library'),('Kept alive at','kept'),('Better at','better'),('Sharing at','share')) for w in ('1360','768','390')})
+    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Attention at','attention'),('Width','all'),('Machines at','machines'),('Items at','each'),('Library at','library'),('Kept alive at','kept'),('Vision at','vision'),('Better at','better'),('Sharing at','share')) for w in ('1360','768','390')})
     else:
         together({name:[name] for name in PARTS})
         print('Tyrant smoke checks passed')

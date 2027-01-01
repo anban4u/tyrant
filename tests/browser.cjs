@@ -823,17 +823,17 @@ const width = Number(process.argv[3]);
       await pill(ids.good).waitFor();
       assert.deepEqual(
         [await pill(ids.good).innerText(), await pill(ids.bad).innerText(), await pill(ids.merge).innerText()],
-        ['Holds', 'Needs you', 'Ready to merge'],
+        ['All aims met', 'Needs you', 'Ready to merge'],
       );
       const stuck = card('watch', ids.bad);
-      assert.match(await stuck.innerText(), /Still failing after 1 try\s+Exit 22\. curl: \(22\)/);
+      assert.match(await stuck.innerText(), /Not there after 1 try[\s\S]*Exit 22\. curl: \(22\)/);
       assert.equal(await card('finished', ids.good).count(), 0);
       await fitsIn('#inbox');
       await targets('#inbox');
       assert.match(await card('finished', ids.merge).innerText(), /^Ready to merge[\s\S]*1 file [\s\S]*Merge into main/);
       await shot('keptinbox');
       await page.goto(process.argv[2] + '/#/goal/' + ids.bad);
-      await page.waitForSelector('#goalHead :text("Looks every hour")');
+      await page.waitForSelector('#goalHead :text("Tested every hour")');
       await fitsIn('#goalView');
       await targets('#goalView');
       await shot('keptgoal');
@@ -845,45 +845,130 @@ const width = Number(process.argv[3]);
       await page.goto(process.argv[2] + '/#/goal/' + ids.merge);
       await page.waitForSelector('#goalHead :text("next once you merged")');
       await click('#goalHead [data-do=merge]');
-      await page.waitForSelector('#goalHead .pill:text("Holds")');
-      await page.waitForSelector('#goalHead :text-matches("Looks every 15 minutes · last .* · next in [0-9]+m")');
+      await page.waitForSelector('#goalHead .pill:text("All aims met")');
+      await page.waitForSelector('#goalHead :text-matches("Tested every 15 minutes · last .* · next in [0-9]+m")');
 
       // A new one from the form, which then changes, and ends.
       await click('.crumb a');
       await click('#newGoal');
-      assert.ok(!(await page.locator('#aliveFields').isVisible()) && !(await page.locator('#startNone').isVisible()));
+      assert.ok(!(await page.locator('#repeatTask').isVisible()) && !(await page.locator('#startNone').isVisible()));
       await page.fill('#goalName', 'Docs match the code ' + width);
       await page.fill('#goalFolder', folder);
-      await page.check('#goalAlive');
-      assert.match(await page.innerText('#aliveFields'), /What the agent does each time/);
-      await page.check('#startNone');
+      await page.selectOption('#doneKind', 'never');
+      assert.match(await page.innerText('#doneField'), /What the agent does each time/);
+      assert.ok(await page.isChecked('#startNone'));
       await click('#saveGoal');
-      await page.waitForSelector('#goalError:text("Enter a command")');
-      await page.fill('#aliveCheck', 'test -f app/line.txt');
-      assert.match(await page.innerText('#aliveFields'), /Costs no tokens\. If it fails twice[\s\S]*What the agent does when it fails/);
-      await page.selectOption('#aliveEvery', '1440');
-      await page.locator('#aliveField').scrollIntoViewIfNeeded();
+      await page.waitForSelector('#goalError:text("Enter what the agent does")');
+      await page.selectOption('#doneKind', 'aims');
+      assert.match(await page.innerText('#doneField'), /Without an aim, you say when it is done/);
+      await page.selectOption('.aimBy', 'command');
+      await page.fill('.aimCommand', 'test -f app/line.txt');
+      assert.match(await page.innerText('#doneField'), /first the commands, which cost nothing/);
+      await page.selectOption('#doneEvery', '1440');
+      await page.check('#startNone');
+      await page.locator('#doneField').scrollIntoViewIfNeeded();
       await fitsIn('#goalDialog');
       await targets('#goalDialog');
       await shot('keptform');
       await click('#saveGoal');
       await page.waitForSelector('#goalHead h1:text("Docs match the code")');
-      await page.waitForSelector('#goalHead .pill:text("Holds")');
+      await page.waitForSelector('#goalHead .pill:text("All aims met")');
       await shot('keptnew');
       await click('#goalHead [data-do=settings]');
       assert.deepEqual(
-        [await page.isChecked('#goalAlive'), await page.inputValue('#aliveEvery'), await page.inputValue('#aliveCheck')],
-        [true, '1440', 'test -f app/line.txt'],
+        [await page.inputValue('#doneKind'), await page.inputValue('#doneEvery'), await page.inputValue('.aimCommand')],
+        ['aims', '1440', 'test -f app/line.txt'],
       );
-      await page.selectOption('#aliveEvery', '60');
+      await page.selectOption('#doneEvery', '60');
       await click('#saveGoal');
-      await page.waitForSelector('#goalHead :text("Looks every hour")');
+      await page.waitForSelector('#goalHead :text("Tested every hour")');
       await click('#goalHead [data-do=look]');
-      await page.waitForSelector('#goalHead .pill:text("Holds")');
+      await page.waitForSelector('#goalHead .pill:text("All aims met")');
       await click('#goalHead [data-do=settings]');
-      await page.uncheck('#goalAlive');
+      await click('.aimGone');
       await click('#saveGoal');
-      await page.locator('#goalHead :text("Looks every")').waitFor({ state: 'detached' });
+      await page.locator('#goalHead :text("Tested every")').waitFor({ state: 'detached' });
+    }
+    // A vision, the goals that lead there, and what only the human can judge.
+    async function envisioned() {
+      await page.goto(process.argv[2] + '/#/command');
+      const row = (id) => page.locator('#goalRows [href="#/goal/' + id + '"]');
+      await row(ids.vision).waitFor();
+      const order = await page.locator('#goalRows a').evaluateAll((all) => all.map((a) => a.className));
+      assert.match(order[0], /vision/);
+      assert.ok(order.filter((c) => /below/.test(c)).length >= 2);
+      assert.match(await row(ids.vision).innerText(), /Vision[\s\S]*1 of 3 aims met · 2 goals open · 1 reached · 1 suggested/);
+      const found = page.locator('#inbox .card', { hasText: 'A goal for “A shop that people love ' + width });
+      assert.match(await found.innerText(), /Make sell\.txt[\s\S]*Done when[\s\S]*An agent verifies[\s\S]*test -f sell\.txt[\s\S]*files/);
+      const taste = card('taste', ids.taste);
+      assert.match(await taste.innerText(), /^Your judgment[\s\S]*The colours are calm[\s\S]*The icons fit together/);
+      assert.ok(!/contrast/.test(await taste.innerText()));
+      await fitsIn('#inbox');
+      await targets('#inbox');
+      await fitsIn('#goals');
+      await shot('vision');
+      // Labels choose goals, and keep the vision above them.
+      await page.selectOption('#goalLabel', 'speed');
+      await until(async () => (await page.locator('#goalRows a').count()) === 2);
+      await page.selectOption('#goalLabel', '');
+
+      await taste.locator('[data-do=short]').click();
+      await page.waitForSelector('#toast:has-text("Say what is missing first")');
+      await taste.locator('input').first().fill('Less red');
+      await taste.locator('[data-do=confirm]').click();
+      await page.waitForSelector('#toast:has-text("You wrote what is missing")');
+      await shot('taste');
+      await taste.locator('[data-do=short]').click();
+      await gone(taste);
+      await taste.waitFor();
+      // The icons were fine, so only the colours are asked about again.
+      assert.equal(await taste.locator('input').count(), 1);
+      await page.goto(process.argv[2] + '/#/goal/' + ids.taste);
+      await page.waitForSelector('#goalHead .aims .met:has-text("The icons fit together")');
+      await fitsIn('#goalView');
+      await targets('#goalView');
+      await shot('aims');
+      await click('#goalHead [data-do=confirm]');
+      await page.waitForSelector('#goalHead .pill:text("All aims met")');
+      await click('.crumb [data-key=vision]');
+
+      await page.waitForSelector('#leadingRows h3:text("speed")');
+      assert.deepEqual(await page.locator('#leadingRows h3').allInnerTexts(), ['files', 'first use', 'speed']);
+      await fitsIn('#goalView');
+      await targets('#goalView');
+      await shot('visionpage');
+      await click('#addGoal');
+      assert.equal(await page.inputValue('#goalVision'), ids.vision);
+      await page.fill('#goalName', 'Sell abroad ' + width);
+      await page.fill('#goalLabels', 'reach, first use');
+      await page.fill('.aimText', 'Prices are in euros');
+      assert.equal(await page.inputValue('#doneEvery'), '0');
+      await click('#addAim');
+      await page.locator('.aimText').nth(1).fill('The prices look trustworthy');
+      await page.locator('.aimBy').nth(1).selectOption('taste');
+      await page.locator('#doneField').scrollIntoViewIfNeeded();
+      await fitsIn('#goalDialog');
+      await targets('#goalDialog');
+      await shot('aimsform');
+      await click('#goalDialog [data-close]');
+
+      await click('.crumb a');
+      await click('#newVision');
+      assert.ok(!(await page.locator('#goalWrite').isVisible()) && !(await page.locator('#startField').isVisible()));
+      await page.fill('#goalName', 'Everyone understands it ' + width);
+      await page.fill('#goalFolder', folder);
+      await click('#saveGoal');
+      await page.waitForSelector('#goalError:text("Add at least one aim")');
+      await page.fill('.aimText', 'The guide exists [fake:needs:app/line.txt]');
+      await page.locator('#goalName').scrollIntoViewIfNeeded();
+      await fitsIn('#goalDialog');
+      await shot('visionform');
+      await click('#saveGoal');
+      await page.waitForSelector('#goalHead h1:text("Everyone understands it")');
+      await page.waitForSelector('#goalHead .pill:text("All aims met")');
+      await click('#goalHead [data-do=settings]');
+      assert.equal(await page.innerText('#goalDialogTitle'), 'Vision settings');
+      await click('#goalDialog [data-close]');
     }
     // The library of saved agents, and a goal whose tasks are done by one of them.
     async function library() {
@@ -1159,7 +1244,7 @@ const width = Number(process.argv[3]);
       assert.equal(await page.locator('.goalRow .pill:text("Shared")').count(), 1);
     }
     // Checked against servers of their own, at the same time as the rest.
-    const own = { machines, attention, each, library, kept: living, better, share }[process.argv[4]];
+    const own = { machines, attention, each, library, kept: living, vision: envisioned, better, share }[process.argv[4]];
     if (own) {
       await own();
       assert.deepEqual(errors, []);

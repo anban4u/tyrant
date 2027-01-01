@@ -101,10 +101,12 @@
           <div class="columnHead">
             <h2 id="goalsTitle">Goals</h2>
             <span id="goalsCount"></span>
+            <button class="quiet" id="newVision" hidden>New vision</button>
             <small id="slots"></small>
           </div>
           <div id="goalFind" class="find" hidden>
             <input id="goalFilter" type="search" aria-label="Filter goals" placeholder="Filter goals" autocomplete="off" />
+            <select id="goalLabel" aria-label="Goals with the label"></select>
             <small id="goalShown" role="status"></small>
           </div>
           <div id="goalRows"></div>
@@ -112,7 +114,7 @@
           <div id="noGoals" class="panel" hidden>
             <strong>No goals yet</strong>
             <ol>
-              <li>Say what done looks like. An agent splits it into tasks, or you list them.</li>
+              <li>Say what is true once it is done. An agent splits it into tasks, or you list them.</li>
               <li>Agents work side by side. Only their questions and results reach you.</li>
               <li>Your own branch changes only when you press Merge.</li>
             </ol>
@@ -133,6 +135,14 @@
       </div>
       <div id="goalBody" hidden>
         <div id="goalHead" class="panel"></div>
+        <section id="leading" aria-labelledby="leadingTitle" hidden>
+          <div class="columnHead">
+            <h2 id="leadingTitle">Goals that lead there</h2>
+            <span id="leadingCount"></span>
+            <button id="addGoal">Add a goal</button>
+          </div>
+          <div id="leadingRows"></div>
+        </section>
         <div class="columns">
           <div id="tasks">
             <div id="taskFind" class="find" hidden>
@@ -251,9 +261,40 @@
             id="goalBrief"
             rows="5"
             maxlength="16000"
-            placeholder="What does done look like? Add constraints, links to files, and what not to touch."
           ></textarea>
         </label>
+        <fieldset id="doneField">
+          <legend>Done when</legend>
+          <select id="doneKind" class="goalOnly" aria-label="Done when" aria-describedby="doneHelp">
+            <option value="aims">All of this is true</option>
+            <option value="never">Never: an agent repeats a task</option>
+          </select>
+          <div id="aimsBox">
+            <ul id="aimRows"></ul>
+            <button type="button" id="addAim">Add an aim</button>
+          </div>
+          <label id="repeatField"
+            >What the agent does each time<textarea
+              id="repeatTask"
+              rows="3"
+              maxlength="8000"
+              placeholder="e.g. Read the new issues and propose a task for each real bug"
+            ></textarea>
+          </label>
+          <label class="inline"><span id="everyText"></span><select id="doneEvery"></select></label>
+          <p class="sub" id="doneHelp"></p>
+        </fieldset>
+        <div id="visionField" class="goalOnly">
+          <label>Leads to the vision<select id="goalVision"></select></label>
+          <label
+            >Labels<input
+              id="goalLabels"
+              maxlength="340"
+              placeholder="e.g. speed, first use"
+              autocomplete="off"
+          /></label>
+          <p class="sub" id="labelsHelp"></p>
+        </div>
         <div id="folderField">
           <label>Working directory<input id="goalFolder" list="folders" placeholder="Project folder" /></label>
           <datalist id="folders"></datalist>
@@ -270,15 +311,15 @@
             Other machines get what was committed when the goal was created, and the work of its tasks.
           </p>
         </fieldset>
-        <label class="check"
+        <label class="check goalOnly"
           ><input type="checkbox" id="goalWrite" aria-describedby="writeHelp" /> Let agents create and
           edit files in this folder</label
         >
-        <p class="sub" id="writeHelp">
+        <p class="sub goalOnly" id="writeHelp">
           Off: agents can read and run read-only commands. On: Claude Code runs with acceptEdits, Codex
           in its workspace-write sandbox.
         </p>
-        <div id="copyField">
+        <div id="copyField" class="goalOnly">
           <label class="check" id="isolateField"
             ><input type="checkbox" id="goalIsolate" aria-describedby="isolateHelp" /> Give each task its
             own copy (Git worktree)</label
@@ -291,7 +332,7 @@
         <label class="check"
           ><input type="checkbox" id="goalReview" /> Have a second agent review each finished task</label
         >
-        <fieldset id="awayField">
+        <fieldset id="awayField" class="goalOnly">
           <legend>While you are away</legend>
           <select id="goalMode" aria-label="While you are away" aria-describedby="modeHelp">
             <option value="ask">Ask me about everything</option>
@@ -305,31 +346,10 @@
             ><input id="goalBudget" type="number" min="1" max="10000" required /><span>tasks</span></label
           >
         </fieldset>
-        <fieldset id="aliveField">
-          <legend>Keep alive</legend>
-          <label class="check"
-            ><input type="checkbox" id="goalAlive" aria-describedby="aliveHelp" /> Keep looking, and start
-            work when something is wrong</label
-          >
-          <div id="aliveFields" hidden>
-            <label class="inline"><span>Look every</span><select id="aliveEvery"></select></label>
-            <label
-              >Command that passes while all is well<input
-                id="aliveCheck"
-                maxlength="2000"
-                placeholder="e.g. cargo test, or curl -fsS https://example.com/health"
-                aria-describedby="aliveHelp"
-                autocomplete="off"
-                spellcheck="false"
-            /></label>
-            <p class="sub" id="aliveHelp"></p>
-            <label><span id="aliveTaskText"></span><textarea id="aliveTask" rows="3" maxlength="8000"></textarea></label>
-          </div>
-        </fieldset>
-        <fieldset id="startField">
+        <fieldset id="startField" class="goalOnly">
           <legend>Start with</legend>
           <label class="check" id="noneField" hidden
-            ><input type="radio" name="startWith" id="startNone" /> Nothing yet: only look</label
+            ><input type="radio" name="startWith" id="startNone" /> Nothing yet: test first, and work only if something is missing</label
           >
           <label class="check"
             ><input type="radio" name="startWith" id="startPlan" checked /> <span id="planText"></span></label
@@ -396,7 +416,7 @@
               Runs after each task. Work that fails goes back to an agent with the output.
             </p>
           </div>
-          <label
+          <label class="goalOnly"
             >Commands agents may run without asking<textarea
               id="goalCommands"
               rows="2"
@@ -404,14 +424,14 @@
               spellcheck="false"
             ></textarea>
           </label>
-          <p class="sub" id="commandsHelp">
+          <p class="sub goalOnly" id="commandsHelp">
             One per line. For Claude Code, e.g. cargo test. Codex follows its own sandbox.
           </p>
-          <label class="check"
+          <label class="check goalOnly"
             ><input type="checkbox" id="goalTrust" aria-describedby="trustHelp" /> Use this project's own
             Claude settings (hooks, permissions, MCP servers)</label
           >
-          <p class="sub" id="trustHelp">
+          <p class="sub goalOnly" id="trustHelp">
             Only for repositories you trust: they can run commands on your computer.
           </p>
           <fieldset>

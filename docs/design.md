@@ -156,18 +156,36 @@ operator manages; sessions are detail underneath it.
   `--settings` for that run only. Superpowers is the one that is known: it has an
   agent ask, plan and hand out work, which Tyrant does. Sessions started with New
   agent keep it.
-- **Goals that are kept alive** (`src/goals/watch.rs`) have a row in `watches`: the
-  command, the instruction, the interval and what the last look found. A look is
-  due when its time has come and no task is open. The thread that lands a goal's
-  work also looks, so the two never share the landing worktree. First the goal
-  branch moves up to the human's branch, if that has all of its work; if not, the
-  human has yet to merge, and nothing is looked at. Then the command runs there.
-  A first failure only brings the next look forward by up to a minute. The second
-  starts one task with the quoted output, which comes after the last such task, so
-  it sees what was tried. The row counts the rounds since the command last passed.
-  An answer that comes after the settings changed, or after someone added a task,
-  is dropped. What cannot be looked at, such as a missing branch, goes to the
-  human and is never counted as a pass.
+- **Done is a list of aims** (`src/goals/watch.rs`). An aim is a target that a command
+  or an agent can verify, or a matter of taste, which only the human can judge. Each
+  goal has a row in `watches`: its aims, what the last test said about each, and when
+  the next test is due, which is never while a task is open. The order is the cost:
+  commands, then one `judge` task for all aims in words, then a card. A failure stops
+  there and starts one task with what is missing, so agents do not judge what a command
+  already refused, and the human never judges what is not ready. An aim that the agent
+  does not mention is not met, and a test that was not possible is never a pass: both
+  go on to more work or to the human. The judge works read-only, prefers another
+  provider than the last work, and is told that reports are no proof.
+- **The test comes before the merge**, in the worktree that lands work, and `tested`
+  holds the commit that passed. So a merge of that commit ends the goal without
+  another test, unless a command is about something live. What the human said about
+  taste stays while agents work on other aims, and is asked anew once someone adds
+  work to the goal.
+- **Keeping alive is the same test again**, after an interval. First the goal branch
+  moves up to the human's branch, if that has all of its work; if not, the human has
+  yet to merge. A first failure of a command only brings the next test forward by up to
+  a minute. The task for a gap comes after the last such task, so it sees what was
+  tried, and the row counts the rounds since all aims were met. An answer that comes
+  after the settings changed, or after someone added a task, is dropped.
+- **A vision is a goal of another `kind`** (`src/goals/visions.rs`), so it is tested,
+  limited, paused and shared by the same code. It differs in what a gap starts: a
+  read-only `discover` task, whose goals are stored as suggestions, each with its own
+  aims, the agents and the check of the vision. They need the human's Start, because
+  they come from text that agents wrote. A vision is not tested while one of its goals
+  is open, and looks for more only if a goal was reached since it last looked, so it
+  cannot spend tokens without progress. Titles of discarded suggestions are kept and
+  shown to the next agent that looks. There is one level: visions have no visions, and
+  goals have no goals.
 - **Saved agents** (`src/goals/saved.rs`) are ways of working, not roles: there are
   no titles, managers or reporting lines. A task holds the number of one, or none.
   Its instructions go into the prompt as the human's own words. Its provider is
@@ -321,9 +339,12 @@ Security Policy, no inline script or style, bodies capped at 64 KB (12 MB for
   task may be tried on the second one before both rest.
 - Someone who signs in to another account on a connected machine is noticed at the
   next connection.
-- A goal that is kept alive does not see a squashed or rebased merge that was made
+- A goal does not see a squashed or rebased merge that was made
   outside of Tyrant: it waits until its own commits are on the branch.
-- Looks run on the computer of the server only, one at a time for each goal.
+- Commands that verify aims run on the computer of the server only, one at a time for
+  each goal.
+- A vision judges the folder as the human has it, so work that is not merged yet does
+  not count for its aims.
 - With `--no-live` nobody looks up who is signed in, so a goal uses each provider
   on one machine only.
 

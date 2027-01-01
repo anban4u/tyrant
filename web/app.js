@@ -445,7 +445,7 @@ async function refresh(wanted, manual = false) {
     matched = query ? new Set(result.sessions.map((s) => s.id)) : null;
     setSessions((everything || result).sessions.map(normalize));
     $('rex').hidden = !result.rex;
-    $('new').hidden = $('newGoal').hidden = result.readOnly;
+    $('new').hidden = $('newGoal').hidden = $('newVision').hidden = result.readOnly;
     connected();
     rail();
     list();

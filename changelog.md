@@ -4,6 +4,13 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 09:04 Every goal can say what done means, as a list of aims that a command, an agent or
+  the human verifies, tested in that order before the merge. Work goes on until all are
+  met (`src/goals/watch.rs`, **Done when**, `--aim`, `--test`, `--taste`, `tyrant goal
+  aims`, `tyrant goal confirm`). This replaces **Keep alive**: `--watch` is now `--test`
+  with `--every`, and `--then` without a command is `--repeat`.
+- 09:04 Visions with aims of their own, whose goals agents find and the human starts, and
+  labels for goals (`src/goals/visions.rs`, `tyrant goal vision`, `label`, `move`).
 - 08:30 Saved agents improve: after three failures among the last six tasks an agent
   proposes new instructions, which the human uses, edits or declines
   (`src/goals/drafts.rs`). Each version has its own record, and Go back returns to

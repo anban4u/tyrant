@@ -49,8 +49,9 @@ workers", or press "Open transcript" on a task.
 
 ## Goals: many agents, one outcome
 
-A **goal** is an outcome you want, with a brief and a board of tasks. You manage
-goals and decisions; Tyrant manages the agents.
+A **goal** is an outcome you want, with a brief, a definition of done and a board of
+tasks. Goals can lead to a [vision](#visions-where-goals-come-from), which finds new
+ones on the way. You manage goals and decisions; Tyrant manages the agents.
 
 1. **Plan.** Give Tyrant your own tasks, or let an agent propose them. Proposed
    tasks wait for your approval.
@@ -65,8 +66,8 @@ goals and decisions; Tyrant manages the agents.
 5. **Decide.** Questions, plans, tasks that failed three times and finished goals
    land in one inbox. Everything else stays out of your way.
 
-To start one, press **New goal** on the Command page. Say what done looks like,
-pick the folder and the agents, and choose whether to begin with a plan or with
+To start one, press **New goal** on the Command page. Say what has to be true when it
+is done ([aims](#definition-of-done)), pick the folder and the agents, and choose whether to begin with a plan or with
 your own tasks.
 
 ![A goal: its tasks by state, and what the agents are doing (test data)](docs/goal.png)
@@ -146,32 +147,70 @@ like, which provider and model it needs. "Add five to start with" gives you
 - In **New agent** they set up a conversation: the instructions follow your task.
 - Only you can change the library. Reviews do not use it yet.
 
-### Goals that stay true
+### Definition of done
 
-Some goals are never finished: the tests pass, the site answers, the docs match the
-code. Tick **Keep alive** on a goal, new or old, and Tyrant keeps looking at it.
+Say under **Done when** how you will know that a goal is done. It is a list of aims,
+and for each you choose who can tell:
 
-- **With a command**, a look costs no tokens. Tyrant runs it as often as you say. If
-  it fails twice in a row, an agent gets its output and fixes the cause. Once the
-  command passes again, the goal is quiet.
-- **Without one**, an agent does what you wrote at every look, and sees what the
-  last one found. Use this where no command can tell.
-- **It cannot run away.** There is one round of work at a time, and none while
-  earlier work waits for your merge. After three tries that did not help (one, if
-  agents may not edit), you get a card. The limit on tasks counts for each day.
-- It looks at the newest commit of your branch, not at edits you have not
-  committed. A goal without copies for its tasks looks at the folder as it is.
-- Looks happen while `tyrant serve` runs, on this computer. After a break there is
-  one look, not all that were missed.
+| Aim | Example | Who tells | Cost |
+| --- | --- | --- | --- |
+| Verified by a command | `cargo test` passes | Tyrant runs it | no tokens |
+| Verified by an agent | A new user gets through the setup alone | an agent, with proof | one agent run |
+| A matter of taste | The start page feels calm | you | your attention |
+
+Once all tasks are over, Tyrant tests the aims in that order. You are only asked about
+taste when everything that can be verified is true. If an aim is not met, a new task
+closes the gap: it gets the output, what the agent found missing, or what you wrote.
+After three rounds that were not enough (one for a failing command, if agents may not
+edit), you get a card. Every agent on the goal sees the aims.
+
+The work is tested before you merge it. Tick **Only once the work is merged** for a
+command about something live. Without any aim, a goal is done when you say so.
+
+**Keep it true.** Some goals are never finished: the tests pass, the site answers.
+Choose **Test it again every …** and Tyrant keeps testing. A command has to fail twice
+in a row before work starts, nothing starts while earlier work waits for your merge,
+and the limit on tasks counts for each day. Or choose **Never: an agent repeats a
+task** for work that comes again, such as reading new issues.
 
 ```sh
-tyrant goal new "The tests pass" --edit --watch "cargo test" --every 6h
-tyrant goal new "Bugs are triaged" --then "Read the new issues and propose a task for each real bug"
-tyrant goal watch ID --now       # or --stop, or --check CMD --every 1d
+tyrant goal new "Setup without help" --edit --test "cargo test" \
+  --aim "The README covers every option" --taste "The first screen feels calm"
+tyrant goal new "The tests pass" --edit --test "cargo test" --every 6h
+tyrant goal new "Bugs are triaged" --repeat "Read the new issues and propose a task for each real bug"
+tyrant goal aims ID --now                       # or --aim, --test, --taste, --every 1d|never
+tyrant goal confirm ID --missing "3: too loud"  # or without --missing, if all is met
 ```
 
-The command runs with your rights and without a sandbox, like the check after each
-task. Only you can set it: agents cannot, and cannot suggest a goal that has one.
+- Commands run with your rights and without a sandbox. One that an agent suggests is
+  shown to you in full before you start its goal. Only you can keep a goal alive.
+- Tyrant tests the newest commit of your branch with the work of the goal, not edits
+  you have not committed. A goal without copies for its tasks tests the folder as it is.
+- It tests while `tyrant serve` runs, on this computer. After a break there is one
+  test, not all that were missed.
+
+### Visions: where goals come from
+
+A vision is one level up: "A tool people love". It has a brief that every agent on its
+goals reads, and a definition of done of its own, with the same kinds of aims. Press
+**New vision**, or:
+
+```sh
+tyrant goal vision "A tool people love" --aim "A stranger is productive in ten minutes" --taste "It feels fast"
+tyrant goal new "Fast start" --vision ID --label "first use"
+```
+
+- **Goals are found on the way.** While an aim of the vision is not met and none of
+  its goals is open, an agent looks at what is there and suggests up to five goals,
+  each with its own aims. Agents that work on a goal can suggest others too.
+- **You decide.** A goal that was found waits in the inbox until you press Start. One
+  that you discard is not suggested again.
+- **It stops by itself.** If no goal was reached since the last look, or no agent finds
+  another one, you get a card. **Look for goals now** looks again at any time.
+- **Labels** group goals: a goal can have several, and agents reuse those that exist.
+  The page of a vision is grouped by them, and Command can be filtered.
+
+Goals do not nest further. A vision has goals, and a goal has tasks.
 
 ### Built so that you are not the bottleneck
 

@@ -1,7 +1,7 @@
 use crate::{
     agents, connect,
     goals::{
-        Found, GONE, Landing, Look, Outcome, Running, Start, Status, Store, Sweep, Task, now,
+        Found, GONE, Landing, Look, Outcome, Running, Seen, Start, Status, Store, Sweep, Task, now,
         parse_report,
     },
     host,
@@ -131,14 +131,18 @@ fn agent(dir: &Path) -> Result<i32> {
             cmd.args(["--model", get("model")]);
         }
         // What other agents wrote is never trusted, and a reviewer trusts nothing.
-        let trust = spec["trust"] == true && kind != "review";
+        let trust = spec["trust"] == true && !matches!(kind, "review" | "judge");
         if !trust || trees.as_ref().is_some_and(|t| !t.plain(get("place"))) {
             cmd.args(OWN_SETTINGS);
         }
         if !matches!(kind, "turn" | "follow-up") {
             cmd.args(["--settings", PLUGINS]);
         }
-        let look = if sees { &LOOK[..] } else { &[] };
+        let look = if sees || kind == "judge" {
+            &LOOK[..]
+        } else {
+            &[]
+        };
         let own = spec["commands"].as_array().into_iter().flatten();
         let allowed: Vec<_> = look
             .iter()
@@ -761,19 +765,30 @@ fn look_at(store: &Store, l: &Look) -> Result<()> {
 fn examine(store: &Store, l: &Look) -> Result<Found> {
     let mut trees = l.trees.clone();
     let mut cwd = trees.repo.clone();
+    // Its work is not merged yet.
+    let mut ahead = false;
     if l.isolate {
         // What the human has now is what has to hold, and where new work begins.
-        let Some(head) = trees.renew(&l.base, l.empty)? else {
+        let head = trees.renew(&l.base, l.empty)?;
+        ahead = head.is_none();
+        if ahead && (l.tested || l.watch.aims.is_empty()) {
             return Ok(Found::Unmerged);
-        };
-        if head != trees.base || !l.empty {
-            store.renewed(&trees.goal, &head)?
         }
-        trees.base = head;
+        if let Some(head) = head {
+            if head != trees.base || !l.empty {
+                store.renewed(&trees.goal, &head)?
+            }
+            trees.base = head
+        }
         cwd = trees.work(&trees.goal)
     }
-    if l.watch.probe.is_empty() {
-        return Ok(Found::Agent);
+    // What only changes after the merge says nothing before it.
+    let aims = l.watch.aims.iter().enumerate();
+    let commands: Vec<_> = aims
+        .filter(|(_, a)| !a.command.is_empty() && !(ahead && a.live))
+        .collect();
+    if commands.is_empty() {
+        return Ok(Found::Tested(vec![]));
     }
     fs::create_dir_all(&trees.dir)?;
     let mark = trees.dir.join(format!("{}.check", trees.goal));
@@ -783,16 +798,28 @@ fn examine(store: &Store, l: &Look) -> Result<Found> {
     }
     let log = trees.dir.join(format!("{}.look", trees.goal));
     let stop = || !store.looks(l);
-    let code = run_check(&cwd, &l.watch.probe, &log, Some(&mark), CHECK_TIME, stop);
-    let text = tail(&log, 1500);
-    let _ = fs::remove_file(log);
-    if l.isolate {
-        trees.settle()?
+    let mut all = vec![];
+    for (aim, a) in commands {
+        let code = run_check(&cwd, &a.command, &log, Some(&mark), CHECK_TIME, stop);
+        let text = tail(&log, 1500);
+        let _ = fs::remove_file(&log);
+        if l.isolate {
+            trees.settle()?
+        }
+        let text = match code? {
+            0 => String::new(),
+            code => format!("Exit {code}. {}", text.trim()),
+        };
+        all.push(Seen {
+            aim,
+            met: text.is_empty(),
+            text,
+        });
+        if stop() {
+            break;
+        }
     }
-    Ok(match code? {
-        0 => Found::Passed,
-        code => Found::Failed(code, text),
-    })
+    Ok(Found::Tested(all))
 }
 fn land(store: &Store, runs: &Path, l: &Landing) -> Result<()> {
     let result = try_land(store, runs, l);

@@ -17,7 +17,8 @@ use std::{
 const HELP: &str = "Tyrant goals · work for many agents, from a terminal
 
   tyrant goal new TITLE [options]  Create a goal. From an agent it is a suggestion that waits for you
-  tyrant goal list [--all]         Open goals. --all adds those that are done
+  tyrant goal list [--all] [--vision ID] [--label TEXT]
+                                   Open goals. --all adds those that are done
   tyrant goal show ID              State, tasks, what needs you and the latest notes
   tyrant goal task ID N            One task in full
   tyrant goal add ID TITLE [--brief TEXT|-] [--after N,...] [--as NAME]
@@ -39,8 +40,15 @@ Only you, not agents. Without a terminal they need --yes:
   tyrant goal pause ID             Start no new agents
   tyrant goal resume ID            Go on, or start a goal that an agent suggested
   tyrant goal done ID [--discard]  Put the goal away. --discard deletes work that did not land
-  tyrant goal watch ID [--check CMD] [--then TEXT] [--every TIME]
-                                   Keep a goal alive, see below. --now looks at once, --stop ends it
+  tyrant goal vision TITLE --aim TEXT [options]
+                                   What goals lead to. Agents find them, and you decide which start
+  tyrant goal aims ID [--aim TEXT] [--test CMD] [--taste TEXT] [--every TIME|never]
+                                   Say anew what done means, see below. --now tests it at once
+  tyrant goal confirm ID           The aims that only you can judge are met
+  tyrant goal confirm ID --missing [N:]TEXT
+                                   Aim N is not met yet. Agents get to work on what you say is missing
+  tyrant goal label ID [TEXT...]   Replace its labels
+  tyrant goal move ID [VISION]     Make it part of a vision, or of none
   tyrant goal merge ID             Merge the work into your branch. --yes skips the question
   tyrant goal share ID EMAIL [--notes] [--changes]
                                    Let someone in your Tailscale network read the goal, its tasks and
@@ -51,7 +59,17 @@ Only you, not agents. Without a terminal they need --yes:
   tyrant goal rules remove ID
 
 Options of new:
-  --brief TEXT|-      What done looks like. - reads it from stdin
+  --brief TEXT|-      What to do, what not to touch, which files matter. - reads it from stdin
+  --aim TEXT          What is true once the goal is done. An agent verifies it. Repeatable, and so are
+  --test CMD          an aim that is met once CMD passes, which costs no tokens, and
+  --taste TEXT        an aim that only you can judge. You are asked once all others are met.
+                      While an aim is not met, more work starts. Without any, you say when it is done
+  --after-merge       What --test runs is about something that only changes once you merged
+  --every TIME        Keep the goal alive: test it again and again, for example every 15m, 6h or 1d.
+                      Without --task or --plan, work starts only once an aim is not met
+  --repeat TEXT       Instead of aims: an agent does this every time. Default every 1d
+  --vision ID         The vision that it leads to
+  --label TEXT        Groups goals. Repeatable
   --cwd DIR           Where the work is. Defaults to the current directory
   --task TEXT         A task: its first line is the title. Repeatable. Without any, a plan is made
   --plan              Make a plan as well
@@ -75,10 +93,6 @@ Options of new:
   --mode MODE         While you are away: ask, start (plans and follow-ups) or decide. Default ask
   --limit N           At most this many tasks without you. Default 200
   --wait              Wait as `tyrant goal wait` does
-  --watch CMD         Keep the goal alive: run CMD again and again. It costs no tokens. When it fails
-                      twice in a row, an agent gets to work. Without --task or --plan, nothing else starts
-  --then TEXT         What the agent does then. Without --watch, an agent does this every time
-  --every TIME        How often, for example 15m, 6h or 1d. Default 1h, or 1d without --watch
 
 Every command takes --json (the raw reply), --data-dir DIR and --agent (behave as for an agent).
 An ID may be shortened as long as it is unique.";
@@ -93,12 +107,15 @@ Do small or tightly connected work yourself.
 Suggest a goal, with one --task for each independent part:
 
     tyrant goal new \"Port the tests to the new runner\" --edit --check \"cargo test\" \\
-      --brief \"What done looks like, what not to touch, and which files matter.\" \\
+      --brief \"What to do, what not to touch, and which files matter.\" \\
+      --test \"cargo test --all\" --aim \"No test uses the old runner\" \\
       --task \"Port the parser tests\" --task \"Port the network tests\"
 
 For one instruction and many items: --each \"Fix {item}\" --files 'src/**/*.py' (or --items FILE).
 Leave out --task to have an agent plan the work. --brief - reads a long brief from stdin.
 --edit lets agents change files. The command prints the ID of the goal.
+Always say what done means: --test CMD if a command can tell, --aim TEXT if an agent can, and
+--taste TEXT if only the human can. If `tyrant goal list` shows a vision that it serves, add --vision ID.
 If `tyrant goal agents` lists one that suits the work, name it with --as.
 
 A suggested goal waits for the human, who starts it in Tyrant's inbox. Tell them so, and do not do
@@ -115,6 +132,7 @@ const NOT_RUNNING: &str = "Tyrant is not running. Start it with: tyrant serve";
 const HUMAN: &str = "Only the human can do this. It is waiting in Tyrant's inbox.";
 const RULES: &str = "Only the human can change the rules.";
 const ALIVE: &str = "Only the human can keep a goal alive. Suggest it to them.";
+const OWN: &str = "Only the human has visions. Suggest goals for one with --vision ID.";
 const SHARING: &str = "Only the human can share a goal.";
 const TERMINAL: &str = "Run this in a terminal, or add --yes.";
 const WORKER: &str = "Put more work under \"tasks\" in your report instead.";
@@ -268,12 +286,14 @@ const fn kind(name: &'static str, usage: &'static str, least: usize, most: usize
         flags: &[],
     }
 }
-const KINDS: [Kind; 24] = [
+/// What both a goal and a vision take.
+const NEW: [&str; 20] = [
+    "brief", "cwd", "task", "check", "allow", "agents", "with", "mode", "limit", "each", "items",
+    "files", "as", "aim", "test", "taste", "every", "repeat", "vision", "label",
+];
+const KINDS: [Kind; 28] = [
     Kind {
-        values: &[
-            "brief", "cwd", "task", "check", "allow", "agents", "with", "mode", "limit", "each",
-            "items", "files", "as", "watch", "then", "every",
-        ],
+        values: &NEW,
         flags: &[
             "plan",
             "edit",
@@ -283,12 +303,21 @@ const KINDS: [Kind; 24] = [
             "trust-project",
             "try-first",
             "all-at-once",
+            "after-merge",
         ],
         ..kind("new", "TITLE [options]", 1, 1)
     },
     Kind {
+        values: &[
+            "brief", "cwd", "check", "agents", "with", "aim", "test", "taste", "every",
+        ],
+        flags: &["review", "no-review"],
+        ..kind("vision", "TITLE --aim TEXT [options]", 1, 1)
+    },
+    Kind {
+        values: &["vision", "label"],
         flags: &["all"],
-        ..kind("list", "[--all]", 0, 0)
+        ..kind("list", "[--all] [--vision ID] [--label TEXT]", 0, 0)
     },
     kind("show", "ID", 1, 1),
     kind("task", "ID N", 2, 2),
@@ -324,15 +353,21 @@ const KINDS: [Kind; 24] = [
     },
     kind("merge", "ID [--yes]", 1, 1),
     Kind {
-        values: &["check", "then", "every"],
-        flags: &["now", "stop"],
+        values: &["aim", "test", "taste", "every", "repeat"],
+        flags: &["now", "after-merge"],
         ..kind(
-            "watch",
-            "ID [--check CMD] [--then TEXT] [--every TIME] [--now] [--stop]",
+            "aims",
+            "ID [--aim TEXT] [--test CMD] [--taste TEXT] [--every TIME|never] [--now]",
             1,
             1,
         )
     },
+    Kind {
+        values: &["missing"],
+        ..kind("confirm", "ID [--missing [N:]TEXT]", 1, 1)
+    },
+    kind("label", "ID [TEXT...]", 1, 9),
+    kind("move", "ID [VISION]", 1, 2),
     Kind {
         flags: &["notes", "changes"],
         ..kind("share", "ID EMAIL [--notes] [--changes]", 2, 2)
@@ -346,9 +381,9 @@ const KINDS: [Kind; 24] = [
     kind("help", "", 0, 0),
 ];
 /// What an agent must leave to the human, like a change of the rules.
-const HUMAN_ONLY: [&str; 12] = [
+const HUMAN_ONLY: [&str; 16] = [
     "answer", "approve", "retry", "cancel", "pause", "resume", "done", "merge", "share", "unshare",
-    "shares", "watch",
+    "shares", "vision", "aims", "confirm", "label", "move",
 ];
 /// What agents set for the commands they run. Not what sets them up, which the human may export, and
 /// not what an editor sets for every terminal in it, like CLAUDE_CODE_SSE_PORT.
@@ -520,7 +555,7 @@ fn permit(a: &Args, agent: bool, present: bool) -> Result<()> {
     if agent {
         return Err(match a.command.as_str() {
             "rules" => RULES,
-            "watch" => ALIVE,
+            "vision" => OWN,
             "share" | "unshare" | "shares" => SHARING,
             _ => HUMAN,
         }
@@ -630,19 +665,57 @@ fn minutes(text: &str) -> Result<i64> {
         .filter(|n| *n > 0)
         .ok_or_else(|| format!("“{text}” is no time. Use for example 15m, 6h or 1d."))
 }
-/// How a goal is kept alive, with `check` as the name of the option for the command.
-fn watch(a: &Args, check: &str) -> Result<Value> {
-    let (check, then) = (a.get(check).unwrap_or(""), a.get("then").unwrap_or(""));
-    if check.is_empty() && then.is_empty() {
-        return match a.get("every") {
-            Some(_) => Err("--every needs a command to run, or --then TEXT.".into()),
-            None => Ok(Value::Null),
-        };
+/// What done means. `old` is what the goal has, of which only the time may be new.
+fn watch(a: &Args, old: &Value) -> Result<Value> {
+    let live = a.has("after-merge");
+    let words = a.all("aim").into_iter().map(|t| json!({"text":t}));
+    let tests = a.all("test").into_iter();
+    let tests = tests.map(|c| json!({"command":c,"live":live}));
+    let taste = a.all("taste").into_iter();
+    let taste = taste.map(|t| json!({"text":t,"taste":true}));
+    let mut aims: Vec<_> = tests.chain(words).chain(taste).collect();
+    let mut task = a.get("repeat").unwrap_or("").to_owned();
+    if live && !a.has("test") {
+        return Err("--after-merge needs --test.".into());
     }
-    let every = a
-        .get("every")
-        .unwrap_or(if check.is_empty() { "1d" } else { "1h" });
-    Ok(json!({"minutes":minutes(every)?,"check":check,"task":then}))
+    if !task.is_empty() && !aims.is_empty() {
+        return Err("Use either aims or --repeat, which is never done.".into());
+    }
+    if aims.is_empty() && task.is_empty() {
+        if a.get("every").is_none() {
+            return Ok(Value::Null);
+        }
+        aims = list(&old["aims"]).cloned().collect();
+        task = s(old, "task");
+        if aims.is_empty() && task.is_empty() {
+            return Err("--every needs something to test, or --repeat TEXT.".into());
+        }
+    }
+    let minutes = match a.get("every") {
+        Some("never") => 0,
+        Some(text) => minutes(text)?,
+        None if task.is_empty() => int(old, "minutes"),
+        None => 1440,
+    };
+    Ok(json!({"minutes":minutes,"aims":aims,"task":task}))
+}
+/// The places of the aims that wait for the human.
+fn asked(w: &Value) -> Vec<i64> {
+    let met = |i: i64| list(&w["results"]).any(|r| int(r, "aim") == i && r["met"] == true);
+    let all = list(&w["aims"]).enumerate();
+    let all = all.filter(|(i, a)| a["taste"] == true && !met(*i as i64));
+    all.map(|(i, _)| i as i64).collect()
+}
+/// What is missing: "2: too loud", or only the text if one aim waits.
+fn lacks(text: &str, open: &[i64]) -> Result<Value> {
+    let split = text.split_once(':');
+    let named = split.and_then(|(n, text)| Some((n.trim().parse::<i64>().ok()? - 1, text)));
+    let (aim, text) = match (named, open) {
+        (Some((n, text)), _) if open.contains(&n) => (n, text),
+        (_, [only]) => (*only, text),
+        _ => return Err("Name the aim, as in --missing \"2: what is missing\".".into()),
+    };
+    Ok(json!({"aim":aim,"text":text.trim()}))
 }
 fn new_goal(
     a: &Args,
@@ -687,8 +760,13 @@ fn new_goal(
             t["agent"] = json!(name)
         }
     }
-    let watch = watch(a, "watch")?;
-    let plan = a.has("plan") || tasks.is_empty() && !a.has("each") && watch.is_null();
+    let watch = watch(a, &Value::Null)?;
+    let vision = a.command == "vision";
+    if vision && watch.is_null() {
+        return Err("A vision needs at least one of --aim, --test or --taste.".into());
+    }
+    let waits = vision || int(&watch, "minutes") > 0;
+    let plan = a.has("plan") || tasks.is_empty() && !a.has("each") && !waits;
     let review = a.has("review") || runners.len() > 1 && !a.has("no-review");
     Ok(
         json!({"title":a.words[0],"brief":brief,"cwd":cwd,"write":a.has("edit"),"review":review,
@@ -696,7 +774,8 @@ fn new_goal(
         "commands":a.all("allow"),"decide":decide,"follow":follow,"approve":approve,
         "budget":a.count("limit")?.unwrap_or(200),"plan":plan,
         "trust":a.has("trust-project"),"watch":watch,
-        "tasks":tasks}),
+        "kind":if vision { "vision" } else { "" },"vision":a.get("vision").unwrap_or(""),
+        "labels":a.all("label"),"tasks":tasks}),
     )
 }
 
@@ -791,8 +870,12 @@ fn runs(g: &Value) -> Vec<String> {
         };
         all.push(format!("{when}: {}", visible(check)))
     }
-    if let Some(check) = g["watch"]["check"].as_str().filter(|c| !c.is_empty()) {
-        all.push(format!("Has to pass: {}", visible(check)))
+    let aims = g["watch"]["aims"].as_array().or(g["aims"].as_array());
+    let commands = aims.into_iter().flatten();
+    for command in commands.filter_map(|a| a["command"].as_str()) {
+        if !command.is_empty() {
+            all.push(format!("Has to pass: {}", visible(command)))
+        }
     }
     let own = list(&g["commands"]).filter_map(Value::as_str);
     all.extend(own.map(|c| format!("May run without asking: {}", visible(c))));
@@ -889,15 +972,60 @@ fn tries(g: &Value) -> bool {
 fn live(g: &Value) -> i64 {
     int(g, "total") - int(&g["counts"], "cancelled")
 }
-/// What the last look at a goal that is kept alive found.
+/// What the last test of its aims found. Nothing if they were not tested yet.
 fn alive(g: &Value) -> &'static str {
     match g["watch"]["state"].as_str().unwrap_or("") {
-        "holds" => "holds",
-        "doubt" => "failed once, looking again",
-        "fails" => "failing",
+        "holds" => "all aims met",
+        "doubt" => "failed once, testing again",
+        "fails" => "not all aims met",
         "merge" => "ready to merge",
-        "stuck" => "still failing",
-        _ => "kept alive",
+        "ask" => "needs your judgment",
+        "stuck" => "aims not met",
+        _ => "",
+    }
+}
+/// The aims with what the last test said about each.
+fn aims(g: &Value) -> String {
+    let w = &g["watch"];
+    let mut out = String::new();
+    for (i, a) in list(&w["aims"]).enumerate() {
+        let seen = list(&w["results"]).find(|r| int(r, "aim") == i as i64);
+        let mark = match seen.map(|r| r["met"] == true) {
+            Some(true) => "✓",
+            Some(false) => "✗",
+            None => "·",
+        };
+        let (words, command) = (s(a, "text"), s(a, "command"));
+        let text = if words.is_empty() {
+            format!("passes: {}", visible(&command))
+        } else {
+            short(&words, 200)
+        };
+        let by = if a["taste"] == true {
+            " (you judge)"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "  {mark} {}. {text}{by}", i + 1);
+        if let Some(r) = seen.filter(|r| r["met"] != true) {
+            let _ = writeln!(out, "       {}", short(&s(r, "text"), 300));
+        }
+    }
+    if int(w, "minutes") > 0 {
+        let what = match s(w, "task") {
+            task if task.is_empty() => "Tested again".into(),
+            task => short(&task, 200),
+        };
+        let _ = writeln!(out, "  {what}, every {}", span(int(w, "minutes")));
+    }
+    out
+}
+/// "15m", "6h" or "1d".
+fn span(minutes: i64) -> String {
+    match minutes {
+        m if m % 1440 == 0 => format!("{}d", m / 1440),
+        m if m % 60 == 0 => format!("{}h", m / 60),
+        m => format!("{m}m"),
     }
 }
 /// What a goal is doing, in a few words.
@@ -925,7 +1053,7 @@ fn doing(g: &Value) -> String {
         if int(c, "failed") > 0 {
             all.push(format!("{} failed", int(c, "failed")))
         }
-        if !g["watch"].is_null() {
+        if !alive(g).is_empty() && g["merged"] != true {
             all.push(alive(g).into())
         } else if g["merged"] == true {
             all.push("merged".into())
@@ -954,11 +1082,42 @@ fn doing(g: &Value) -> String {
     }
     all.join(", ")
 }
-fn show_list(v: &Value, all: bool, look: Look) -> String {
+/// Each vision comes before its goals. `vision` and `label` choose some of them.
+fn show_list(v: &Value, all: bool, vision: &str, label: &str, look: Look) -> String {
     let mut rows = vec![];
-    for g in list(&v["goals"]).filter(|g| all || g["state"] != "done") {
-        let done = format!("{}/{}", int(&g["counts"], "done"), live(g));
-        rows.push(vec![s(g, "id"), done, short(&s(g, "title"), 60), doing(g)])
+    let fits = |g: &Value| {
+        let mut labels = list(&g["labels"]).filter_map(Value::as_str);
+        (all || g["state"] != "done")
+            && (label.is_empty() || labels.any(|l| l.to_lowercase() == label.to_lowercase()))
+    };
+    let mut row = |g: &Value, below: &str| {
+        let done = match g["kind"] == "vision" {
+            true => "vision".into(),
+            false => format!("{}/{}", int(&g["counts"], "done"), live(g)),
+        };
+        let labels: Vec<_> = list(&g["labels"]).filter_map(Value::as_str).collect();
+        let mut title = format!("{below}{}", short(&s(g, "title"), 60));
+        if !labels.is_empty() {
+            title += &format!(" [{}]", short(&labels.join(", "), 40))
+        }
+        rows.push(vec![s(g, "id"), done, title, doing(g)])
+    };
+    let goals = || list(&v["goals"]);
+    for top in goals().filter(|g| g["kind"] == "vision") {
+        if !vision.is_empty() && top["id"] != vision {
+            continue;
+        }
+        let below: Vec<_> = goals()
+            .filter(|g| g["vision"] == top["id"] && fits(g))
+            .collect();
+        if fits(top) || !below.is_empty() {
+            row(top, "");
+            below.into_iter().for_each(|g| row(g, "  "))
+        }
+    }
+    if vision.is_empty() {
+        let alone = goals().filter(|g| g["kind"] != "vision" && g["vision"] == "");
+        alone.filter(|g| fits(g)).for_each(|g| row(g, ""))
     }
     if rows.is_empty() {
         return "No goals.\n".into();
@@ -1011,6 +1170,10 @@ fn show_goal(v: &Value, url: &str, look: Look) -> String {
         let _ = writeln!(out, "{line}");
     }
     let _ = writeln!(out, "{}", look.soft(url));
+    if !g["watch"].is_null() {
+        let _ = writeln!(out, "\n{}", look.strong("Done when"));
+        out += &aims(g)
+    }
     let whole = if g["state"] == "suggested" {
         Some(("An agent suggests this goal. It has not started.", "resume"))
     } else if g["state"] == "done" {
@@ -1032,16 +1195,25 @@ fn show_goal(v: &Value, url: &str, look: Look) -> String {
         ))
     } else if g["watch"]["state"] == "stuck" {
         Some((
-            "It is kept alive, and agents could not solve this. --now tries again.",
-            "watch",
+            "Agents could not meet every aim. --now tries again.",
+            "aims",
+        ))
+    } else if g["watch"]["state"] == "ask" {
+        Some((
+            "All that can be verified is true. Are the aims that only you can judge met?",
+            "confirm",
         ))
     } else if g["finished"] == true
         && g["merged"] != true
-        && (g["watch"].is_null() || g["watch"]["state"] == "merge")
+        && (int(&g["watch"], "minutes") == 0 || g["watch"]["state"] == "merge")
     {
         let work = v["changes"]["files"].as_i64().unwrap_or(0) > 0 && !s(g, "base").is_empty();
         let next = if work { "merge" } else { "done" };
-        Some(("All tasks are done.", next))
+        let text = match g["watch"].is_null() {
+            true => "All tasks are done.",
+            false => "All aims are met.",
+        };
+        Some((text, next))
     } else {
         None
     };
@@ -1053,7 +1225,7 @@ fn show_goal(v: &Value, url: &str, look: Look) -> String {
         };
         let _ = writeln!(out, "\n{}\n  {text}", look.strong(title));
         if !next.is_empty() {
-            let more = if next == "watch" { " --now" } else { "" };
+            let more = if next == "aims" { " --now" } else { "" };
             look.advice(&mut out, &format!("{next} {id}{more}"))
         }
     }
@@ -1251,13 +1423,20 @@ fn show_inbox(v: &Value, look: Look) -> String {
                 (text + "\nDecide about it in Tyrant", String::new())
             }
             "watch" => {
-                head("Kept alive", &place(""));
+                head("Needs help", &place(""));
                 let text = match int(i, "rounds") {
                     0 => s(i, "text"),
-                    1 => format!("Still failing after 1 try. {}", s(i, "text")),
-                    n => format!("Still failing after {n} tries. {}", s(i, "text")),
+                    1 => format!("Not met after 1 try. {}", s(i, "text")),
+                    n => format!("Not met after {n} tries. {}", s(i, "text")),
                 };
-                (text, format!("watch {id} --now"))
+                (text, format!("aims {id} --now"))
+            }
+            "taste" => {
+                head("Your judgment", &place(""));
+                let row = |a: &Value| format!("\n{}. {}", int(a, "aim") + 1, s(a, "text"));
+                let rows: String = list(&i["asks"]).map(row).collect();
+                let text = format!("All that can be verified is true. Is this met?{rows}");
+                (text, format!("confirm {id}"))
             }
             "budget" => {
                 head("Task limit", &place(""));
@@ -1318,11 +1497,16 @@ fn put(text: &str) {
 fn verdict(g: &Value) -> Option<(i32, &'static str)> {
     let c = &g["counts"];
     let busy = int(c, "running") + int(c, "checking") > 0;
-    let alive = !g["watch"].is_null();
+    let w = &g["watch"];
+    let alive = int(w, "minutes") > 0;
+    // With work over, its aims are about to be tested.
+    let tests = !w.is_null() && matches!(w["state"].as_str(), Some("" | "fails" | "doubt"));
     if g["state"] == "done" || g["finished"] == true && !alive {
         Some((0, "Finished."))
     } else if g["watch"]["state"] == "stuck" {
-        Some((2, "It is kept alive and needs the human."))
+        Some((2, "Agents could not meet every aim."))
+    } else if w["state"] == "ask" {
+        Some((2, "Only the human can judge whether it is done."))
     } else if g["state"] == "suggested" {
         Some((2, "The human has not started this goal yet."))
     } else if ["asking", "failed"].iter().any(|k| int(c, k) > 0)
@@ -1335,7 +1519,7 @@ fn verdict(g: &Value) -> Option<(i32, &'static str)> {
         Some((2, "The human paused this goal."))
     } else if !busy && int(c, "todo") == 0 && alive {
         Some((0, "Nothing to do now. The goal is kept alive."))
-    } else if !busy && int(c, "todo") == 0 {
+    } else if !busy && int(c, "todo") == 0 && !tests {
         Some((2, "There is nothing left to do."))
     } else {
         None
@@ -1535,6 +1719,10 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
         }
         Some(file) => fs::read_to_string(file).map_err(|e| format!("{file}: {e}")),
     };
+    let vision = || {
+        a.get("vision")
+            .map_or(Ok(String::new()), |id| server.goal(id))
+    };
     let waited = |id: &str, limit| -> Result<i32> {
         let (code, text) = wait(dir, id, limit)?;
         // The server may have come back somewhere else.
@@ -1546,7 +1734,7 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
         Ok(code)
     };
     match a.command.as_str() {
-        "new" => {
+        "new" | "vision" => {
             let cwd = a.get("cwd").unwrap_or(".");
             let cwd = Path::new(cwd)
                 .canonicalize()
@@ -1568,8 +1756,9 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             if !each.is_null() {
                 data["each"] = each
             }
+            data["vision"] = json!(vision()?);
             if let Some(by) = &agent {
-                if !data["watch"].is_null() {
+                if int(&data["watch"], "minutes") > 0 {
                     return Err(ALIVE.into());
                 }
                 data["suggested"] = json!(true);
@@ -1596,9 +1785,16 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             return Ok(0);
         }
         "list" | "inbox" => {
+            let vision = vision()?;
             let v = server.ask("overview", json!({}))?;
             say(&v, &|| match a.command.as_str() {
-                "list" => show_list(&v, a.has("all"), look),
+                "list" => show_list(
+                    &v,
+                    a.has("all"),
+                    &vision,
+                    a.get("label").unwrap_or(""),
+                    look,
+                ),
                 _ => show_inbox(&v, look),
             });
             return Ok(0);
@@ -1739,19 +1935,41 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             let v = act("unshare", json!({"login":a.words[1]}))?;
             (v, format!("No longer shared with {}.", a.words[1].trim()))
         }
-        "watch" => {
-            let new = watch(a, "check")?;
-            match (a.has("now"), a.has("stop"), new.is_null()) {
-                (true, false, true) => (act("look", json!({}))?, "Looking now.".into()),
-                (false, true, true) => (
-                    act("update", json!({"watch":false}))?,
-                    "No longer kept alive.".into(),
-                ),
-                (false, false, false) => {
-                    (act("update", json!({"watch":new}))?, "Kept alive.".into())
-                }
-                _ => return Err("Use one of --check or --then, --now, or --stop.".into()),
+        "aims" => {
+            let old = detail()?["goal"]["watch"].take();
+            let new = watch(a, &old)?;
+            match (a.has("now"), new.is_null()) {
+                (true, true) => (act("look", json!({}))?, "Testing it now.".into()),
+                (false, false) => (act("update", json!({"watch":new}))?, "Saved.".into()),
+                (true, _) => return Err("Use --now alone.".into()),
+                _ => return Err("Say what done means with --aim, --test or --taste.".into()),
             }
+        }
+        "confirm" => {
+            let mut missing = vec![];
+            if a.has("missing") {
+                let v = detail()?;
+                let open: Vec<_> = asked(&v["goal"]["watch"]);
+                for text in a.all("missing") {
+                    missing.push(lacks(text, &open)?)
+                }
+            }
+            let text = match missing.len() {
+                0 => "Confirmed.",
+                _ => "Agents work on it.",
+            };
+            (act("confirm", json!({"missing":missing}))?, text.into())
+        }
+        "label" => {
+            let v = act("update", json!({"labels":a.words[1..]}))?;
+            (v, "Saved.".into())
+        }
+        "move" => {
+            let to = match a.words.get(1) {
+                Some(id) => server.goal(id)?,
+                None => String::new(),
+            };
+            (act("update", json!({"vision":to}))?, "Saved.".into())
         }
         "merge" => {
             let v = detail()?;
@@ -2019,24 +2237,64 @@ mod tests {
         for bad in ["", "m", "5", "0h", "-1h", "1w", "1.5h"] {
             assert!(minutes(bad).is_err(), "{bad}")
         }
-        let of = |line: &[&str]| watch(&args(line).unwrap(), "watch");
+        let of = |line: &[&str], old: &Value| watch(&args(line).unwrap(), old);
+        let none = &Value::Null;
+        let line = [
+            "new", "T", "--aim", "Clear", "--test", "make", "--taste", "Calm",
+        ];
+        let all = json!({"minutes":0,"task":"","aims":[{"command":"make","live":false},
+            {"text":"Clear"},{"text":"Calm","taste":true}]});
+        assert_eq!(of(&line, none).unwrap(), all);
+        // Only the time is new.
+        let later = of(&["aims", "x", "--every", "6h"], &all).unwrap();
         assert_eq!(
-            of(&["new", "T", "--watch", "make"]).unwrap(),
-            json!({"minutes":60,"check":"make","task":""})
+            (&later["minutes"], &later["aims"]),
+            (&json!(360), &all["aims"])
+        );
+        assert_eq!(of(&["aims", "x", "--every", "never"], &later).unwrap(), all);
+        assert_eq!(
+            of(&["aims", "x", "--aim", "A"], &later).unwrap()["minutes"],
+            360
         );
         assert_eq!(
-            of(&["new", "T", "--then", "Read"]).unwrap(),
-            json!({"minutes":1440,"check":"","task":"Read"})
+            of(&["new", "T", "--repeat", "Read"], none).unwrap(),
+            json!({"minutes":1440,"aims":[],"task":"Read"})
         );
-        assert!(of(&["new", "T"]).unwrap().is_null());
-        assert!(of(&["new", "T", "--every", "1h"]).is_err());
-        let g = |state: &str, finished| {
+        assert!(of(&["new", "T"], none).unwrap().is_null());
+        for bad in [
+            &["new", "T", "--every", "1h"][..],
+            &["new", "T", "--after-merge"],
+            &["new", "T", "--repeat", "a", "--aim", "b"],
+        ] {
+            assert!(of(bad, none).is_err())
+        }
+        let g = |state: &str, minutes, finished| {
             json!({"state":"active","finished":finished,"counts":{"done":1},"total":1,
-                "watch":{"state":state}})
+                "watch":{"state":state,"minutes":minutes}})
         };
-        assert_eq!(verdict(&g("holds", true)).unwrap().0, 0);
-        assert_eq!(verdict(&g("stuck", true)).unwrap().0, 2);
-        assert_eq!(doing(&g("holds", true)), "holds");
+        let code = |g: &Value| verdict(g).map(|v| v.0);
+        assert_eq!(code(&g("holds", 60, true)), Some(0));
+        assert_eq!(code(&g("holds", 0, true)), Some(0));
+        assert_eq!(code(&g("stuck", 60, false)), Some(2));
+        assert_eq!(code(&g("ask", 0, false)), Some(2));
+        // The test is about to come.
+        assert_eq!(code(&g("", 0, false)), None);
+        assert_eq!(doing(&g("holds", 60, true)), "all aims met");
+    }
+    #[test]
+    fn the_human_says_what_is_missing() {
+        let w = json!({"aims":[{"text":"a"},{"text":"b","taste":true},{"text":"c","taste":true}],
+            "results":[{"aim":1,"met":true}]});
+        assert_eq!(asked(&w), [2]);
+        assert_eq!(
+            lacks("Too: loud", &[2]).unwrap(),
+            json!({"aim":2,"text":"Too: loud"})
+        );
+        assert_eq!(
+            lacks("3: loud", &[1, 2]).unwrap(),
+            json!({"aim":2,"text":"loud"})
+        );
+        assert!(lacks("loud", &[1, 2]).is_err() && lacks("1: x", &[1, 2]).is_err());
     }
     #[test]
     fn a_new_goal_has_the_defaults_of_the_dialog() {
@@ -2056,7 +2314,7 @@ mod tests {
             json!({"title":"Ship","brief":"B","cwd":"/w","write":false,"review":true,"maxAgents":4,
                 "runners":[{"agent":"Codex"},{"agent":"Claude Code","profile":""}],
                 "check":"","commands":[],"decide":"ask","follow":"ask","approve":"ask","budget":200,
-                "plan":true,"trust":false,"watch":null,"tasks":[]})
+                "plan":true,"trust":false,"watch":null,"kind":"","vision":"","labels":[],"tasks":[]})
         );
         let v = make(&[
             "--with",

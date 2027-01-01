@@ -33,8 +33,37 @@ const runsOf = (g) =>
   [
     [g.write ? 'Check after each task' : 'Check, once edits are allowed', g.check ? [g.check] : []],
     [g.write ? 'May run without asking' : 'Read-only, but may run', g.commands],
-    ['Has to pass', g.watch?.check ? [g.watch.check] : []],
   ].filter(([, all]) => all.length);
+/** What done means: the aims, each with what the last test said about it. */
+const aimsOf = (g) => g.watch?.aims || g.aims || [];
+function aimsMarkup(g, ask = [], only = false) {
+  const seen = new Map((g.watch?.results || []).map((r) => [r.aim, r]));
+  const row = (a, i) => {
+    const r = seen.get(i),
+      by = a.taste ? 'You judge' : a.command ? '' : 'An agent verifies';
+    return (
+      '<li class="' +
+      (r ? (r.met ? 'met' : 'short') : '') +
+      '"><span class="mark" aria-hidden="true">' +
+      (r ? (r.met ? '✓' : '✗') : '○') +
+      '</span><span>' +
+      (r ? '<span class="sr">' + (r.met ? 'Met: ' : 'Not met: ') + '</span>' : '') +
+      esc(a.text) +
+      (a.text && a.command ? ' ' : '') +
+      (a.command ? '<code>' + esc(visible(a.command)) + '</code>' + (a.text ? '' : ' passes') + (a.live ? ' once merged' : '') : '') +
+      (by && !only ? ' <small>' + by + '</small>' : '') +
+      '</span>' +
+      (r?.text ? '<small>' + esc(r.text) + '</small>' : '') +
+      (ask.includes(i)
+        ? '<input data-aim="' + i + '" maxlength="4000" autocomplete="off" aria-label="What is missing: ' + esc(a.text) + '" placeholder="What is missing? Leave empty if it is met" />'
+        : '') +
+      '</li>'
+    );
+  };
+  const all = aimsOf(g).map((a, i) => (!only || ask.includes(i) ? row(a, i) : ''));
+  return all.length ? '<ul class="aims">' + all.join('') + '</ul>' : '';
+}
+const labelsMarkup = (g) => (g.labels || []).map((l) => '<span class="label">' + esc(l) + '</span>').join('');
 const runsMarkup = (g, more = []) =>
   '<dl class="runs">' +
   [...runsOf(g).map(([name, all]) => [name, all, 'code']), ...more]
@@ -296,6 +325,11 @@ const closing = (action) => async (t) => {
   }
 };
 const setState = (state) => (t) => goalAction('state', { id: t.goal, state });
+/** What the human wrote about the aims of a card. */
+const missingIn = (el) =>
+  [...el.querySelectorAll('[data-aim]')].flatMap((i) =>
+    i.value.trim() ? { aim: Number(i.dataset.aim), text: i.value.trim() } : [],
+  );
 const decideApproval = (action) => (t) =>
   api('action', { action, id: t.session, version: t.version, request: crypto.randomUUID() });
 const changes = {
@@ -335,6 +369,15 @@ const changes = {
     goalAction('update', { id: t.goal, budget: Math.min(MOST, Math.max(t.budget, t.used) + 100) }),
   merge: (t) => goalAction('merge', { id: t.goal }),
   look: (t) => goalAction('look', { id: t.goal }),
+  confirm: (t, answer, remember, el) => {
+    if (missingIn(el).length) throw Error('You wrote what is missing. Choose “Not yet”, or remove it.');
+    return goalAction('confirm', { id: t.goal });
+  },
+  short: (t, answer, remember, el) => {
+    const missing = missingIn(el);
+    if (!missing.length) throw Error('Say what is missing first.');
+    return goalAction('confirm', { id: t.goal, missing });
+  },
   'use-draft': (t) => goalAction('use-draft', { draft: t.draft }),
   'keep-agent': (t) => goalAction('keep-agent', { draft: t.draft }),
   allow: decideApproval('accept'),
@@ -345,14 +388,19 @@ const changes = {
   'resume-machine': ({ name }) => goalAction('update-machine', { name, enabled: true }),
   'remove-machine': ({ name }) => goalAction('remove-machine', { name }),
 };
+/** Also the commands that verify its aims, which every other place shows with them. */
+function allRuns(g) {
+  const commands = aimsOf(g).flatMap((a) => a.command || []);
+  return [...runsOf(g), ...(commands.length ? [['Has to pass', commands]] : [])];
+}
 /** What to ask before an action. Nothing is asked where the text is empty. */
 const questions = {
   active: (t) =>
-    t.suggested && runsOf(t).length
+    t.suggested && allRuns(t).length
       ? 'Start “' +
         t.goalTitle +
         '”? This runs without asking again.\n' +
-        runsOf(t)
+        allRuns(t)
           .map(([name, all]) => '\n' + name + ':\n' + all.map((c) => '  ' + visible(c) + '\n').join(''))
           .join('')
       : '',
@@ -409,7 +457,7 @@ async function perform(el, t, verb, answer) {
   const parts = [...el.querySelectorAll('button, input')].filter((b) => !b.disabled);
   for (const b of parts) b.disabled = true;
   try {
-    await changes[verb](t, answer, remember);
+    await changes[verb](t, answer, remember, el);
     empty(el);
   } catch (e) {
     toast(e.message);
@@ -566,9 +614,11 @@ const cards = {
   }),
   goal: (i) => ({
     pill: pill('s1', 'Suggestion'),
-    main: 'An agent suggests a goal',
+    main: i.visionTitle ? 'A goal for “' + i.visionTitle + '”' : 'An agent suggests a goal',
     list:
       (i.text ? '<p class="soft">' + esc(i.text) + '</p>' : '') +
+      (aimsOf(i).length ? '<div><p class="soft">Done when</p>' + aimsMarkup(i) + '</div>' : '') +
+      (i.labels?.length ? '<div>' + labelsMarkup(i) + '</div>' : '') +
       runsMarkup(i, [
         ['Folder', [i.cwd]],
         ['Agents', [joined([...new Set(i.runners.map(runnerName))])]],
@@ -594,12 +644,19 @@ const cards = {
     visit: actButton('open', 'Open'),
   }),
   watch: (i) => ({
-    pill: pill('s4', 'Kept alive'),
-    main: i.rounds ? 'Still failing after ' + plural(i.rounds, 'try', 'tries') : 'This goal needs you',
+    pill: pill('s4', 'Aims not met'),
+    main: i.rounds ? 'Not there after ' + plural(i.rounds, 'try', 'tries') : 'Agents need your help',
     more: i.text,
     change: actButton('look', 'Try again', 'primary'),
     visit: actButton('open', 'Open'),
     last: actButton('settings', 'Settings') + actButton('done', 'Mark goal done'),
+  }),
+  taste: (i) => ({
+    pill: pill('s0', 'Your judgment'),
+    main: 'All that can be verified is true. Is this?',
+    list: aimsMarkup(i, i.asks.map((a) => a.aim), true),
+    change: actButton('confirm', 'Yes, all of it', 'primary') + actButton('short', 'Not yet'),
+    visit: i.changes ? actButton('diff', 'Show changes') : actButton('open', 'Open'),
   }),
   better: (i) => ({
     pill: pill('s1', 'Saved agent'),
@@ -1059,16 +1116,17 @@ const waitPill = (g) =>
         : g.waitingFor
           ? pill('s3', 'Waiting for ' + g.waitingFor)
           : '';
-/* A goal that is kept alive: what the last look found. */
+/* What the last test of its aims found. */
 const watchStates = {
-  '': ['s3', 'Kept alive'],
-  holds: ['s2', 'Holds'],
-  doubt: ['s0', 'Looking again'],
-  fails: ['s4', 'Failing'],
+  holds: ['s2', 'All aims met'],
+  doubt: ['s0', 'Testing again'],
+  fails: ['s3', 'Not there yet'],
   merge: ['s0', 'Ready to merge'],
+  ask: ['s0', 'Your judgment'],
   stuck: ['s4', 'Needs you'],
 };
-const watchPill = (g) => pill(...watchStates[g.watch.state]);
+const watchPill = ({ watch: w }) =>
+  watchStates[w.state] ? pill(...watchStates[w.state]) : w.minutes ? pill('s3', 'Kept alive') : '';
 const span = (minutes) => {
   const [n, unit] =
     minutes % 1440 === 0 ? [minutes / 1440, 'day'] : minutes % 60 === 0 ? [minutes / 60, 'hour'] : [minutes, 'minute'];
@@ -1078,9 +1136,9 @@ function watchText(g) {
   const w = g.watch,
     busy = g.counts.todo + g.counts.running + g.counts.checking;
   return [
-    (w.check ? 'Looks every ' : 'An agent looks every ') + span(w.minutes),
-    w.at && 'last ' + ago(w.at),
-    g.state !== 'active'
+    w.minutes && (w.aims.length ? 'Tested every ' : 'An agent does it every ') + span(w.minutes),
+    w.at && (w.minutes ? 'last ' : 'tested ') + ago(w.at),
+    g.state !== 'active' || !w.minutes
       ? ''
       : busy
         ? 'next once the work is over'
@@ -1091,7 +1149,26 @@ function watchText(g) {
     .filter(Boolean)
     .join(' · ');
 }
+const metText = (g) => {
+  const all = aimsOf(g).length,
+    met = g.watch?.met ?? g.watch?.results.filter((r) => r.met).length;
+  return all ? met + ' of ' + plural(all, 'aim') + ' met' : '';
+};
 const live = (g) => g.total - g.counts.cancelled;
+/** Nothing of it is done by tasks, so their number says nothing. */
+const quiet = (g) => g.kind === 'vision' || (g.watch?.minutes && !live(g));
+/** The goals of each vision. */
+const goalsOf = (vision) => (overview?.goals || []).filter((g) => g.vision === vision);
+function leadText(all) {
+  const reached = all.filter((g) => g.state === 'done' || g.watch?.state === 'holds').length,
+    suggested = all.filter((g) => g.state === 'suggested').length,
+    open = all.length - reached - suggested;
+  return (
+    [open && plural(open, 'goal') + ' open', reached && reached + ' reached', suggested && suggested + ' suggested']
+      .filter(Boolean)
+      .join(' · ') || 'No goals yet'
+  );
+}
 function bar(g) {
   const c = g.counts,
     all = live(g);
@@ -1115,36 +1192,45 @@ function goalPill(g) {
   const c = g.counts;
   if (g.state === 'paused') return pill('s3', 'Paused');
   if (g.state === 'done') return pill('s3', 'Done');
+  if (g.state === 'suggested') return pill('s1', 'Suggested');
   if (c.asking) return pill('s0', plural(c.asking, 'question'));
   if (c.proposed > g.held + g.rest) return pill('s0', 'Plan ready');
   if (g.rest && !g.trying) return pill('s0', 'First items tried');
   if (g.held) return pill('s0', 'Task limit');
   if (c.failed) return pill('s0', c.failed + ' failed');
-  if (g.watch) return watchPill(g);
+  if (g.watch && !g.merged) return watchPill(g);
   if (g.merged) return g.finished ? pill('s2', 'Merged') : '';
   return g.finished ? pill('s0', 'Finished') : '';
 }
 const sharePill = (g) => (g.shared ? pill('s3', 'Shared with ' + g.shared) : '');
-function goalMarkup(g) {
-  const busy = g.counts.running + g.counts.checking;
+function goalMarkup(g, look = '') {
+  const busy = g.counts.running + g.counts.checking,
+    vision = g.kind === 'vision';
   return (
-    '<a class="goalRow panel" href="#/goal/' +
+    '<a class="goalRow panel ' +
+    (vision ? 'vision' : look) +
+    '" href="#/goal/' +
     esc(g.id) +
     '"><span class="goalTop"><strong>' +
     esc(g.title) +
     '</strong>' +
+    labelsMarkup(g) +
+    (vision ? pill('s1', 'Vision') : '') +
     goalPill(g) +
     waitPill(g) +
     sharePill(g) +
     '</span>' +
-    (g.watch && !live(g)
-      ? '<span class="stats"><b>' + esc(watchText(g)) + '</b>'
+    (quiet(g)
+      ? '<span class="stats"><b>' +
+        esc([metText(g), vision ? leadText(goalsOf(g.id)) : watchText(g)].filter(Boolean).join(' · ')) +
+        '</b>'
       : bar(g) +
         '<span class="stats"><b>' +
         g.counts.done +
         ' of ' +
         live(g) +
         ' done' +
+        (metText(g) && ' · ' + metText(g)) +
         (busy ? ' · ' + busy + ' running' : '') +
         '</b>') +
     (g.last
@@ -1160,7 +1246,8 @@ function goalMarkup(g) {
 // More goals than this get a filter, and rows past the other number wait to be asked for.
 const MANY = 12,
   SHOWN = 50;
-let allGoals = false;
+let allGoals = false,
+  chosenLabel = '';
 function renderGoals() {
   // A suggestion is only a card until the human agrees.
   const agreed = overview.goals.filter((g) => g.state !== 'suggested'),
@@ -1173,12 +1260,30 @@ function renderGoals() {
     .filter(Boolean)
     .join(' · ');
   $('slots').textContent = overview.running + ' of ' + overview.capacity + ' agent slots in use';
+  const labels = [...new Set(open.flatMap((g) => g.labels))].sort((a, b) => a.localeCompare(b));
+  paint(
+    $('goalLabel'),
+    '<option value="">All labels</option>' + labels.map((l) => '<option>' + esc(l) + '</option>').join(''),
+  );
+  $('goalLabel').value = chosenLabel = labels.includes(chosenLabel) ? chosenLabel : '';
+  $('goalLabel').hidden = !labels.length;
   const wanted = $('goalFilter').value.trim().toLowerCase(),
-    found = open.filter((g) => g.title.toLowerCase().includes(wanted)),
-    shown = allGoals ? found : found.slice(0, SHOWN);
-  $('goalFind').hidden = open.length <= MANY && !wanted;
-  $('goalShown').textContent = wanted ? found.length + ' of ' + open.length : '';
-  sync($('goalRows'), shown.map(row));
+    fits = (g) => g.title.toLowerCase().includes(wanted) && (!chosenLabel || g.labels.includes(chosenLabel));
+  // Each vision, and below it the goals that lead there.
+  const visions = new Map(open.filter((g) => g.kind === 'vision').map((v) => [v.id, []])),
+    found = [],
+    alone = [];
+  for (const g of open) if (g.kind !== 'vision' && fits(g)) (visions.get(g.vision) || alone).push(g);
+  for (const v of open) {
+    const below = visions.get(v.id);
+    if (below && (below.length || fits(v))) found.push([v.id, v], ...below.map((g) => [g.id, g, 'below']));
+  }
+  found.push(...alone.map((g) => [g.id, g]));
+  const shown = allGoals ? found : found.slice(0, SHOWN),
+    filtered = wanted || chosenLabel;
+  $('goalFind').hidden = open.length <= MANY && !filtered && !labels.length;
+  $('goalShown').textContent = filtered ? found.length + ' of ' + open.length : '';
+  sync($('goalRows'), shown.map(([id, g, look]) => [id, goalMarkup(g, look)]));
   $('moreGoals').hidden = shown.length === found.length;
   $('moreGoals').textContent = 'Show all ' + found.length;
   $('noGoals').hidden = agreed.length > 0;
@@ -1196,6 +1301,10 @@ function renderGoals() {
   sync($('doneRows'), show ? done.map(row) : []);
 }
 $('goalFilter').oninput = renderGoals;
+$('goalLabel').onchange = () => {
+  chosenLabel = $('goalLabel').value;
+  renderGoals();
+};
 $('moreGoals').onclick = () => {
   allGoals = true;
   renderGoals();
@@ -1382,7 +1491,7 @@ function taskChips(t) {
   return (
     (t.who ? pill('s3', t.who) : '') +
     (runner ? pill('s3', runnerName(runner)) : waiting && !t.who ? pill('s3', 'Any') : '') +
-    (t.kind === 'plan' ? pill('s3', 'Plan') : t.kind === 'review' ? pill('s3', 'Review') : t.kind === 'improve' ? pill('s3', 'Improve') : '') +
+    (t.kind === 'plan' ? pill('s3', 'Plan') : t.kind === 'review' ? pill('s3', 'Review') : t.kind === 'improve' ? pill('s3', 'Improve') : t.kind === 'judge' ? pill('s3', 'Test') : t.kind === 'discover' ? pill('s3', 'Discover') : '') +
     pill(tone, label)
   );
 }
@@ -1567,30 +1676,41 @@ function renderHead() {
     done: ['s3', 'Done'],
     suggested: ['s1', 'Suggested'],
   }[g.state];
-  const suggested = g.state === 'suggested';
+  const suggested = g.state === 'suggested',
+    vision = g.kind === 'vision';
   const runs = runsOf(g).length > 0;
   const { changes: changed } = board,
     open = changed?.files && !changed.merged && g.base && canChange(),
     ready = open && g.finished;
   const setup = [
     joined([...new Set(g.runners.map(runnerName))]),
-    reach(g, 'edits allowed'),
+    vision ? '' : reach(g, 'edits allowed'),
     g.isolate ? 'each task in its own copy' : '',
-    g.review ? 'every task reviewed' : '',
+    g.review ? (g.kind === 'vision' ? 'every task of its goals reviewed' : 'every task reviewed') : '',
     g.trust ? 'uses the project’s own Claude settings' : '',
     { ask: '', run: 'starts work by itself', decide: 'decides by itself', custom: 'own rules while you are away' }[
       modeOf(g)
     ],
-    modeOf(g) === 'ask' ? '' : 'at most ' + plural(g.budget, 'task') + (g.watch ? ' a day' : ''),
+    modeOf(g) === 'ask' ? '' : 'at most ' + plural(g.budget, 'task') + (g.watch?.minutes ? ' a day' : ''),
     g.by ? 'suggested by ' + g.by : '',
   ];
   paint(
     $('goalHead'),
-    '<nav class="crumb" aria-label="Breadcrumb"><a href="#/command" data-key="crumb">Goals</a> <i aria-hidden="true">›</i></nav><div class="goalTitle"><h1>' +
+    '<nav class="crumb" aria-label="Breadcrumb"><a href="#/command" data-key="crumb">Goals</a> <i aria-hidden="true">›</i>' +
+      (g.vision
+        ? ' <a href="#/goal/' +
+          esc(g.vision) +
+          '" data-key="vision">' +
+          esc(overview?.goals.find((v) => v.id === g.vision)?.title || 'Vision') +
+          '</a> <i aria-hidden="true">›</i>'
+        : '') +
+      '</nav><div class="goalTitle"><h1>' +
       esc(g.title) +
       '</h1><div class="goalActs">' +
+      labelsMarkup(g) +
+      (vision ? pill('s1', 'Vision') : '') +
       pill(tone, label) +
-      (g.watch && g.state === 'active' ? watchPill(g) : '') +
+      (g.watch && !changed?.merged && g.state === 'active' ? watchPill(g) : '') +
       waitPill(g) +
       (changed?.merged ? pill('s2', 'Merged') : '') +
       sharePill(g) +
@@ -1609,23 +1729,19 @@ function renderHead() {
           actButton('settings', 'Settings') +
           actButton('duplicate', 'Duplicate') +
           (suggested ? '' : actButton('share', 'Share')) +
-          actButton('add-task', 'Add task', ready || suggested ? '' : 'primary')
+          (vision ? '' : actButton('add-task', 'Add task', ready || suggested ? '' : 'primary'))
         : '') +
       '</div></div>' +
-      (g.watch && !live(g) ? '<div class="stats">' : bar(g) + '<div class="stats"><b>' + c.done + ' of ' + live(g) + ' done</b>') +
-      '<span>' +
-      c.running +
-      ' running of ' +
-      g.maxAgents +
-      ' allowed</span>' +
+      (quiet(g) ? '<div class="stats">' : bar(g) + '<div class="stats"><b>' + c.done + ' of ' + live(g) + ' done</b>') +
+      (vision ? '<span>' + esc(metText(g)) + '</span>' : '<span>' + c.running + ' running of ' + g.maxAgents + ' allowed</span>') +
       (changed?.files ? actButton('diff', changeText(changed), 'quiet') : '') +
       (g.needs ? '<span class="s0">' + plural(g.needs, 'needs you', 'need you') + '</span>' : '') +
       assumedLink(g.id) +
       (g.watch
-        ? '<span>' +
-          esc(watchText(g)) +
-          '</span>' +
-          (g.state === 'active' && canChange() ? actButton('look', 'Look now', 'quiet') : '')
+        ? (watchText(g) && '<span>' + esc(watchText(g)) + '</span>') +
+          (g.state === 'active' && canChange()
+            ? actButton('look', vision ? 'Look for goals now' : g.watch.aims.length ? 'Test now' : 'Do it now', 'quiet')
+            : '')
         : '') +
       (g.doneHour ? '<span>' + g.doneHour + ' finished in the last hour</span>' : '') +
       '<span>' +
@@ -1636,12 +1752,22 @@ function renderHead() {
         ? '<button class="quiet" id="runsToggle" data-key="runs" aria-expanded="' +
           runsOpen +
           '"><span>' +
-          (g.check || g.watch?.check
-            ? 'Check: ' + esc(visible(g.watch?.check || g.check))
+          (g.check
+            ? 'Check: ' + esc(visible(g.check))
             : plural(g.commands.length, 'allowed command')) +
           '</span></button>'
         : '') +
       '</div>' +
+      (aimsOf(g).length
+        ? '<section aria-label="Done when"><h2>' +
+          (vision ? 'Reached when' : 'Done when') +
+          '</h2>' +
+          aimsMarkup(g, g.watch.state === 'ask' && canChange() ? judged(g) : undefined) +
+          (g.watch.state === 'ask' && canChange()
+            ? '<div class="acts">' + actButton('confirm', 'Yes, all of it', 'primary') + actButton('short', 'Not yet') + '</div>'
+            : '') +
+          '</section>'
+        : '') +
       (suggested ? runsMarkup(g, [['Folder', [g.cwd]]]) : runs && runsOpen ? runsMarkup(g) : '') +
       (g.brief
         ? '<div><p id="briefText" class="' +
@@ -1658,6 +1784,36 @@ function renderHead() {
   fill($('goalHead'));
   fitBrief();
 }
+/** The goals of a vision, grouped by their first label. */
+function renderLeading() {
+  const { id, kind } = board.goal;
+  $('leading').hidden = kind !== 'vision';
+  if (kind !== 'vision') return;
+  const all = goalsOf(id),
+    groups = new Map(),
+    last = (g) => g.state === 'done';
+  for (const g of all.sort((a, b) => last(a) - last(b))) {
+    const name = g.labels[0] || '';
+    groups.set(name, [...(groups.get(name) || []), g]);
+  }
+  const named = [...groups].sort(([a], [b]) => !a - !b || a.localeCompare(b));
+  $('leadingCount').textContent = leadText(all);
+  $('addGoal').hidden = !canChange();
+  sync(
+    $('leadingRows'),
+    named.flatMap(([name, goals]) => [
+      ...(name || named.length > 1 ? [['label:' + name, '<h3>' + esc(name || 'Without a label') + '</h3>']] : []),
+      ...goals.map((g) => [g.id, goalMarkup(g)]),
+    ]),
+  );
+}
+$('addGoal').onclick = () => {
+  const { id, cwd, runners, maxAgents, review, check } = board.goal;
+  openGoalDialog(null, { title: '', brief: '', vision: id, cwd, runners, maxAgents, review, check });
+};
+/** The aims that wait for the human. */
+const judged = (g) =>
+  g.watch.aims.flatMap((a, i) => (a.taste && !g.watch.results.some((r) => r.aim === i && r.met) ? i : []));
 // The toggle is only useful for a brief that does not fit.
 function fitBrief() {
   const text = $('briefText');
@@ -1675,6 +1831,8 @@ const leads = {
   'watch.holds': (e) => e.text + '.',
   'watch.fails': (e) => e.text + '.',
   'watch.stuck': () => 'Needs you.',
+  'watch.asked': () => 'Your judgment is needed.',
+  'goals.found': (e) => e.text + '.',
   'plan.proposed': () => 'Plan proposed.',
   'plan.approved': () => 'Plan approved.',
   'plan.rejected': () => 'Plan rejected.',
@@ -1723,7 +1881,7 @@ function renderSide() {
     activity
       ? events.map((e) => [
           'e' + e.id,
-          row((leads[e.kind] || (() => e.kind))(e), /^(goal\.(state|merged)|watch\.(?!stuck).*)$/.test(e.kind) ? '' : e.text, e.at),
+          row((leads[e.kind] || (() => e.kind))(e), /^(goal\.(state|merged)|goals\.found|watch\.(?!stuck).*)$/.test(e.kind) ? '' : e.text, e.at),
         ])
       : side === 'notes'
         ? notes.map((n, i) => ['n' + i, row(n.task ? '#' + n.task : 'Note', n.text, n.at)]).reverse()
@@ -1782,6 +1940,7 @@ function renderGoal() {
   }
   if (task && (full?.n !== task.n || full.updated !== task.updated)) loadTask(task.n, task.updated);
   renderHead();
+  renderLeading();
   renderGroups();
   renderSide();
   if ($('shareDialog').open) renderShares();
@@ -1987,13 +2146,14 @@ async function submit(button, error, work) {
     button.disabled = false;
   }
 }
-let edited = null,
+let formKind = '',
+  edited = null,
   // What a new goal was filled in from, if not from what the human typed before.
   copied = null,
   before = '',
   reviewTouched = false,
   draft = {};
-const drafted = ['goalName', 'goalBrief', 'goalTasks', 'goalEach', 'goalItems', 'aliveCheck', 'aliveTask'];
+const drafted = ['goalName', 'goalBrief', 'goalTasks', 'goalEach', 'goalItems', 'goalLabels', 'repeatTask'];
 const readRunners = () =>
   [...$('runnerRows').querySelectorAll('input')].flatMap((tick, i) => {
     if (!tick.checked || tick.disabled) return [];
@@ -2047,7 +2207,7 @@ function showAway() {
 function showMore() {
   const ticks = [...$('runnerRows').querySelectorAll('input')];
   ticks.forEach((t, i) => ($('modelRows').children[i].hidden = !t.checked || t.disabled));
-  $('checkField').hidden = !$('goalWrite').checked;
+  $('checkField').hidden = !$('goalWrite').checked && formKind !== 'vision';
   showEach();
   const models = readRunners()
       .map((r) => r.model)
@@ -2097,36 +2257,125 @@ function showMode() {
     'A plan: an agent proposes the tasks' + (modes[m]?.approve === 'auto' ? ' and they start at once' : ' and I approve them');
 }
 $('goalMode').onchange = showMode;
-/* Keep alive. */
+/* Done when: the aims. */
 const SPANS = [5, 15, 60, 360, 1440, 10080];
-function showAlive() {
-  const on = $('goalAlive').checked,
-    command = !!$('aliveCheck').value.trim();
-  $('aliveFields').hidden = $('noneField').hidden = !on;
-  if (!on && $('startNone').checked) $('startPlan').checked = true;
-  $('aliveHelp').textContent = command
-    ? 'Costs no tokens. If it fails twice in a row, an agent gets its output. ' +
-      ($('goalWrite').checked ? 'After three tries that did not help, Tyrant asks you.' : 'It may not edit, so if that changes nothing, Tyrant asks you.')
-    : 'Costs no tokens. Without one, an agent looks every time.';
-  $('aliveTaskText').textContent = command ? 'What the agent does when it fails' : 'What the agent does each time';
-  $('aliveTask').placeholder = command
-    ? $('goalWrite').checked
-      ? 'Find the cause and fix it'
-      : 'Find the cause and say what would fix it'
-    : 'e.g. Read the new issues and propose a task for each real bug';
+const VERIFIERS = { agent: 'An agent verifies', command: 'A command verifies', taste: 'I judge' };
+const wordHints = {
+  agent: 'What is true then? e.g. A new user gets through the setup alone',
+  command: 'What this means',
+  taste: 'e.g. The start page feels calm',
+};
+function addAim(a = {}) {
+  const li = document.createElement('li'),
+    by = a.taste ? 'taste' : a.command ? 'command' : 'agent';
+  li.className = 'aimRow';
+  li.innerHTML =
+    '<input class="aimText" aria-label="Aim" maxlength="2000" autocomplete="off" value="' +
+    esc(a.text) +
+    '" /><select class="aimBy" aria-label="Who verifies it">' +
+    Object.entries(VERIFIERS)
+      .map(([key, name]) => '<option value="' + key + '"' + (key === by ? ' selected' : '') + '>' + name + '</option>')
+      .join('') +
+    '</select><button type="button" class="aimGone" aria-label="Remove this aim" title="Remove this aim"><svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><path d="M2 2l8 8M10 2l-8 8" /></svg></button>' +
+    '<input class="aimCommand" aria-label="Command that passes" placeholder="e.g. cargo test" maxlength="2000" autocomplete="off" spellcheck="false" value="' +
+    esc(a.command) +
+    '" /><label class="check"><input type="checkbox" class="aimLive"' +
+    (a.live ? ' checked' : '') +
+    ' /> Only once the work is merged</label>';
+  // A command says enough by itself. Words that an agent wrote for it stay.
+  li.dataset.words = a.command && a.text ? 1 : '';
+  $('aimRows').append(li);
+  showAim(li);
+  return li;
+}
+function showAim(li) {
+  const by = li.querySelector('.aimBy').value,
+    words = li.querySelector('.aimText');
+  words.hidden = by === 'command' && !li.dataset.words;
+  words.placeholder = wordHints[by];
+  li.querySelector('.aimCommand').hidden = by !== 'command';
+  li.querySelector('.aimLive').parentNode.hidden = by !== 'command' || !$('goalWrite').checked;
+}
+const readAims = () =>
+  [...$('aimRows').children].flatMap((li) => {
+    const by = li.querySelector('.aimBy').value,
+      words = li.querySelector('.aimText'),
+      text = words.hidden ? '' : words.value.trim(),
+      command = by === 'command' ? li.querySelector('.aimCommand').value.trim() : '';
+    if (by === 'command' ? !command : !text) return [];
+    return { text, command, taste: by === 'taste', live: !!command && li.querySelector('.aimLive').checked };
+  });
+function showDone() {
+  const vision = formKind === 'vision',
+    never = !vision && $('doneKind').value === 'never',
+    any = readAims().length > 0,
+    chosen = $('doneEvery').value;
+  for (const li of $('aimRows').children) showAim(li);
+  $('aimsBox').hidden = never;
+  $('repeatField').hidden = !never;
+  $('everyText').textContent = never ? 'Again' : 'Once all is true';
+  const spans = [...new Set([...SPANS, edited?.watch?.minutes || copied?.watch?.minutes || 60])].sort((a, b) => a - b);
+  paint(
+    $('doneEvery'),
+    (never ? '' : '<option value="0">' + (vision ? 'It is reached' : 'It is done') + '</option>') +
+      spans.map((m) => '<option value="' + m + '">' + (never ? 'every ' : 'Test it again every ') + span(m) + '</option>').join(''),
+  );
+  $('doneEvery').value = chosen;
+  if (!$('doneEvery').value) $('doneEvery').value = never ? 1440 : 0;
+  $('doneEvery').parentNode.hidden = !never && !any;
+  const lasts = never || (any && Number($('doneEvery').value) > 0);
+  $('noneField').hidden = !lasts;
+  if (!lasts && $('startNone').checked) $('startPlan').checked = true;
+  $('doneHelp').textContent = never
+    ? ''
+    : vision
+      ? 'While an aim is not met, agents look for goals that lead there. You decide which of them start.'
+      : any
+        ? 'Tested when all tasks are over: first the commands, which cost nothing, then by an agent, and last by you. While an aim is not met, more work starts.'
+        : 'Without an aim, you say when it is done.';
   showStart();
 }
-$('goalAlive').onchange = $('aliveCheck').oninput = showAlive;
-/** What the form says: false for no longer. Without a change, nothing. */
-function readAlive() {
-  if (!$('goalAlive').checked) return edited?.watch ? false : undefined;
-  const watch = {
-    minutes: Number($('aliveEvery').value),
-    check: $('aliveCheck').value.trim(),
-    task: $('aliveTask').value.trim(),
-  };
-  if (!watch.check && !watch.task) throw Error('Enter a command, or what an agent should do each time.');
-  return watch;
+$('aimRows').oninput = showDone;
+$('aimRows').onclick = (e) => {
+  const gone = e.target.closest('.aimGone');
+  if (!gone) return;
+  const li = gone.closest('li'),
+    next = li.nextElementSibling || li.previousElementSibling;
+  li.remove();
+  (next?.querySelector('.aimGone') || $('addAim')).focus();
+  showDone();
+};
+$('addAim').onclick = () => {
+  addAim().querySelector('.aimText').focus();
+  showDone();
+};
+$('doneEvery').onchange = showDone;
+$('doneKind').onchange = () => {
+  if ($('doneKind').value === 'never') $('startNone').checked = true;
+  showDone();
+};
+/** What the form says: false if only the human knows. Without a change, nothing. */
+function readDone() {
+  const minutes = Number($('doneEvery').value);
+  if (formKind !== 'vision' && $('doneKind').value === 'never') {
+    const task = $('repeatTask').value.trim();
+    if (!task) throw Error('Enter what the agent does each time.');
+    return { minutes, aims: [], task };
+  }
+  const aims = readAims();
+  if (aims.length) return { minutes, aims, task: '' };
+  if (formKind === 'vision') throw Error('Add at least one aim: what is true once the vision is reached?');
+  return edited?.watch ? false : undefined;
+}
+/** The visions to choose from, and the labels that exist. */
+function offerVisions(base) {
+  const all = overview?.goals || [],
+    visions = all.filter((g) => g.kind === 'vision' && (g.state !== 'done' || g.id === base.vision)),
+    labels = [...new Set(all.flatMap((g) => g.labels))].sort((a, b) => a.localeCompare(b));
+  $('goalVision').replaceChildren(new Option('None', ''), ...visions.map((v) => new Option(v.title, v.id)));
+  $('goalVision').value = base.vision || '';
+  $('goalVision').parentNode.hidden = !visions.length;
+  $('labelsHelp').textContent = 'Separated by commas.' + (labels.length ? ' In use: ' + labels.slice(0, 12).join(', ') : '');
 }
 /* What the last new goal was created with: {runners, agents, limit, mode}. */
 function lastUsed() {
@@ -2237,6 +2486,9 @@ $('filesPattern').onkeydown = (e) => {
 function openGoalDialog(goal = null, from = null) {
   edited = goal;
   copied = from;
+  formKind = (goal || from)?.kind || '';
+  const vision = formKind === 'vision',
+    fresh = !goal && !from;
   const last = goal ? {} : lastUsed(),
     base = goal || from || {};
   const machines = overview?.machines || [];
@@ -2298,8 +2550,13 @@ function openGoalDialog(goal = null, from = null) {
     .join('');
   $('awayHelp').hidden = !machines.length;
   $('accountHelp').hidden = options.length === new Set(options.map((r) => r.agent)).size;
-  $('goalDialogTitle').textContent = goal ? 'Goal settings' : 'New goal';
-  $('saveGoal').textContent = goal ? 'Save' : 'Create goal';
+  const noun = vision ? 'vision' : 'goal';
+  $('goalForm').classList.toggle('vision', vision);
+  $('goalDialogTitle').textContent = goal ? (vision ? 'Vision settings' : 'Goal settings') : 'New ' + noun;
+  $('saveGoal').textContent = goal ? 'Save' : 'Create ' + noun;
+  $('goalBrief').placeholder = vision
+    ? 'Why does it matter? What is out of bounds? Every agent on its goals reads this.'
+    : 'What to do, what not to touch, and which files matter.';
   $('goalName').value = goal || from ? base.title : draft.goalName || '';
   $('goalBrief').value = goal || from ? base.brief : draft.goalBrief || '';
   $('goalTasks').value = from ? (from.tasks || []).map((t) => t.title).join('\n') : draft.goalTasks || '';
@@ -2322,14 +2579,16 @@ function openGoalDialog(goal = null, from = null) {
   $('goalTrust').checked = !!base.trust;
   $('goalCommands').value = base.commands?.join('\n') || '';
   $('moreOptions').open = false;
-  const alive = base.watch;
-  const spans = [...new Set([...SPANS, alive?.minutes || 60])].sort((a, b) => a - b);
-  $('aliveEvery').replaceChildren(...spans.map((m) => new Option(span(m), m)));
-  $('aliveEvery').value = alive?.minutes || 60;
-  $('aliveCheck').value = alive?.check ?? (goal || from ? '' : draft.aliveCheck || '');
-  $('aliveTask').value = alive?.task ?? (goal || from ? '' : draft.aliveTask || '');
-  $('goalAlive').checked = !!($('aliveCheck').value || $('aliveTask').value);
-  $('aliveField').hidden = goal?.state === 'suggested';
+  $('aimRows').replaceChildren();
+  const aims = base.watch?.aims || (fresh && draft.aims) || [];
+  for (const a of aims.length ? aims : [{}]) addAim(a);
+  $('repeatTask').value = base.watch?.task ?? (fresh ? draft.repeatTask || '' : '');
+  $('doneKind').value = $('repeatTask').value && !aims.length ? 'never' : 'aims';
+  $('doneEvery').value = '';
+  showDone();
+  $('doneEvery').value = base.watch?.minutes || (fresh && draft.every) || ($('doneKind').value === 'never' ? 1440 : 0);
+  offerVisions(base);
+  $('goalLabels').value = base.labels?.join(', ') ?? (fresh ? draft.goalLabels || '' : '');
   $('isolateField').hidden = $('isolateHelp').hidden = copiesFixed();
   $('isolateFixed').hidden = !copiesFixed();
   $('isolateFixed').textContent = goal?.isolate
@@ -2342,8 +2601,8 @@ function openGoalDialog(goal = null, from = null) {
   $('goalReview').checked = base.review ?? readRunners().length > 1;
   reviewTouched = base.review !== undefined;
   $('folderField').hidden = $('startField').hidden = !!goal;
-  $(from?.lines?.length ? 'startEach' : from?.tasks?.length ? 'startTasks' : from?.watch && !from.total ? 'startNone' : 'startPlan').checked = true;
-  showAlive();
+  $(from?.lines?.length ? 'startEach' : from?.tasks?.length ? 'startTasks' : from?.watch?.minutes && !from.total ? 'startNone' : 'startPlan').checked = true;
+  showDone();
   if (!goal) {
     loadFolders();
     // A copy keeps the agent that all its tasks had.
@@ -2354,9 +2613,11 @@ function openGoalDialog(goal = null, from = null) {
   $('goalDialog').showModal();
 }
 $('newGoal').onclick = $('firstGoal').onclick = () => openGoalDialog();
+$('newVision').onclick = () => openGoalDialog(null, { kind: 'vision', title: '', brief: '', cwd: defaultFolder() });
 $('tryExample').onclick = () => openGoalDialog(null, EXAMPLE);
 $('goalDialog').onclose = () => {
-  if (!edited && !copied) draft = Object.fromEntries(drafted.map((id) => [id, $(id).value]));
+  if (edited || copied) return;
+  draft = { ...Object.fromEntries(drafted.map((id) => [id, $(id).value])), aims: readAims(), every: $('doneEvery').value };
 };
 $('runnerRows').onchange = (e) => {
   // Another account of the same provider comes instead.
@@ -2373,7 +2634,7 @@ function showCopy() {
 }
 $('goalWrite').onchange = () => {
   showCopy();
-  showAlive();
+  showDone();
 };
 $('goalIsolate').onchange = showCopy;
 let folderTimer;
@@ -2403,8 +2664,13 @@ $('goalForm').onsubmit = (e) => {
       // Rules without a name are kept, also in a copy.
       ...(modes[$('goalMode').value] || (({ decide, follow, approve }) => ({ decide, follow, approve }))(edited || copied)),
       budget: Number($('goalBudget').value),
-      watch: readAlive(),
+      watch: readDone(),
+      ...(formKind !== 'vision' && {
+        vision: $('goalVision').value,
+        labels: $('goalLabels').value.split(',').map((l) => l.trim()).filter(Boolean),
+      }),
     };
+    if (formKind === 'vision') data.write = false;
     // Edits that are allowed later get copies by themselves, if the folder is in a repository.
     if (opensLate()) {
       if (!$('goalIsolate').checked) data.isolate = false;
@@ -2417,20 +2683,22 @@ $('goalForm').onsubmit = (e) => {
       await reload();
       return;
     }
-    const plan = $('startPlan').checked,
-      many = $('startEach').checked,
+    const vision = formKind === 'vision',
+      plan = !vision && $('startPlan').checked,
+      many = !vision && $('startEach').checked,
       each = { task: $('goalEach').value.trim(), items: items(), tryFirst: triesFirst(items().length), agent: $('goalWho').value };
     const tasks = lines('goalTasks').map((title) => ({ title, agent: $('goalWho').value }));
     if (many && !each.task) throw Error('Enter the task for each item.');
     if (many && !each.items.length) throw Error('Enter at least one item.');
-    if (!plan && !many && !tasks.length && !$('startNone').checked) throw Error('Enter at least one task.');
+    if (!vision && !plan && !many && !tasks.length && !$('startNone').checked) throw Error('Enter at least one task.');
     if (many && !maySpend(each.items.length)) return;
     const { id } = await goalAction('create', {
       ...data,
       runners,
       cwd: $('goalFolder').value.trim(),
       plan,
-      ...(many ? { each } : { tasks: $('startTasks').checked ? tasks : [] }),
+      kind: formKind,
+      ...(many ? { each } : { tasks: !vision && $('startTasks').checked ? tasks : [] }),
     });
     localStorage.tyrantGoal = JSON.stringify({
       runners,
@@ -2440,6 +2708,7 @@ $('goalForm').onsubmit = (e) => {
       mode: $('goalMode').value,
     });
     for (const field of drafted) $(field).value = '';
+    $('aimRows').replaceChildren();
     $('goalDialog').close();
     go('#/goal/' + id);
   });
