@@ -142,6 +142,16 @@ operator manages; sessions are detail underneath it.
   every ten minutes. What is not known counts as different. Two goals may still
   use different accounts, because the human chose them. Goals from before keep
   the first account they had.
+- **Saved agents** (`src/goals/saved.rs`) are ways of working, not roles: there are
+  no titles, managers or reporting lines. A task holds the number of one, or none.
+  Its instructions go into the prompt as the human's own words. Its provider is
+  required, never a preference, so a task whose provider is at its limit waits
+  while others go on. A change that would leave an open task without its provider
+  is refused. It can only take permissions away: a goal that does not allow edits
+  stays read-only. Plans are offered those that fit the goal; a name that is
+  unknown or does not fit counts as none. Removed ones stay in the table for
+  their tasks. Outcomes record which one did the work, counted anew when its
+  instructions, provider, model or edit permission change.
 - **Accounts are budgets.** An account is an agent plus, for Claude Code, a
   profile. Workers report Claude's limit windows as they run; Codex is asked
   every five minutes while an active goal uses it. A worker starts only on an

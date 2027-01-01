@@ -1,5 +1,5 @@
 /* Run with python3 tests/smoke.py node tests/browser.cjs, with Playwright on NODE_PATH.
-   Arguments: the address, the width and the part: all, machines, attention, each or share. */
+   Arguments: the address, the width and the part: all, machines, attention, each, library or share. */
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -779,6 +779,108 @@ const width = Number(process.argv[3]);
       assert.match(confirmed.join(), /^Delete the rule “Which currency/);
       await click('#rulesDialog [data-close]');
     }
+    // The library of saved agents, and a goal whose tasks are done by one of them.
+    async function library() {
+      await page.goto(process.argv[2] + '/#/command');
+      await click('#openLibrary');
+      const rows = page.locator('#savedRows li');
+      await page.waitForSelector('#noSaved :text("No saved agents yet.")');
+      await click('#addStarters');
+      await page.waitForFunction(() => document.querySelectorAll('#savedRows li').length === 5);
+      assert.ok(!(await page.locator('#noSaved').isVisible()));
+      assert.match(await rows.first().innerText(), /^Check claims\s+Making sure .* true\s+Any provider · read-only/);
+      await fitsIn('#libraryDialog');
+      await targets('#libraryDialog');
+      await shot('library');
+      await click('#addSaved');
+      assert.ok(await page.locator('#savedModel').isDisabled());
+      await page.fill('#savedName', 'check CLAIMS');
+      await page.fill('#savedGood', 'Comparing two things');
+      await page.fill('#savedHow', 'Put both next to each other.\nName each difference.');
+      await page.selectOption('#savedAgent', 'Claude Code');
+      await page.fill('#savedModel', 'opus');
+      await fitsIn('#libraryDialog');
+      await targets('#libraryDialog');
+      await shot('savedform');
+      await click('#saveSaved');
+      await page.waitForSelector('#savedError:text("already in the library")');
+      assert.match(errors.join(), /^[^,]*status of 400[^,]*$/);
+      errors.length = 0;
+      await page.fill('#savedName', 'Compare');
+      await click('#saveSaved');
+      const compare = rows.filter({ hasText: 'Compare' });
+      await compare.locator('small:text("Claude Code, opus · read-only")').waitFor();
+      await compare.locator('[data-do=edit]').click();
+      assert.equal(await page.inputValue('#savedHow'), 'Put both next to each other.\nName each difference.');
+      await click('#cancelSaved');
+      assert.ok(!(await page.locator('#savedForm').isVisible()));
+      await click('#libraryDialog [data-close]');
+
+      // Only those that the chosen providers can be.
+      await click('#newGoal');
+      assert.ok(!(await page.locator('#goalWho').isVisible()));
+      await page.fill('#goalName', 'Two texts ' + width);
+      await page.check('#startTasks');
+      await page.fill('#goalTasks', 'Old and new');
+      await page.uncheck('#goalReview');
+      const names = () => page.$$eval('#goalWho option', (all) => all.map((o) => o.value));
+      await until(async () => (await names()).includes('Compare'));
+      for (const box of await page.locator('#runnerRows input[data-agent="Claude Code"]').all()) await box.uncheck();
+      assert.deepEqual(await names(), ['', 'Check claims', 'Cover with tests', 'Find the cause', 'Make it smaller', 'Write for readers']);
+      await page.locator('#runnerRows input[data-agent="Claude Code"]').first().check();
+      await page.selectOption('#goalWho', 'Compare');
+      // One account per provider: another one replaces the first.
+      const claude = page.locator('#runnerRows input[data-agent="Claude Code"]');
+      assert.equal(await claude.count(), 2);
+      await claude.nth(1).check();
+      assert.deepEqual([await claude.nth(0).isChecked(), await claude.nth(1).isChecked()], [false, true]);
+      assert.ok(await page.locator('#accountHelp').isVisible());
+      assert.equal(await page.inputValue('#goalWho'), 'Compare');
+      await fitsIn('#goalDialog');
+      await page.locator('#goalWho').scrollIntoViewIfNeeded();
+      await shot('doneby');
+      await click('#saveGoal');
+      await page.waitForSelector('#goalHead h1:text("Two texts")');
+      await finished(1);
+      assert.match(await row(1).innerText(), /Compare\s+Claude Code · /);
+      await click('#goalHead [data-do=add-task]');
+      await page.fill('#taskName', 'And the newest');
+      await until(async () => (await page.$$eval('#taskWho option', (all) => all.length)) === 7);
+      await page.selectOption('#taskWho', 'Check claims');
+      await fitsIn('#taskDialog');
+      await click('#saveTask');
+      await finished(2);
+      assert.match(await row(2).innerText(), /Check claims/);
+      await fitsIn('#goalView');
+      await shot('savedtasks');
+      await click('.crumb a');
+      await click('#openLibrary');
+      await compare.locator('small:text("1 of 1 task passed first time")').waitFor();
+      confirmed.length = 0;
+      await compare.locator('[data-do=delete]').click();
+      await page.waitForFunction(() => document.querySelectorAll('#savedRows li').length === 5);
+      assert.match(confirmed.join(), /^Delete “Compare”\?$/);
+      await click('#libraryDialog [data-close]');
+
+      // A session can start as one of them.
+      await page.goto(process.argv[2] + '/#/sessions');
+      await click('#new');
+      await until(() => page.locator('#launchWho').isVisible());
+      await page.selectOption('#launchWho', 'Cover with tests');
+      assert.ok(await page.isChecked('#write'));
+      await fitsIn('#launcher');
+      await shot('launchas');
+      let sent = '';
+      await page.route('**/api/action', (route) => {
+        sent = JSON.parse(route.request().postData()).prompt;
+        return route.fulfill({ status: 400, json: { error: 'Not in this test' } });
+      });
+      await page.fill('#task', 'The parser');
+      await click('#start');
+      await page.waitForSelector('#launchError:text("Not in this test")');
+      assert.match(sent, /^The parser\n\nWork like this:\nFind what would break/);
+      errors.length = 0;
+    }
     // A goal that someone else may read: the dialog with every state of Tailscale, and their page.
     async function share() {
       const tailscale = (state) => {
@@ -951,7 +1053,7 @@ const width = Number(process.argv[3]);
       assert.equal(await page.locator('.goalRow .pill:text("Shared")').count(), 1);
     }
     // Checked against servers of their own, at the same time as the rest.
-    const own = { machines, attention, each, share }[process.argv[4]];
+    const own = { machines, attention, each, library, share }[process.argv[4]];
     if (own) {
       await own();
       assert.deepEqual(errors, []);

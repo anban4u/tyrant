@@ -92,6 +92,7 @@
                 hidden
               ></button>
               <button class="quiet" id="addMachine" hidden>Add machine</button>
+              <button class="quiet" id="openLibrary">Agents</button>
               <button class="quiet" id="openRules">Rules</button>
               <button class="quiet" id="openScores">Scorecard</button>
             </div>
@@ -219,6 +220,7 @@
         >
         <label id="profileField">Claude profile<select id="profile"></select></label>
         <label>Model<input id="model" placeholder="Use CLI default" maxlength="120" /></label>
+        <label class="whoField" hidden>Saved agent<select id="launchWho"></select></label>
         <label>Working directory<input id="cwd" required placeholder="Project folder" /></label>
         <div id="projectRoot" class="sub"></div>
         <label id="writeField"
@@ -344,6 +346,7 @@
               ><input type="checkbox" id="tryFirst" /> Try a few first</label
             >
           </div>
+          <div id="goalWhoField"><label class="whoField" hidden>Done by<select id="goalWho"></select></label></div>
         </fieldset>
         <details id="moreOptions">
           <summary>
@@ -420,6 +423,7 @@
         <label
           >Start after<input id="taskAfter" placeholder="Task numbers, for example 3, 5" />
         </label>
+        <label class="whoField" hidden>Done by<select id="taskWho"></select></label>
         <label id="ruleField" hidden
           >Rule for the other agents (optional)<input
             id="taskRule"
@@ -475,6 +479,63 @@
         <p class="error" id="eachError" role="alert"></p>
         <div class="row actions">
           <button type="button" data-close>Cancel</button><button class="primary" id="saveEach">Save and continue</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="libraryDialog" aria-labelledby="libraryTitle">
+      <div class="spread">
+        <h1 id="libraryTitle">Agents</h1>
+        <button type="button" data-close>Close</button>
+      </div>
+      <p class="sub">
+        Ways of working that you saved to use again. Name one for a task, or let a plan choose.
+      </p>
+      <ul id="savedRows"></ul>
+      <div id="noSaved" hidden>
+        <p>No saved agents yet.</p>
+        <button type="button" id="addStarters">Add five to start with</button>
+      </div>
+      <button type="button" id="addSaved">New saved agent</button>
+      <form id="savedForm" hidden>
+        <h2 id="savedTitle"></h2>
+        <label
+          >Name<input id="savedName" required maxlength="60" placeholder="e.g. Check claims" autocomplete="off"
+        /></label>
+        <label
+          >Good for<input
+            id="savedGood"
+            required
+            maxlength="200"
+            placeholder="When to use it, in one sentence"
+            aria-describedby="savedGoodHelp"
+            autocomplete="off"
+        /></label>
+        <p class="sub" id="savedGoodHelp">A plan reads this to decide which tasks it suits.</p>
+        <label
+          >How it works<textarea
+            id="savedHow"
+            rows="7"
+            required
+            maxlength="8000"
+            placeholder="What to do first, what counts as done, what to leave alone"
+          ></textarea>
+        </label>
+        <div class="pair">
+          <label
+            >Provider<select id="savedAgent">
+              <option value="">Any in the goal</option>
+              <option>Codex</option>
+              <option>Claude Code</option>
+            </select></label
+          >
+          <label>Model<input id="savedModel" placeholder="Default" maxlength="120" autocomplete="off" spellcheck="false" /></label>
+        </div>
+        <label class="check" id="savedWriteField"
+          ><input type="checkbox" id="savedWrite" /> May edit files, where the goal allows it</label
+        >
+        <p class="error" id="savedError" role="alert"></p>
+        <div class="row actions">
+          <button type="button" id="cancelSaved">Cancel</button><button class="primary" id="saveSaved">Save</button>
         </div>
       </form>
     </dialog>

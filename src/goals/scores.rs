@@ -11,8 +11,8 @@ pub(super) fn note(tx: &Transaction, id: &str, t: &Task, result: &str) -> Result
         return Ok(());
     };
     let sql = format!(
-        "INSERT OR IGNORE INTO outcomes(run,at,goal,n,machine,agent,profile,model,kind,result,seconds,retries)
-         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,count(*) FROM outcomes
+        "INSERT OR IGNORE INTO outcomes(run,at,goal,n,machine,agent,profile,model,kind,result,seconds,who,retries)
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,count(*) FROM outcomes
          WHERE goal=?3 AND n=?4 AND result IN ('{}')",
         BAD.join("','")
     );
@@ -29,7 +29,8 @@ pub(super) fn note(tx: &Transaction, id: &str, t: &Task, result: &str) -> Result
             t.model,
             t.kind,
             result,
-            t.took
+            t.took,
+            t.who
         ],
     )?;
     Ok(())

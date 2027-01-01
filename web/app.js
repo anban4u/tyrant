@@ -990,6 +990,7 @@ $('new').onclick = () => {
   $('profile').replaceChildren(...settings.profiles.map((p) => new Option(profileName(p), p)));
   $('launchError').textContent = '';
   access();
+  loadLibrary().then(() => offerSaved('launchWho', null, ''));
   $('launcher').showModal();
 };
 $('launch').onsubmit = async (e) => {
@@ -1005,7 +1006,7 @@ $('launch').onsubmit = async (e) => {
       model: $('model').value.trim(),
       cwd: $('cwd').value.trim(),
       write: $('write').checked,
-      prompt: $('task').value,
+      prompt: launchedAs() ? $('task').value + '\n\nWork like this:\n' + launchedAs().how : $('task').value,
       request: crypto.randomUUID(),
     });
     $('task').value = '';

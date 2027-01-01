@@ -1,7 +1,7 @@
 use crate::{
     agents::{self, Jobs},
     connect, files,
-    goals::{self, Decided, Each, Edit, Goal, NewTask, RuleEdit, Runner, View, Which},
+    goals::{self, Decided, Each, Edit, Goal, NewTask, RuleEdit, Runner, Saved, View, Which},
     library::{self, Library, Organization, Session},
     tree::Stat,
 };
@@ -108,7 +108,39 @@ fn instruction(v: &Value) -> Result<String, String> {
 fn each(v: &Value) -> Result<Each, String> {
     let items: Vec<String> =
         serde_json::from_value(v["items"].clone()).map_err(|_| "Invalid items")?;
-    Each::new(&instruction(&v["task"])?, &items, flag(&v["tryFirst"])?).map_err(|e| e.to_string())
+    let mut each = Each::new(&instruction(&v["task"])?, &items, flag(&v["tryFirst"])?)
+        .map_err(|e| e.to_string())?;
+    each.who = text(&v["agent"], 0, 60, "Unknown agent")?;
+    Ok(each)
+}
+/// An agent for the library.
+fn saved(v: &Value) -> Result<Saved, String> {
+    let one = |v: &Value, most, error: &str| -> Result<String, String> {
+        let text = text(v, 1, most, error)?;
+        let plain = !text.contains(|c: char| c.is_control());
+        plain.then_some(text).ok_or_else(|| error.into())
+    };
+    let agent = string(v, "agent");
+    if !matches!(agent, "" | "Codex" | "Claude Code") {
+        return Err("Unsupported agent".into());
+    }
+    Ok(Saved {
+        name: one(&v["name"], 60, "Enter a name of 1–60 characters")?,
+        good: one(
+            &v["good"],
+            200,
+            "Say what it is good for, in 1–200 characters",
+        )?,
+        how: text(
+            &v["how"],
+            1,
+            8000,
+            "Enter instructions of 1–8,000 characters",
+        )?,
+        agent: agent.into(),
+        model: model(v)?.into(),
+        write: flag(&v["write"])?.unwrap_or(false),
+    })
 }
 /// A person as Tailscale names them, which is not always a real address.
 fn address(v: &Value) -> Result<String, String> {
@@ -421,6 +453,10 @@ impl App {
                 let rules = self.goals.rules().map_err(|e| e.to_string())?;
                 Ok(json!({"rules":rules}))
             }
+            "/api/agents" => {
+                let agents = self.goals.saved_agents().map_err(|e| e.to_string())?;
+                Ok(json!({"agents":agents}))
+            }
             "/api/scores" => {
                 let days = b["days"].as_i64().unwrap_or(30).clamp(1, 3650);
                 let scores = self.goals.scores(days).map_err(|e| e.to_string())?;
@@ -729,6 +765,7 @@ impl App {
                 title: title(&v["title"])?,
                 brief: brief(&v["brief"])?,
                 after: vec![],
+                who: text(&v["agent"], 0, 60, "Unknown agent")?,
             })
         };
         let result = match action {
@@ -842,6 +879,14 @@ impl App {
                 store.go_on(id, task.transpose()?.as_deref())
             }
             "stop-each" => store.stop_each(id),
+            "save-agent" => {
+                let agent = saved(b)?;
+                return store
+                    .save_agent(b["agentId"].as_i64(), &agent)
+                    .map(|n| json!({"agentId":n}))
+                    .map_err(|e| e.to_string());
+            }
+            "remove-agent" => store.remove_agent(b["agentId"].as_i64().ok_or("Unknown agent")?),
             "add-rule" => {
                 return store
                     .add_rule(&rule(&b["text"])?, &self.scope(&b["folder"])?)

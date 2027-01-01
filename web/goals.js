@@ -1287,7 +1287,8 @@ function taskChips(t) {
         ? ['s1', 'Landing']
         : stateChips[t.state];
   return (
-    (runner ? pill('s3', runnerName(runner)) : waiting ? pill('s3', 'Any') : '') +
+    (t.who ? pill('s3', t.who) : '') +
+    (runner ? pill('s3', runnerName(runner)) : waiting && !t.who ? pill('s3', 'Any') : '') +
     (t.kind === 'plan' ? pill('s3', 'Plan') : t.kind === 'review' ? pill('s3', 'Review') : '') +
     pill(tone, label)
   );
@@ -2025,6 +2026,7 @@ async function ownWork() {
   const own = [...new Map(all.map((t) => [t.n, t])).values()].sort(byNumber);
   return {
     lines: own.filter((t) => t.item).map((t) => t.item),
+    who: own.find((t) => t.item)?.who,
     tasks: own.some((t) => t.kind === 'plan') ? [] : own.filter((t) => t.kind === 'work' && !t.origin),
   };
 }
@@ -2037,6 +2039,7 @@ function showEach() {
     n = on ? items().length : 0;
   if (!tryTouched) $('tryFirst').checked = n > 5;
   $('tryField').hidden = n <= FIRST;
+  $('goalWhoField').hidden = !!edited || $('startPlan').checked;
   $('eachLine').hidden = !n;
   $('eachLine').textContent =
     plural(n, 'task') +
@@ -2199,7 +2202,12 @@ function openGoalDialog(goal = null, from = null) {
   $('folderField').hidden = $('startField').hidden = !!goal;
   $(from?.lines?.length ? 'startEach' : from?.tasks?.length ? 'startTasks' : 'startPlan').checked = true;
   showStart();
-  if (!goal) loadFolders();
+  if (!goal) {
+    loadFolders();
+    // A copy keeps the agent that all its tasks had.
+    const who = new Set((from?.tasks || []).map((t) => t.who || ''));
+    loadLibrary().then(() => offerSaved('goalWho', readRunners(), from?.who || (who.size === 1 ? [...who][0] : '')));
+  }
   $('goalError').textContent = '';
   $('goalDialog').showModal();
 }
@@ -2213,6 +2221,7 @@ $('runnerRows').onchange = (e) => {
   if (e.target.checked)
     for (const tick of $('runnerRows').querySelectorAll('input:checked'))
       if (!together(tick.dataset, e.target.dataset)) tick.checked = false;
+  offerSaved('goalWho', readRunners());
   if (!reviewTouched) $('goalReview').checked = readRunners().length > 1;
   showMore();
 };
@@ -2263,8 +2272,8 @@ $('goalForm').onsubmit = (e) => {
     }
     const plan = $('startPlan').checked,
       many = $('startEach').checked,
-      each = { task: $('goalEach').value.trim(), items: items(), tryFirst: triesFirst(items().length) };
-    const tasks = lines('goalTasks').map((title) => ({ title }));
+      each = { task: $('goalEach').value.trim(), items: items(), tryFirst: triesFirst(items().length), agent: $('goalWho').value };
+    const tasks = lines('goalTasks').map((title) => ({ title, agent: $('goalWho').value }));
     if (many && !each.task) throw Error('Enter the task for each item.');
     if (many && !each.items.length) throw Error('Enter at least one item.');
     if (!plan && !many && !tasks.length) throw Error('Enter at least one task.');
@@ -2300,6 +2309,7 @@ function openTaskDialog(goal, wrong = null) {
     $('taskBrief').value =
       'Task ' + wrong.task + ' was done on this assumption: ' + text + '\n\nThat is not right. Change the work so that ';
   }
+  loadLibrary().then(() => offerSaved('taskWho', board?.goal.id === goal ? board.goal.runners : null, ''));
   $('taskError').textContent = '';
   $('taskDialog').showModal();
   // What is right comes at the end.
@@ -2317,6 +2327,7 @@ $('taskForm').onsubmit = (e) => {
       brief: $('taskBrief').value,
       after: after.map((n) => Number(n.replace('#', ''))),
       rule: $('taskRule').value.trim(),
+      agent: $('taskWho').value,
     });
     $('taskDialog').close();
     await reload();
@@ -2458,6 +2469,169 @@ $('shareForm').onsubmit = (e) => {
     $('shareForm').reset();
     await reload();
   });
+};
+
+/* The library of saved agents */
+
+let library = [],
+  savedEdited = null;
+/** What is there before the human saved any: ways of working, not roles in a team. */
+const STARTERS = [
+  {
+    name: 'Find the cause',
+    good: 'A bug or failure whose cause nobody knows yet',
+    how: 'Reproduce the problem first, with the smallest case you can. Then narrow it down by testing one guess at a time, and keep what each test showed.\nReport the cause with the evidence for it: the file and line, and the output that proves it. Say what you ruled out. If you only suspect something, say so.\nDo not fix it. Propose the fix as a task.',
+  },
+  {
+    name: 'Check claims',
+    good: 'Making sure that a document, report or comment is true',
+    how: 'List every statement that can be checked. Check each against the code, the data or the source it names, never against memory.\nReport each one as true, false or not shown, with where you looked. Put the false ones first.\nDo not correct anything yourself.',
+  },
+  {
+    name: 'Cover with tests',
+    good: 'Code that works but has too few tests',
+    how: 'Find what would break without anyone noticing, and test that first. Follow the style and tools of the tests that are there.\nEach test must fail if the behaviour breaks: change the code for a moment to see it fail, then change it back.\nDo not change the code under test. If you find a bug, report it as a task.',
+    write: true,
+  },
+  {
+    name: 'Make it smaller',
+    good: 'Code that is longer or more complicated than its job needs',
+    how: 'Remove what is unused, repeated or more general than needed. The behaviour stays exactly the same.\nRun the tests before you start and after each step. Where there are none, leave risky parts alone and say which.\nReport how many lines went and what you left.',
+    write: true,
+  },
+  {
+    name: 'Write for readers',
+    good: 'Documentation, guides and messages that people will read',
+    how: 'Begin with what the reader wants to do. Use short sentences and plain words, one idea at a time, and real examples.\nCheck every command, name and number against the project. Leave out what the reader does not need.\nKeep the tone and structure of the documents that are there.',
+    write: true,
+  },
+];
+async function loadLibrary() {
+  try {
+    ({ agents: library } = await api('agents'));
+  } catch (e) {
+    toast(e.message);
+  }
+}
+/** Fill a list of saved agents with those that these runners can be. Without any it is hidden. */
+function offerSaved(id, runners, chosen = $(id).value) {
+  const fits = library.filter((a) => !a.agent || !runners || runners.some((r) => r.agent === a.agent));
+  $(id).replaceChildren(new Option('Any agent', ''), ...fits.map((a) => new Option(a.name + ' – ' + a.good, a.name)));
+  $(id).value = fits.some((a) => a.name === chosen) ? chosen : '';
+  $(id).closest('.whoField').hidden = !fits.length;
+}
+function showLibrary() {
+  $('noSaved').hidden = library.length > 0;
+  $('addStarters').hidden = !canChange();
+  sync(
+    $('savedRows'),
+    library.map((a) => [
+      String(a.id),
+      '<li><div class="ruleText"><strong>' +
+        esc(a.name) +
+        '</strong><span>' +
+        esc(a.good) +
+        '</span><small>' +
+        esc(
+          [
+            a.agent ? a.agent + (a.model && ', ' + a.model) : 'Any provider',
+            a.write ? 'may edit files' : 'read-only',
+            a.open && plural(a.open, 'open task'),
+            a.fresh && a.passed + ' of ' + plural(a.fresh, 'task') + ' passed first time',
+          ]
+            .filter(Boolean)
+            .join(' · '),
+        ) +
+        '</small></div>' +
+        (canChange() ? '<div>' + actButton('edit', 'Edit', 'quiet') + actButton('delete', 'Delete', 'quiet') + '</div>' : '') +
+        '</li>',
+    ]),
+  );
+}
+/** The form for `agent`, for a new one, or none. */
+function editSaved(agent = null, open = !!agent) {
+  savedEdited = agent;
+  $('savedForm').hidden = !open;
+  $('addSaved').hidden = open || !canChange();
+  $('savedTitle').textContent = agent ? 'Change “' + agent.name + '”' : 'New saved agent';
+  $('savedName').value = agent?.name || '';
+  $('savedGood').value = agent?.good || '';
+  $('savedHow').value = agent?.how || '';
+  $('savedAgent').value = agent?.agent || '';
+  $('savedModel').value = agent?.model || '';
+  $('savedWrite').checked = !!agent?.write;
+  $('savedError').textContent = '';
+  $('savedAgent').onchange();
+  if (open) $('savedName').focus();
+}
+// A model belongs to a provider.
+$('savedAgent').onchange = () => {
+  $('savedModel').disabled = !$('savedAgent').value;
+  if (!$('savedAgent').value) $('savedModel').value = '';
+};
+$('openLibrary').onclick = async () => {
+  await loadLibrary();
+  showLibrary();
+  editSaved();
+  $('libraryDialog').showModal();
+};
+$('addSaved').onclick = () => editSaved(null, true);
+$('cancelSaved').onclick = () => editSaved();
+$('addStarters').onclick = async () => {
+  $('addStarters').disabled = true;
+  try {
+    for (const agent of STARTERS) await goalAction('save-agent', agent);
+  } catch (e) {
+    toast(e.message);
+  }
+  $('addStarters').disabled = false;
+  await loadLibrary();
+  showLibrary();
+};
+$('savedRows').onclick = async (e) => {
+  const b = e.target.closest('[data-do]');
+  if (!b) return;
+  const agent = library.find((a) => String(a.id) === b.closest('li').dataset.key);
+  if (b.dataset.do === 'edit') return editSaved(agent);
+  const open = agent.open ? ' Its ' + plural(agent.open, 'open task') + ' will still use it.' : '';
+  if (!confirm('Delete “' + agent.name + '”?' + open)) return;
+  try {
+    await goalAction('remove-agent', { agentId: agent.id });
+  } catch (e) {
+    toast(e.message);
+  }
+  if (savedEdited?.id === agent.id) editSaved();
+  await loadLibrary();
+  showLibrary();
+};
+$('savedForm').onsubmit = (e) => {
+  e.preventDefault();
+  submit($('saveSaved'), $('savedError'), async () => {
+    await goalAction('save-agent', {
+      ...(savedEdited ? { agentId: savedEdited.id } : {}),
+      name: $('savedName').value.trim(),
+      good: $('savedGood').value.trim(),
+      how: $('savedHow').value.trim(),
+      agent: $('savedAgent').value,
+      model: $('savedModel').value.trim(),
+      write: $('savedWrite').checked,
+    });
+    editSaved();
+    await loadLibrary();
+    showLibrary();
+  });
+};
+/* A session can start as one of them: it sets the form, and its instructions follow the task. */
+const launchedAs = () => library.find((a) => a.name === $('launchWho').value);
+$('launchWho').onchange = () => {
+  const a = launchedAs();
+  if (!a) return;
+  if (a.agent) {
+    $('agent').value = a.agent;
+    $('model').value = a.model;
+  }
+  $('write').checked = a.write;
+  access();
 };
 
 /* Rules */

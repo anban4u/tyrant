@@ -124,6 +124,23 @@ tyrant goal new "Type hints" --edit --check "mypy src" \
   --each "Add type hints to {item}. Change nothing else." --files "src/**/*.py"
 ```
 
+### A library of agents
+
+Under **Agents** on Command you keep agents to use again. Each is a way of
+working: what it is good for, how it works, whether it may edit files and, if you
+like, which provider and model it needs. "Add five to start with" gives you
+*Find the cause*, *Check claims*, *Cover with tests*, *Make it smaller* and
+*Write for readers*.
+
+- Choose one under **Done by** when you add tasks, or let a plan choose: it sees
+  what each is good for and names one where it clearly fits.
+- There is no hierarchy. A saved agent has no boss and manages nobody; a task that
+  names none goes to any agent of the goal.
+- Each one shows how many of its tasks passed the first time since you last
+  changed how it works, so you can see whether a change helped.
+- In **New agent** they set up a conversation: the instructions follow your task.
+- Only you can change the library. Reviews do not use it yet.
+
 ### Built so that you are not the bottleneck
 
 - **One card per matter.** If 40 agents ask the same question or fail for the same
@@ -419,7 +436,7 @@ python3 tests/smoke.py node tests/browser.cjs
 | `src/agents.rs` | Launch and control managed Codex and Claude Code sessions |
 | `src/connect.rs` | Live status, SSH peers, optional Rex integration |
 | `src/usage.rs` | Accounts, limit windows, Claude status-line capture |
-| `src/goals.rs`, `src/goals/` | Goals, tasks, notes and events; prompts and reports; many items, rules, scorecard |
+| `src/goals.rs`, `src/goals/` | Goals, tasks, notes and events; prompts and reports; many items, the library, rules, scorecard |
 | `src/files.rs` | File patterns |
 | `src/worker.rs` | Runs goal agents and decides what starts next |
 | `src/machine.rs`, `src/host.rs` | Agents on other machines: this side and the far side |

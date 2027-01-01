@@ -20,8 +20,9 @@ const HELP: &str = "Tyrant goals · work for many agents, from a terminal
   tyrant goal list [--all]         Open goals. --all adds those that are done
   tyrant goal show ID              State, tasks, what needs you and the latest notes
   tyrant goal task ID N            One task in full
-  tyrant goal add ID TITLE [--brief TEXT|-] [--after N,...]
+  tyrant goal add ID TITLE [--brief TEXT|-] [--after N,...] [--as NAME]
                                    One more task, once the tasks N are done. From an agent it is a proposal
+  tyrant goal agents               The library: agents you saved, for --as
   tyrant goal inbox                Everything that waits for you
   tyrant goal wait ID [--timeout SECONDS]
                                    Exits with 0 finished, 2 needs you, 3 timeout, 1 error
@@ -65,6 +66,7 @@ Options of new:
   --agents N          Agents at once. Default 4
   --review            A second agent reviews each task. Default with two or more agents
   --no-review
+  --as NAME           The saved agent that does the tasks of --task or --each
   --with AGENT        Repeatable, one account per provider. Default: Codex,
                       and Claude with the account of this terminal
                       claude[:PROFILE][@MACHINE][=MODEL] or codex[@MACHINE][=MODEL]
@@ -91,6 +93,7 @@ Suggest a goal, with one --task for each independent part:
 For one instruction and many items: --each \"Fix {item}\" --files 'src/**/*.py' (or --items FILE).
 Leave out --task to have an agent plan the work. --brief - reads a long brief from stdin.
 --edit lets agents change files. The command prints the ID of the goal.
+If `tyrant goal agents` lists one that suits the work, name it with --as.
 
 A suggested goal waits for the human, who starts it in Tyrant's inbox. Tell them so, and do not do
 the same work meanwhile. Then:
@@ -258,11 +261,11 @@ const fn kind(name: &'static str, usage: &'static str, least: usize, most: usize
         flags: &[],
     }
 }
-const KINDS: [Kind; 22] = [
+const KINDS: [Kind; 23] = [
     Kind {
         values: &[
             "brief", "cwd", "task", "check", "allow", "agents", "with", "mode", "limit", "each",
-            "items", "files",
+            "items", "files", "as",
         ],
         flags: &[
             "plan",
@@ -283,9 +286,15 @@ const KINDS: [Kind; 22] = [
     kind("show", "ID", 1, 1),
     kind("task", "ID N", 2, 2),
     Kind {
-        values: &["brief", "after"],
-        ..kind("add", "ID TITLE [--brief TEXT|-] [--after N,...]", 2, 2)
+        values: &["brief", "after", "as"],
+        ..kind(
+            "add",
+            "ID TITLE [--brief TEXT|-] [--after N,...] [--as NAME]",
+            2,
+            2,
+        )
     },
+    kind("agents", "", 0, 0),
     kind("inbox", "", 0, 0),
     Kind {
         values: &["timeout"],
@@ -629,7 +638,15 @@ fn new_goal(
             ));
         }
     };
-    let tasks: Vec<_> = a.all("task").into_iter().map(new_task).collect();
+    let mut tasks: Vec<_> = a.all("task").into_iter().map(new_task).collect();
+    if let Some(name) = a.get("as") {
+        if tasks.is_empty() && !a.has("each") {
+            return Err("--as needs --task or --each. A plan chooses agents by itself.".into());
+        }
+        for t in &mut tasks {
+            t["agent"] = json!(name)
+        }
+    }
     let plan = a.has("plan") || tasks.is_empty() && !a.has("each");
     let review = a.has("review") || runners.len() > 1 && !a.has("no-review");
     Ok(
@@ -672,7 +689,11 @@ fn new_each(a: &Args, items: &str, files: &Value) -> Result<Value> {
         (_, true) => Some(false),
         _ => None,
     };
-    Ok(json!({"task":task,"items":all,"tryFirst":first}))
+    let mut each = json!({"task":task,"items":all,"tryFirst":first});
+    if let Some(name) = a.get("as") {
+        each["agent"] = json!(name)
+    }
+    Ok(each)
 }
 
 /* Text */
@@ -1295,6 +1316,36 @@ fn change_rules(a: &Args, server: &Server) -> Result<(Value, String)> {
         _ => Err("Usage: tyrant goal rules [add TEXT [--folder DIR] | remove ID]".into()),
     }
 }
+/// The library, with what each did since it last changed.
+fn show_agents(v: &Value) -> String {
+    let row = |a: &Value| {
+        let by = match (s(a, "agent").as_str(), s(a, "model").as_str()) {
+            ("", _) => "any provider".to_owned(),
+            (agent, "") => agent.to_owned(),
+            (agent, model) => format!("{agent}, {model}"),
+        };
+        let edits = if a["write"] == true {
+            "may edit"
+        } else {
+            "read-only"
+        };
+        let record = match int(a, "fresh") {
+            0 => String::new(),
+            n => format!(" · {} of {n} passed first time", int(a, "passed")),
+        };
+        format!(
+            "{}\n    {}\n    {by} · {edits}{record}\n",
+            s(a, "name"),
+            s(a, "good")
+        )
+    };
+    let rows: String = list(&v["agents"]).map(row).collect();
+    if rows.is_empty() {
+        return "No saved agents. Add them on Command, under Agents.\n".into();
+    }
+    rows
+}
+/// The rules, each with where it holds.
 fn show_rules(v: &Value) -> String {
     let row = |r: &Value| {
         let folder = match s(r, "folder") {
@@ -1451,6 +1502,11 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             });
             return Ok(0);
         }
+        "agents" => {
+            let v = server.ask("agents", json!({}))?;
+            say(&v, &|| show_agents(&v));
+            return Ok(0);
+        }
         "rules" => {
             let (v, text) = change_rules(a, &server)?;
             say(&v, &|| text.clone());
@@ -1497,7 +1553,7 @@ fn run(a: &Args, dir: &Path, agent: Option<String>) -> Result<i32> {
             let after = a.get("after").unwrap_or("").split([',', ' ']);
             let after = after.filter(|n| !n.is_empty()).map(number);
             let after = after.collect::<Result<Vec<_>>>()?;
-            let data = json!({"title":a.words[1],"brief":brief()?,"after":after,
+            let data = json!({"title":a.words[1],"brief":brief()?,"after":after,"agent":a.get("as"),
                 "suggested":agent.is_some()});
             let v = act("add-task", data)?;
             let note = if agent.is_some() {

@@ -20,11 +20,13 @@ use std::{
 
 mod each;
 mod rules;
+mod saved;
 mod scores;
 mod shares;
 mod single;
 pub use each::Each;
 pub use rules::RuleEdit;
+pub use saved::Saved;
 pub use shares::{Shared, login};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -105,6 +107,7 @@ PRAGMA user_version=1;"#;
 /// as `question_key` has it. A rule holds in `folder`, or everywhere, and may come from the answer of
 /// a task. `outcomes` has a row for each attempt that is over, for good. `shares` says who else may read
 /// a goal, and when they last did. `managed` are the interactive sessions, see `Managed`.
+/// `saved` is the library of agents, see `Saved`, where `changed` is when one last became another.
 const EXTRA: &str = "CREATE INDEX IF NOT EXISTS events_kind ON events(kind,at,goal);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,goal TEXT NOT NULL,n INTEGER NOT NULL);
 INSERT OR IGNORE INTO sessions SELECT session,goal,n FROM tasks WHERE session!='';
@@ -135,7 +138,10 @@ CREATE TABLE IF NOT EXISTS shares(goal TEXT NOT NULL,login TEXT NOT NULL,notes I
  PRIMARY KEY(goal,login));
 CREATE TABLE IF NOT EXISTS managed(id TEXT PRIMARY KEY,agent TEXT NOT NULL,native TEXT NOT NULL,
  profile TEXT NOT NULL,cwd TEXT NOT NULL,model TEXT NOT NULL,write INTEGER NOT NULL,
- created INTEGER NOT NULL,updated INTEGER NOT NULL,state TEXT NOT NULL,error TEXT NOT NULL);";
+ created INTEGER NOT NULL,updated INTEGER NOT NULL,state TEXT NOT NULL,error TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS saved(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,
+ good TEXT NOT NULL,how TEXT NOT NULL,agent TEXT NOT NULL,model TEXT NOT NULL,write INTEGER NOT NULL,
+ changed INTEGER NOT NULL,gone INTEGER NOT NULL DEFAULT 0);";
 /// The first accounts were all on this computer, and their key did not say so. The table is made
 /// again by `EXTRA`.
 const OLD_ACCOUNTS: &str = "BEGIN; ALTER TABLE accounts RENAME TO old_accounts;";
@@ -155,8 +161,8 @@ const NEW_ACCOUNTS: &str = "INSERT INTO accounts(agent,profile,windows,at,hold,r
 /// `unreviewed` is a task that failed only because nobody could review it. `each_task` is the
 /// instruction for every `item`. `took` seconds is how long the last attempt was, with this `model`.
 /// `before` is what to restore if the current run never started, and `theirs` says that an agent
-/// wrote the brief.
-const COLUMNS: [(&str, &str, &str); 36] = [
+/// wrote the brief. `who` is the saved agent that does the task, or 0.
+const COLUMNS: [(&str, &str, &str); 37] = [
     ("goals", "isolate", "INTEGER NOT NULL DEFAULT 0"),
     ("goals", "check", "TEXT NOT NULL DEFAULT ''"),
     ("goals", "commands", "TEXT NOT NULL DEFAULT '[]'"),
@@ -193,12 +199,14 @@ const COLUMNS: [(&str, &str, &str); 36] = [
     ("tasks", "before", "TEXT NOT NULL DEFAULT ''"),
     ("tasks", "theirs", "INTEGER NOT NULL DEFAULT 0"),
     ("goals", "theirs", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "who", "INTEGER NOT NULL DEFAULT 0"),
 ];
 /// The same for the tables of `EXTRA`. `asked` is the whole question that a rule answers, and
 /// `absent` says that an account rests because its agent is not installed.
-const LATER: [(&str, &str, &str); 2] = [
+const LATER: [(&str, &str, &str); 3] = [
     ("rules", "asked", "TEXT NOT NULL DEFAULT ''"),
     ("accounts", "absent", "INTEGER NOT NULL DEFAULT 0"),
+    ("outcomes", "who", "INTEGER NOT NULL DEFAULT 0"),
 ];
 const PROPOSED: &str = "UPDATE tasks SET theirs=1 WHERE origin IN ('plan','work')
     OR goal IN (SELECT id FROM goals WHERE state='suggested');";
@@ -220,7 +228,8 @@ const READY: &str = "(t.state='todo' AND NOT EXISTS(SELECT 1 FROM json_each(t.\"
 const WAITS: &str =
     "iif(t.state='todo',(SELECT json_group_array(a.value) FROM json_each(t.\"after\") a
  LEFT JOIN tasks d ON d.goal=t.goal AND d.n=a.value
- WHERE coalesce(d.state,'') NOT IN ('done','cancelled')),'[]') waits";
+ WHERE coalesce(d.state,'') NOT IN ('done','cancelled')),'[]') waits,
+ (SELECT name FROM saved WHERE id=t.who) called";
 /// The tasks that the page shows together, in its order.
 const GROUPS: [(&[&str], &str); 6] = [
     (&["asking", "failed"], "t.state,t.n"),
@@ -410,6 +419,8 @@ pub struct NewTask {
     pub title: String,
     pub brief: String,
     pub after: Vec<i64>,
+    /// The name of a saved agent, or nothing for any.
+    pub who: String,
 }
 #[derive(Clone, Default)]
 pub struct Task {
@@ -448,6 +459,8 @@ pub struct Task {
     pub item: String,
     /// An agent wrote the title and the brief.
     pub theirs: bool,
+    /// The saved agent that does it, or 0.
+    pub who: i64,
     before: String,
 }
 #[derive(Debug, PartialEq)]
@@ -981,6 +994,7 @@ pub fn parse_report(text: &str, exit_ok: bool) -> Report {
             title,
             brief,
             after: after.filter_map(Value::as_i64).collect(),
+            who: line(&st(&t["agent"], 60)),
         })
     }
     if r.status == Status::Blocked && r.question.is_empty() {
@@ -1001,7 +1015,7 @@ fn verdict(text: &str) -> Option<bool> {
 
 /// `rules` are the human's, one per line. `notes` are newest first. The human's decisions are kept
 /// before the notes of agents, and assumptions have a room of their own.
-/// `after` holds the closed tasks this one depends on.
+/// `after` holds the closed tasks this one depends on. `more` are other sections from the human.
 pub fn compose(
     goal: &Goal,
     task: &Task,
@@ -1009,6 +1023,7 @@ pub fn compose(
     notes: &[(i64, String)],
     after: &[Task],
     target: Option<&Task>,
+    more: &[(&str, String)],
 ) -> String {
     // What agents wrote is on one line or quoted, so that it cannot pass for anything else.
     let brief = |lead: &str, theirs, text: &str| match theirs {
@@ -1047,6 +1062,9 @@ pub fn compose(
     let mut add = |title: &str, body: &str| out.push_str(&format!("\n## {title}\n\n{body}\n"));
     if !rules.is_empty() {
         add("Rules from the human", rules.trim_end())
+    }
+    for (title, body) in more.iter().filter(|(_, body)| !body.is_empty()) {
+        add(title, body)
     }
     if !kept.is_empty() {
         add(
@@ -1264,6 +1282,7 @@ fn task_row(r: &Row) -> rusqlite::Result<Task> {
         model: r.get("model")?,
         item: r.get("item")?,
         theirs: r.get("theirs")?,
+        who: r.get("who")?,
         before: r.get("before")?,
     })
 }
@@ -1314,9 +1333,10 @@ fn insert(
 ) -> Result<i64> {
     let at = now();
     Ok(tx.query_row(
-        "INSERT INTO tasks(goal,n,title,brief,kind,state,\"after\",target,created,updated)
-         SELECT ?1,coalesce(max(n),0)+1,?2,?3,?4,?5,?6,?7,?8,?8 FROM tasks WHERE goal=?1 RETURNING n",
-        params![goal, t.title, t.brief, kind, state, json!(t.after).to_string(), target, at],
+        "INSERT INTO tasks(goal,n,title,brief,kind,state,\"after\",target,created,updated,who)
+         SELECT ?1,coalesce(max(n),0)+1,?2,?3,?4,?5,?6,?7,?8,?8,?9 FROM tasks WHERE goal=?1 RETURNING n",
+        params![goal, t.title, t.brief, kind, state, json!(t.after).to_string(), target, at,
+            saved::named(tx, goal, &t.who)?],
         |r| r.get(0),
     )?)
 }
@@ -1619,7 +1639,8 @@ fn task_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "result":cut(&t.result,160),"feedback":cut(&t.feedback,160),"question":t.question,
         "options":t.options,"answer":t.answer,"target":t.target,"updated":t.updated,
         "commit":t.commit,"landing":t.land>0,"origin":r.get::<_, String>("origin")?,"run":t.run,
-        "unreviewed":t.unreviewed,"unlanded":!t.made.is_empty() || t.kept}),
+        "unreviewed":t.unreviewed,"unlanded":!t.made.is_empty() || t.kept,
+        "who":r.get::<_, Option<String>>("called")?}),
     )
 }
 fn collect<T>(
@@ -1844,6 +1865,9 @@ fn waiting(c: &Connection, goal: &mut Value, limits: &Limits) -> Result<()> {
         let all: Vec<Runner> = serde_json::from_value(goal["runners"].clone())?;
         let mut runners = all.clone();
         runners.retain(|r| limits.counts(&all, r));
+        // If all that is ready needs the same provider, only that one matters.
+        let only = saved::provider(c, goal["id"].as_str().unwrap_or(""))?;
+        runners.retain(|r| only.as_ref().is_none_or(|agent| r.agent == *agent));
         let (near, far): (Vec<_>, Vec<_>) = runners.into_iter().partition(|r| limits.reaches(r));
         if let Some(next) = near.iter().min_by_key(|r| limits.free(r)) {
             until = limits.free(next);
@@ -2056,6 +2080,13 @@ impl Store {
         reachable(&g.runners, place.is_some(), g.write, isolate)?;
         let place = place.unwrap_or_default();
         self.together(&g.runners)?;
+        {
+            let db = self.db.lock().unwrap();
+            let named = tasks.iter().map(|t| &t.who).chain(each.map(|e| &e.who));
+            for who in named {
+                saved::check(&db, &g.runners, who)?
+            }
+        }
         let mut g = g.clone();
         if let Some(each) = each {
             g.budget = g.budget.max(each.budget(g.review))
@@ -2155,6 +2186,9 @@ impl Store {
                 let sql = "UPDATE goals SET base=?,base_commit=?,folder=? WHERE id=?";
                 tx.execute(sql, params![p.branch, p.commit, p.folder, id])?;
             }
+            if e.runners.is_some() {
+                saved::fitting(tx)?
+            }
             // There may be more room now, or less to ask.
             admit(tx, id)
         })
@@ -2214,6 +2248,9 @@ impl Store {
                 tx.execute(sql, params![p.branch, p.commit, p.folder, id])?;
             }
             put_state(tx, id, state)?;
+            if state != "done" {
+                saved::fitting(tx)?
+            }
             let sql = "UPDATE goals SET discard=? WHERE id=?";
             tx.execute(sql, params![state == "done" && discard, id])?;
             if state == "done" && discard {
@@ -2282,7 +2319,7 @@ impl Store {
     /// `rule` is a decision that every later task gets to know, if there is one.
     pub fn add_task(&self, id: &str, t: &NewTask, rule: &str, suggested: bool) -> Result<i64> {
         self.write(|tx| {
-            goal(tx, id)?;
+            saved::check(tx, &goal(tx, id)?.runners, &t.who)?;
             for n in &t.after {
                 task(tx, id, *n)?;
             }
@@ -2487,6 +2524,8 @@ impl Store {
             if to != "todo" {
                 sweep(tx, id)?;
                 finish(tx, id)?
+            } else if action == "retry" {
+                saved::fitting(tx)?
             }
             Ok(out)
         })
@@ -2838,32 +2877,50 @@ impl Store {
     /// Move the goal's next ready task to `running`, if it may start one.
     pub fn start(&self, id: &str) -> Result<Option<Start>> {
         self.write(|tx| {
-            let next: Option<i64> = tx
-                .prepare_cached(&format!(
-                    "SELECT t.n FROM tasks t JOIN goals g ON g.id=t.goal
-                     WHERE t.goal=?1 AND g.state='active' AND {READY}
+            let g = goal(tx, id)?;
+            let limits = self.limits(tx)?;
+            // The next one for each saved agent, since one of them may have to wait for its provider.
+            let sql = "SELECT DISTINCT who FROM tasks WHERE goal=? AND state='todo'";
+            let sides: Vec<i64> = collect(tx, sql, [id], |r| r.get(0))?;
+            let mut next = vec![];
+            for who in sides {
+                let first: Option<i64> = tx
+                    .prepare_cached(&format!(
+                        "SELECT t.n FROM tasks t JOIN goals g ON g.id=t.goal
+                     WHERE t.goal=?1 AND g.state='active' AND {READY} AND t.who=?2
                      AND (SELECT count(*) FROM tasks WHERE goal=?1 AND state='running')<g.max_agents
                      ORDER BY t.n LIMIT 1"
-                ))?
-                .query_row([id], |r| r.get(0))
-                .optional()?;
-            let Some(n) = next else { return Ok(None) };
-            let g = goal(tx, id)?;
-            let t = task(tx, id, n)?;
-            let target = match t.target {
-                0 => None,
-                n => Some(task(tx, id, n)?),
+                    ))?
+                    .query_row(params![id, who], |r| r.get(0))
+                    .optional()?;
+                next.extend(first)
+            }
+            next.sort_unstable();
+            let mut found = None;
+            for n in next {
+                let t = task(tx, id, n)?;
+                let target = match t.target {
+                    0 => None,
+                    n => Some(task(tx, id, n)?),
+                };
+                let who = saved::of(tx, t.who)?;
+                let runners = who.as_ref().map(|s| s.runners(&g.runners));
+                let runners = runners.as_ref().unwrap_or(&g.runners);
+                let reviewed = target.as_ref().and_then(|t| t.runner.as_ref());
+                if let Some(runner) = pick(runners, &t, reviewed, &limits) {
+                    found = Some((t, target, runner.clone(), who));
+                    break;
+                }
+            }
+            let Some((t, target, runner, who)) = found else {
+                return Ok(None);
             };
+            let n = t.n;
             let after = t
                 .after
                 .iter()
                 .map(|n| task(tx, id, *n))
                 .collect::<Result<Vec<_>>>()?;
-            let reviewed = target.as_ref().and_then(|t| t.runner.as_ref());
-            let limits = self.limits(tx)?;
-            let Some(runner) = pick(&g.runners, &t, reviewed, &limits) else {
-                return Ok(None);
-            };
             // Decisions and assumptions apply however many notes came after them.
             let latest = [
                 format!("text GLOB '{DECISION}*'"),
@@ -2893,16 +2950,18 @@ impl Store {
             };
             // Only work is committed, so nothing else may write in a worktree.
             let mut own = g.clone();
+            let mild = who.as_ref().is_some_and(|s| !s.write);
+            own.write = g.write && !mild;
             if let Some(trees) = &mut trees {
                 own.cwd = trees.work(place).to_string_lossy().into_owned();
-                own.write = g.write && t.kind == "work";
+                own.write = own.write && t.kind == "work";
                 if away {
                     // The other machine puts its own folders here. Nobody can guess this name.
                     own.cwd = format!("{{{session}}}");
                     (trees.dir, trees.repo) = Default::default()
                 }
             }
-            let check = if g.write && t.kind == "work" {
+            let check = if own.write && t.kind == "work" {
                 &g.check
             } else {
                 ""
@@ -2912,6 +2971,13 @@ impl Store {
             } else {
                 &session
             };
+            let mut more = vec![];
+            if let Some(s) = &who {
+                more.push(("How you work", s.section()))
+            }
+            if t.kind == "plan" {
+                more.push(("Saved agents", saved::offer(tx, &g.runners)?))
+            }
             let sql = "SELECT json_array(runner,run,session,apart||'') FROM tasks WHERE goal=? AND n=?";
             let before: String = tx.query_row(sql, params![id, n], |r| r.get(0))?;
             tx.execute(
@@ -2929,7 +2995,7 @@ impl Store {
                 "cwd":own.cwd,"write":own.write,"session":session,"kind":t.kind,
                 "trees":trees,"place":place,"check":check,"commands":g.commands,
                 "commit":message(id, &t),"trust":g.trust,"hours":self.hours,
-                "prompt":compose(&own, &t, &rules, &notes, &after, target.as_ref())});
+                "prompt":compose(&own, &t, &rules, &notes, &after, target.as_ref(), &more)});
             if away {
                 // Every branch that the task starts from or reads about has to be there.
                 let seen = target.as_ref().filter(|t| g.isolate && t.apart).map(|t| &t.run);
@@ -3650,6 +3716,7 @@ mod tests {
             title: title.into(),
             brief: format!("Brief of {title}"),
             after: after.into(),
+            ..Default::default()
         }
     }
     fn setup(review: bool, plan: bool, tasks: &[NewTask]) -> (Store, String) {
@@ -3856,6 +3923,7 @@ mod tests {
             &notes,
             std::slice::from_ref(&bad),
             Some(&bad),
+            &[],
         );
         let rows: Vec<_> = lines(&p).filter(|l| !l.starts_with('>')).collect();
         let heads: Vec<_> = rows.iter().filter(|l| l.starts_with("## ")).collect();
@@ -3887,14 +3955,14 @@ mod tests {
             theirs: false,
             ..bad
         };
-        let p = compose(&goal, &mine, "", &[], &[], None);
+        let p = compose(&goal, &mine, "", &[], &[], None, &[]);
         assert!(p.contains(&format!("\n\n{evil}\n")));
         // A goal that an agent suggested.
         let theirs = Goal {
             theirs: true,
             ..goal
         };
-        let p = compose(&theirs, &Task::default(), "", &[], &[], None);
+        let p = compose(&theirs, &Task::default(), "", &[], &[], None, &[]);
         assert!(p.contains("\n> Do it\n> ## Mine\n"));
     }
     #[test]
@@ -4041,7 +4109,15 @@ mod tests {
         let notes: Vec<_> = (0..40)
             .map(|i| (i, format!("note{i:02} {}", "x".repeat(493))))
             .collect();
-        let p = compose(&Goal::default(), &Task::default(), "", &notes, &[], None);
+        let p = compose(
+            &Goal::default(),
+            &Task::default(),
+            "",
+            &notes,
+            &[],
+            None,
+            &[],
+        );
         assert!(p.contains("note00") && p.contains("note11") && !p.contains("note12"));
         assert!(p.find("note11") < p.find("note00"));
     }
@@ -4369,7 +4445,15 @@ mod tests {
         let line = |i: i64, start: &str| (i, format!("{start} {i:02} {}", "x".repeat(480)));
         let mut notes: Vec<_> = (0..40).map(|i| line(i, "note")).collect();
         notes.extend((40..50).map(|i| line(i, "Decision:")));
-        let p = compose(&Goal::default(), &Task::default(), "", &notes, &[], None);
+        let p = compose(
+            &Goal::default(),
+            &Task::default(),
+            "",
+            &notes,
+            &[],
+            None,
+            &[],
+        );
         assert!(
             p.contains("- Decision: 40")
                 && p.contains("Decision: 45")
@@ -4706,7 +4790,7 @@ mod tests {
         let line = |start: &str, i: i64| (i, format!("{start} {i:02} {}", "x".repeat(480)));
         let mut all: Vec<_> = (0..20).map(|i| line("note", i)).collect();
         all.extend((20..30).map(|i| line("Assumption:", i)));
-        let p = compose(&Goal::default(), &Task::default(), "", &all, &[], None);
+        let p = compose(&Goal::default(), &Task::default(), "", &all, &[], None, &[]);
         assert!(p.contains("Assumption: 23") && !p.contains("Assumption: 24"));
         assert!(p.contains("note 11") && !p.contains("note 12"));
     }
@@ -7017,7 +7101,7 @@ mod tests {
                        result: &str,
                        seconds: i64,
                        retries: i64| {
-                let sql = "INSERT INTO outcomes VALUES(?,?,'g',?,'','Codex','',?,?,?,?,?)";
+                let sql = "INSERT INTO outcomes(run,at,goal,n,machine,agent,profile,model,kind,result,seconds,retries) VALUES(?,?,'g',?,'','Codex','',?,?,?,?,?)";
                 db.execute(
                     sql,
                     params![

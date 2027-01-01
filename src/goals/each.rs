@@ -15,6 +15,8 @@ pub struct Each {
     task: String,
     items: Vec<String>,
     first: bool,
+    /// As in `NewTask`.
+    pub who: String,
 }
 impl Each {
     /// `first` tries a few, and without it that depends on how many items there are.
@@ -30,6 +32,7 @@ impl Each {
             task: task.into(),
             first: first.unwrap_or(items.len() > MANY),
             items: items.into_iter().map(Into::into).collect(),
+            who: String::new(),
         })
     }
     /// How many tasks wait until the others were tried.
@@ -46,13 +49,23 @@ impl Each {
         tx.execute(sql, [&self.task, id])?;
         let start = self.items.len() - self.rest();
         let mut add = tx.prepare(
-            "INSERT INTO tasks(goal,n,title,brief,kind,state,origin,item,created,updated)
-             VALUES(?1,?2,?3,?4,'work',?5,'each',?6,?7,?7)",
+            "INSERT INTO tasks(goal,n,title,brief,kind,state,origin,item,created,updated,who)
+             VALUES(?1,?2,?3,?4,'work',?5,'each',?6,?7,?7,?8)",
         )?;
+        let who = saved::named(tx, id, &self.who)?;
         for (i, item) in self.items.iter().enumerate() {
             let (title, brief) = fill(&self.task, item)?;
             let state = if i < start { "todo" } else { "proposed" };
-            add.execute(params![id, i as i64 + 1, title, brief, state, item, now()])?;
+            add.execute(params![
+                id,
+                i as i64 + 1,
+                title,
+                brief,
+                state,
+                item,
+                now(),
+                who
+            ])?;
         }
         let text = count_tasks(self.items.len());
         event(tx, id, 0, "each.added", &text)

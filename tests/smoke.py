@@ -521,7 +521,7 @@ def outcomes(data,*rows):
         for i,end in enumerate(ends):
             n=len(all_)
             all_.append((f'old-{n}-1',at-n*60000,'old',n,agent,model,end,int(60*minutes*(.5+i/len(ends)))))
-    edit(data,"INSERT INTO outcomes VALUES(?,?,?,?,'',?,'',?,'work',?,?,0)",all_)
+    edit(data,"INSERT INTO outcomes(run,at,goal,n,machine,agent,profile,model,kind,result,seconds,retries) VALUES(?,?,?,?,'',?,'',?,'work',?,?,0)",all_)
 def lists(width,root):
     """Files for a goal with a task for each, a goal of 450 tasks, a question, and a scorecard."""
     data=root/'.tyrant'
@@ -1310,6 +1310,42 @@ def strangers(root,data):
         time.sleep(1)
         assert (known('mill')['state'],known('mill')['text'])==('off','Not connected in read-only mode')
     assert (root/'ssh-log').read_text()=='studio tyrant snapshot\n'
+
+def library(root,data):
+    """Agents that the human saved, from the API and the command line."""
+    def tyrant(*args,code=0):return command(root,*args,code=code)
+    with served(root,'--max-agents','16'):
+        assert api('agents')==dict(agents=[]) and tyrant('agents').startswith('No saved agents.')
+        ok=dict(action='save-agent',name='Check claims',good='Whether a text is true',how='Look at the source.\nNever guess.',agent='Claude Code',model='opus')
+        for bad in [dict(name=''),dict(name='x'*61),dict(name='a\nb'),dict(good=''),dict(good='x'*201),dict(how=' '),dict(how='x'*8001),dict(agent='Gemini'),dict(agent=''),dict(model='--flag'),dict(write='yes')]:
+            goal(400,**dict(ok,**bad))
+        a=goal(**ok)['agentId']
+        b=goal(**dict(ok,name='Cover with tests',agent='',model='',write=True))['agentId']
+        assert 'already in the library' in goal(400,**dict(ok,name='CHECK claims'))['error']
+        assert goal(**dict(ok,agentId=a,good='Whether a text\u2014any text\u2014is true'))['agentId']==a
+        goal(400,**dict(ok,agentId=99,name='New'))
+        g=json.loads(tyrant('new','Two','--task','Old','--task','New','--as','check claims','--no-review','--json'))['id']
+        settle(g,'done','done')
+        assert [(t['who'],t['runner']['agent'],t['runner']['model']) for t in tasks(g)]==[('Check claims','Claude Code','opus')]*2
+        assert tyrant('add',g,'More','--as','Cover with tests')=='Added #3.'
+        settle(g,'done','done','done')
+        out=tyrant('agents')
+        assert 'Check claims\n    Whether a text' in out and 'Claude Code, opus · read-only · 2 of 2 passed first time' in out and 'any provider · may edit · 1 of 1' in out
+        # A spec names how it works, and only there.
+        specs=[json.loads((data/'runs'/f'{g}-{n}-1/spec.json').read_text()) if (data/'runs'/f'{g}-{n}-1/spec.json').exists() else None for n in (1,3)]
+        assert all(s is None or 'Work like this:\n\nLook at the source.' in s['prompt'] for s in specs)
+        each=json.loads(tyrant('new','Many','--each','Read {item}','--items',str(root/'items'),'--as','Check claims','--no-review','--json') if (root/'items').write_text('x\ny\n') else '')['id']
+        settle(each,'done','done')
+        assert {t['who'] for t in tasks(each)}=={'Check claims'}
+        assert tyrant('new','Plan','--as','Check claims',code=1).startswith('--as needs --task or --each.')
+        assert tyrant('new','x','--task','y','--as','Nobody',code=1)=='There is no saved agent “Nobody”.'
+        assert 'needs Claude Code, which this goal does not use' in tyrant('new','x','--task','y','--as','Check claims','--with','codex',code=1)
+        goal(action='remove-agent',agentId=b)
+        goal(400,action='remove-agent',agentId=b)
+        assert [s['name'] for s in api('agents')['agents']]==['Check claims'] and tasks(g)[2]['who']=='Cover with tests'
+    with served(root,'--read-only'):
+        assert len(api('agents')['agents'])==1
+        goal(400,**dict(ok,name='No'))
 
 def reading(root,data):
     """Reading on another machine, and an account at its limit there."""
@@ -2146,7 +2182,7 @@ def browser(width,part,*command):
                 # A folder for the suggestions of the dialog.
                 (root/'workspace/lately').mkdir()
                 (root/'.codex/sessions'/f'rollout-{B[:-1]}3.jsonl').write_text(json.dumps(dict(type='session_meta',timestamp='2020-01-01T10:00:00Z',payload=dict(id=B[:-1]+'3',cwd=str(root/'workspace/lately'))))+'\n'+json.dumps(dict(type='response_item',timestamp='2020-01-01T10:00:00Z',payload=dict(type='message',role='user',content='Look at the invoices')))+'\n')
-            seeds=json.dumps(dict(root=str(root)) if part=='machines' else matters(width) if part=='attention' else lists(width,root) if part=='each' else shared(root) if part=='share' else dict(board(width,root/'.tyrant'),root=str(root)))
+            seeds=json.dumps(dict(root=str(root)) if part in ('machines','library') else matters(width) if part=='attention' else lists(width,root) if part=='each' else shared(root) if part=='share' else dict(board(width,root/'.tyrant'),root=str(root)))
             p=subprocess.Popen([*command,base,width,part],env=dict(os.environ,TYRANT_GOALS=seeds))
             try:
                 while p.poll() is None:
@@ -2192,7 +2228,7 @@ def leave(*_):
     sys.exit(1)
 
 # The longest first, so that none of them is left to run alone at the end.
-PARTS=dict(cli=cli,share=share,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,again=again,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
+PARTS=dict(cli=cli,library=library,share=share,each=each,scale=scale,machines=machines,trees=trees,crowd=crowd,contact=contact,workers=workers,sessions=sessions,again=again,basics=basics,failures=failures,reviews=reviews,restart=restart,guards=guards,limits=limits,landing=landing,strangers=strangers,reading=reading,reviewing=reviewing,resumed=resumed,attention=attention,alike=alike)
 def main():
     args=sys.argv[1:]
     if args[:1]==['demo']:return demo(int((args[1:] or [4318])[0]))
@@ -2200,7 +2236,7 @@ def main():
     if args[:1]==['browser']:browser(*args[1:])
     elif args and args[0] in PARTS:
         with home() as root:PARTS[args[0]](root,root/'.tyrant')
-    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Attention at','attention'),('Width','all'),('Machines at','machines'),('Items at','each'),('Sharing at','share')) for w in ('1360','768','390')})
+    elif args:together({f'{name} {w}':['browser',w,part,*args] for name,part in (('Attention at','attention'),('Width','all'),('Machines at','machines'),('Items at','each'),('Library at','library'),('Sharing at','share')) for w in ('1360','768','390')})
     else:
         together({name:[name] for name in PARTS})
         print('Tyrant smoke checks passed')

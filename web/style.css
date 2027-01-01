@@ -1265,7 +1265,7 @@ summary.cap {
   font-weight: 600;
   color: var(--text);
 }
-:is(#command, #goalView, #ruleRows, #shareDialog) .quiet {
+:is(#command, #goalView, #savedRows, #ruleRows, #shareDialog) .quiet {
   min-height: var(--hit);
   padding: 0 6px;
   border-color: transparent;
@@ -1273,7 +1273,7 @@ summary.cap {
   color: var(--blue);
   font-size: 13px;
 }
-:is(#command, #goalView, #ruleRows, #shareDialog) .quiet:hover {
+:is(#command, #goalView, #savedRows, #ruleRows, #shareDialog) .quiet:hover {
   text-decoration: underline;
 }
 
@@ -2212,16 +2212,17 @@ dialog .inline > :is(#goalAgents, #goalBudget, #machineSlots) {
 #goalDialog .actions {
   flex-wrap: wrap;
 }
+#libraryDialog,
 #rulesDialog,
 #shareDialog {
   width: min(620px, calc(100vw - 24px));
 }
-:is(#ruleRows, #shareRows) {
+:is(#savedRows, #ruleRows, #shareRows) {
   margin: 12px 0;
   padding: 0;
   list-style: none;
 }
-:is(#ruleRows, #shareRows) li {
+:is(#savedRows, #ruleRows, #shareRows) li {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -2240,8 +2241,28 @@ dialog .inline > :is(#goalAgents, #goalBudget, #machineSlots) {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.ruleText small {
+.ruleText :is(small, strong) {
   display: block;
+}
+#savedForm {
+  margin-top: 16px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+#savedForm h2 {
+  margin: 14px 0 0;
+  font-size: 16px;
+}
+#savedGoodHelp {
+  margin: -8px 0 8px;
+}
+.pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 0 14px;
+}
+.pair label {
+  margin-top: 0;
 }
 .paused .ruleText > span {
   color: var(--mute);
@@ -2323,7 +2344,7 @@ dialog .inline > :is(#goalAgents, #goalBudget, #machineSlots) {
   margin: 4px 0;
   overflow-wrap: anywhere;
 }
-:is(#goalDialog, #taskDialog, #machineDialog, #eachDialog, #rulesDialog, #shareDialog) .actions {
+:is(#goalDialog, #taskDialog, #machineDialog, #eachDialog, #libraryDialog, #rulesDialog, #shareDialog) .actions {
   margin-top: 20px;
   justify-content: flex-end;
   gap: 8px;
