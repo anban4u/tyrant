@@ -3125,13 +3125,16 @@ impl Store {
             let mut more = vec![];
             if t.kind != "improve" {
                 more.push(("The vision this goal serves", visions::section(tx, &g)?));
-                let done = g.watch.as_ref().map(|w| w.section());
+                let mut done = g.watch.as_ref().map(|w| w.section()).unwrap_or_default();
+                if !done.is_empty() && matches!(t.kind.as_str(), "work" | "plan") {
+                    done += "\n\nTyrant tests this itself once all tasks are over. Do not add tasks that only check it."
+                }
                 let name = if g.kind == VISION {
                     "The vision is reached when"
                 } else {
                     "The goal is done when"
                 };
-                more.push((name, done.unwrap_or_default()))
+                more.push((name, done))
             }
             if let Some(s) = &who {
                 more.push(("How you work", s.section()))

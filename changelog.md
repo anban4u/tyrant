@@ -11,6 +11,7 @@ Changes made by Claude, newest first. Times are local (IST).
   with `--every`, and `--then` without a command is `--repeat`.
 - 09:04 Visions with aims of their own, whose goals agents find and the human starts, and
   labels for goals (`src/goals/visions.rs`, `tyrant goal vision`, `label`, `move`).
+  Tried with Claude Haiku on a small repository, from the vision to a merged goal.
 - 08:30 Saved agents improve: after three failures among the last six tasks an agent
   proposes new instructions, which the human uses, edits or declines
   (`src/goals/drafts.rs`). Each version has its own record, and Go back returns to

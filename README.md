@@ -182,6 +182,8 @@ tyrant goal aims ID --now                       # or --aim, --test, --taste, --e
 tyrant goal confirm ID --missing "3: too loud"  # or without --missing, if all is met
 ```
 
+- An agent that verifies an aim reads files. It runs only the commands that you allow
+  for the goal, so use a command for what has to be tried out.
 - Commands run with your rights and without a sandbox. One that an agent suggests is
   shown to you in full before you start its goal. Only you can keep a goal alive.
 - Tyrant tests the newest commit of your branch with the work of the goal, not edits
