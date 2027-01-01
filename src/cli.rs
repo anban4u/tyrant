@@ -1,6 +1,10 @@
 //! `tyrant goal`: goals from a terminal, for the human and for agents. The running server is the only
 //! one that writes, so everything here is a request to it, as the page makes them.
-use crate::{agents, goals, host};
+use crate::{
+    agents,
+    goals::{self, Mode},
+    host,
+};
 use serde_json::{Value, json};
 use std::{
     fmt::Write as _,
@@ -741,16 +745,10 @@ fn new_goal(
     if a.has("review") && a.has("no-review") {
         return Err("Use either --review or --no-review.".into());
     }
-    let (decide, follow, approve) = match a.get("mode").unwrap_or("ask") {
-        "ask" => ("ask", "ask", "ask"),
-        "start" => ("ask", "run", "auto"),
-        "decide" => ("decide", "run", "auto"),
-        other => {
-            return Err(format!(
-                "“{other}” is not a mode. Use ask, start or decide."
-            ));
-        }
-    };
+    let mode = a.get("mode").unwrap_or("ask");
+    if Mode::of(mode).is_none() {
+        return Err(format!("“{mode}” is not a mode. Use ask, start or decide."));
+    }
     let mut tasks: Vec<_> = a.all("task").into_iter().map(new_task).collect();
     if let Some(name) = a.get("as") {
         if tasks.is_empty() && !a.has("each") {
@@ -771,7 +769,7 @@ fn new_goal(
     Ok(
         json!({"title":a.words[0],"brief":brief,"cwd":cwd,"write":a.has("edit"),"review":review,
         "maxAgents":a.count("agents")?.unwrap_or(4),"runners":runners,"check":a.get("check").unwrap_or(""),
-        "commands":a.all("allow"),"decide":decide,"follow":follow,"approve":approve,
+        "commands":a.all("allow"),"mode":mode,
         "budget":a.count("limit")?.unwrap_or(200),"plan":plan,
         "trust":a.has("trust-project"),"watch":watch,
         "kind":if vision { "vision" } else { "" },"vision":a.get("vision").unwrap_or(""),
@@ -1414,9 +1412,7 @@ fn show_inbox(v: &Value, look: Look) -> String {
             "better" => {
                 head("Saved agent", &s(i, "title"));
                 let text = format!(
-                    "{} of its last {} tasks failed the first time. {}\nNew instructions:\n{}",
-                    int(i, "failed"),
-                    int(i, "of"),
+                    "Its tasks keep failing the first time. {}\nNew instructions:\n{}",
                     s(i, "text"),
                     s(i, "how")
                 );
@@ -2313,7 +2309,7 @@ mod tests {
             make(&[]).unwrap(),
             json!({"title":"Ship","brief":"B","cwd":"/w","write":false,"review":true,"maxAgents":4,
                 "runners":[{"agent":"Codex"},{"agent":"Claude Code","profile":""}],
-                "check":"","commands":[],"decide":"ask","follow":"ask","approve":"ask","budget":200,
+                "check":"","commands":[],"mode":"ask","budget":200,
                 "plan":true,"trust":false,"watch":null,"kind":"","vision":"","labels":[],"tasks":[]})
         );
         let v = make(&[
@@ -2332,10 +2328,7 @@ mod tests {
         assert_eq!((&v["review"], &v["plan"]), (&json!(false), &json!(false)));
         assert_eq!(v["tasks"], json!([{"title":"One","brief":"All of it"}]));
         assert_eq!(v["commands"], json!(["a", "b"]));
-        assert_eq!(
-            [&v["decide"], &v["follow"], &v["approve"]],
-            ["ask", "run", "auto"]
-        );
+        assert_eq!(v["mode"], "start");
         let v = make(&[
             "--with",
             "codex",
@@ -2347,7 +2340,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            (&v["review"], &v["plan"], &v["decide"]),
+            (&v["review"], &v["plan"], &v["mode"]),
             (&json!(true), &json!(true), &json!("decide"))
         );
         assert_eq!(

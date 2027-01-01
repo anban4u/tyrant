@@ -83,15 +83,18 @@ const SUGGESTION: &str = "An agent suggested this goal and the human started it:
 /// How long an agent that is not installed is left alone, in ms.
 const ABSENCE: i64 = 10 * 60_000;
 const NO_VERDICT: &str = "The reviewer gave no verdict.";
-const UNREVIEWED: &str = "No reviewer could check this work:";
+const NO_REVIEW: &str = "No reviewer could check this work:";
 const STARTED: &str = "Agents already work on this goal. Start a new goal to change this.";
 /// Every table, with what each column is for.
 const SCHEMA: &str = include_str!("goals/schema.sql");
-/// Values of `land`.
-const LAND: i64 = 1;
+/// The phase of a task that is `checking` once its work lands. Without one it is under review.
+const LAND: &str = "land";
 /// The human accepted the work, so nothing is checked.
-const LAND_ACCEPTED: i64 = 2;
-const LAND_UNREVIEWED: i64 = 3;
+const ACCEPTED: &str = "accepted";
+/// It lands without a review, or `failed` because there was none.
+const UNREVIEWED: &str = "unreviewed";
+/// Nothing is left of a task that was `cancelled`.
+const TIDIED: &str = "gone";
 /// A task `t` that may start. A cancelled dependency no longer holds anything up.
 const READY: &str = "(t.state='todo' AND NOT EXISTS(SELECT 1 FROM json_each(t.\"after\") a
  LEFT JOIN tasks d ON d.goal=t.goal AND d.n=a.value
@@ -120,7 +123,7 @@ const VIEW: &str = "WITH c AS (SELECT goal,count(*) total,max(updated) at,
  sum(state='proposed') proposed,sum(state='todo') todo,sum(state='running') running,
  sum(state='asking') asking,sum(state='checking') checking,sum(state='failed') failed,
  sum(state='done') done,sum(state='cancelled') cancelled,
- sum(state='proposed' AND origin='plan') planned,sum(state='proposed' AND origin='work') followups,
+ sum(state='proposed' AND origin IN ('plan','work')) offered,
  sum(state='proposed' AND origin='each') rest,sum(origin='each') items,
  sum(origin='each' AND state IN ('todo','running','asking','checking')) trying
  FROM tasks GROUP BY goal),
@@ -132,7 +135,7 @@ a AS (SELECT g.*,coalesce(c.at,0) at,coalesce(total,0) total,coalesce(proposed,0
   w.state='holds' OR w.state='merge' AND (w.tested!='' OR w.minutes>0)) finished,
  (g.merged!='' AND g.merged=g.tip) delivered,
  w.goal IS NOT NULL watched,coalesce(w.minutes,0) minutes,coalesce(w.state,'') found,
- iif(g.approve='auto',coalesce(planned,0),0)+iif(g.follow='run',coalesce(followups,0),0) held
+ iif(g.mode='ask',0,coalesce(offered,0)) held
  FROM goals g LEFT JOIN c ON c.goal=g.id LEFT JOIN watches w ON w.goal=g.id),
 v AS (SELECT *,finished AND NOT delivered AND (NOT watched OR minutes=0 OR tip!='' AND found='merge') ripe FROM a)";
 const ROWS: &str = "SELECT v.*,coalesce(hour,0) done_hour,
@@ -148,7 +151,7 @@ const ROWS: &str = "SELECT v.*,coalesce(hour,0) done_hour,
   AND at>strftime('%s','now')*1000-3600000 GROUP BY goal) h ON h.goal=v.id";
 /// The tasks that wait for the human, oldest first. `cards` groups them.
 const STUCK: &str = "SELECT t.goal,g.title,t.n,t.title,t.state='asking',
- iif(t.state='asking',t.question,t.feedback),t.options,t.attempts,t.updated,t.unreviewed,
+ iif(t.state='asking',t.question,t.feedback),t.options,t.attempts,t.updated,t.phase='unreviewed',
  t.made!='' OR t.kept,t.item
  FROM tasks t JOIN goals g ON g.id=t.goal WHERE t.state IN ('asking','failed') AND g.state!='done'
  ORDER BY t.updated,t.goal,t.n";
@@ -163,7 +166,7 @@ const WAITING: &str = "SELECT q.goal,q.n,w.n FROM tasks w CROSS JOIN json_each(w
 /// aims agents could not meet, 7 one with aims that only the human can judge.
 const WHOLE: &str = "SELECT 1 ord,v.id,v.title,proposed-held-rest count,
   (SELECT group_concat(title,'; ') FROM (SELECT title FROM tasks WHERE goal=v.id AND state='proposed'
-   AND NOT (origin='each' OR origin='plan' AND v.approve='auto' OR origin='work' AND v.follow='run') ORDER BY n LIMIT 5)) text,
+   AND NOT (origin='each' OR origin IN ('plan','work') AND v.mode!='ask') ORDER BY n LIMIT 5)) text,
   0 extra,(SELECT min(updated) FROM tasks WHERE goal=v.id AND state='proposed') at
   FROM v WHERE proposed>held+rest AND state!='done'
  UNION ALL SELECT 2,v.id,v.title,held,v.budget,total-proposed,
@@ -178,7 +181,7 @@ const WHOLE: &str = "SELECT 1 ord,v.id,v.title,proposed-held-rest count,
   ON w.goal=v.id WHERE w.state IN ('stuck','ask') AND v.state!='done'";
 /// The tasks of a goal that start without approval once there is room for them.
 const HELD: &str = "SELECT t.n FROM tasks t JOIN goals g ON g.id=t.goal WHERE t.goal=?1
- AND t.state='proposed' AND (t.origin='plan' AND g.approve='auto' OR t.origin='work' AND g.follow='run')
+ AND t.state='proposed' AND t.origin IN ('plan','work') AND g.mode!='ask'
  ORDER BY t.n LIMIT max(0,?2)";
 const RULES: &str = r#"You are one of several agents working toward a shared goal, coordinated by Tyrant. You cannot talk to the other agents. Everything you know about their work is above, and anything they should know must go in your report.
 
@@ -245,13 +248,8 @@ pub struct Goal {
     pub folder: String,
     /// Where work collects. Empty unless isolated.
     pub branch: String,
-    /// Agents choose for themselves instead of asking.
-    pub decide: bool,
-    /// Tasks that finished work proposes start without approval,
-    pub follow: bool,
-    /// and so do those of a plan,
-    pub approve: bool,
-    /// as long as the goal has fewer tasks than this.
+    pub mode: Mode,
+    /// Tasks start without approval as long as the goal has fewer than this.
     pub budget: i64,
     /// An agent created it. Nothing starts until the human agrees,
     pub suggested: bool,
@@ -270,6 +268,30 @@ pub struct Goal {
     pub vision: String,
     pub labels: Vec<String>,
 }
+/// What a goal does while the human is away.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Mode {
+    /// Proposed tasks wait for approval, and questions for an answer.
+    #[default]
+    Ask,
+    /// Tasks start by themselves, whether a plan or finished work proposed them.
+    Start,
+    /// The same, and agents choose for themselves instead of asking.
+    Decide,
+}
+impl Mode {
+    pub fn of(name: &str) -> Option<Self> {
+        let all = [Self::Ask, Self::Start, Self::Decide];
+        all.into_iter().find(|m| m.name() == name)
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Start => "start",
+            Self::Decide => "decide",
+        }
+    }
+}
 /// Fields left out keep their value.
 #[derive(Default)]
 pub struct Edit {
@@ -282,9 +304,7 @@ pub struct Edit {
     pub isolate: Option<bool>,
     pub check: Option<String>,
     pub commands: Option<Vec<String>>,
-    pub decide: Option<bool>,
-    pub follow: Option<bool>,
-    pub approve: Option<bool>,
+    pub mode: Option<Mode>,
     pub budget: Option<i64>,
     pub trust: Option<bool>,
     pub watch: Option<Option<Watch>>,
@@ -335,15 +355,14 @@ pub struct Task {
     pub updated: i64,
     /// The merge that landed it, if there was something to merge.
     pub commit: String,
-    pub land: i64,
+    /// More about some states, see `LAND`.
+    pub phase: String,
     pub repeats: i64,
     pub told: bool,
     pub apart: bool,
     pub checked: String,
     pub made: String,
     pub kept: bool,
-    pub gone: bool,
-    pub unreviewed: bool,
     /// Seconds, and what is known about the model.
     pub took: i64,
     pub model: String,
@@ -353,6 +372,23 @@ pub struct Task {
     /// The saved agent that does it, or 0.
     pub who: i64,
     before: String,
+}
+impl Task {
+    /// Its work is good and waits to get on the goal branch.
+    pub fn lands(&self) -> bool {
+        self.state == "checking" && !self.phase.is_empty()
+    }
+    fn reviewed(&self) -> bool {
+        self.state == "checking" && self.phase.is_empty()
+    }
+    /// It failed only because nobody could review it.
+    fn unreviewed(&self) -> bool {
+        self.state == "failed" && self.phase == UNREVIEWED
+    }
+    /// It was cancelled, and there may be something left of it.
+    pub fn untidy(&self) -> bool {
+        self.state == "cancelled" && self.phase != TIDIED
+    }
 }
 #[derive(Debug, PartialEq)]
 pub enum Status {
@@ -429,11 +465,11 @@ pub struct Landing {
     /// See `Task`.
     pub made: String,
     pub trees: Trees,
-    land: i64,
+    phase: String,
 }
 impl Landing {
     pub fn accepted(&self) -> bool {
-        self.land == LAND_ACCEPTED
+        self.phase == ACCEPTED
     }
 }
 /// What decides which worktrees and branches of a goal are still needed.
@@ -1076,7 +1112,14 @@ pub fn compose(
         &RULES
             .replace("{cwd}", &goal.cwd)
             .replace("{access}", &access)
-            .replace("{doubt}", if goal.decide { DECIDE } else { ASK }),
+            .replace(
+                "{doubt}",
+                if goal.mode == Mode::Decide {
+                    DECIDE
+                } else {
+                    ASK
+                },
+            ),
     );
     match task.kind.as_str() {
         "plan" => out.push_str(PLAN),
@@ -1149,14 +1192,12 @@ fn goal(c: &Connection, id: &str) -> Result<Goal> {
             base_commit: r.get("base_commit")?,
             folder: r.get("folder")?,
             branch: branch(r)?,
-            decide: r.get::<_, String>("decide")? == "decide",
-            follow: r.get::<_, String>("follow")? == "run",
-            approve: r.get::<_, String>("approve")? == "auto",
+            mode: Mode::of(&r.get::<_, String>("mode")?).unwrap_or_default(),
             budget: r.get("budget")?,
             suggested: r.get::<_, String>("state")? == "suggested",
             by: r.get("author")?,
-            trust: r.get("trust")?,
-            trust_asked: r.get("trust_asked")?,
+            trust: r.get::<_, String>("trust")? == "yes",
+            trust_asked: r.get::<_, String>("trust")? == "asked",
             theirs: r.get("theirs")?,
             watch: None,
             kind: r.get("kind")?,
@@ -1189,15 +1230,13 @@ fn task_row(r: &Row) -> rusqlite::Result<Task> {
         target: r.get("target")?,
         updated: r.get("updated")?,
         commit: r.get("commit")?,
-        land: r.get("land")?,
+        phase: r.get("phase")?,
         repeats: r.get("repeats")?,
         told: r.get("told")?,
         apart: r.get("apart")?,
         checked: r.get("checked")?,
         made: r.get("made")?,
         kept: r.get("kept")?,
-        gone: r.get("gone")?,
-        unreviewed: r.get("unreviewed")?,
         took: r.get("took")?,
         model: r.get("model")?,
         item: r.get("item")?,
@@ -1261,9 +1300,13 @@ fn insert(
     )?)
 }
 fn shift(tx: &Transaction, goal: &str, n: i64, state: &str) -> Result<()> {
+    enter(tx, goal, n, state, "")
+}
+/// The same, into a phase of that state.
+fn enter(tx: &Transaction, goal: &str, n: i64, state: &str, phase: &str) -> Result<()> {
     tx.execute(
-        "UPDATE tasks SET state=?,updated=? WHERE goal=? AND n=?",
-        params![state, now(), goal, n],
+        "UPDATE tasks SET state=?,phase=?,updated=? WHERE goal=? AND n=?",
+        params![state, phase, now(), goal, n],
     )?;
     Ok(())
 }
@@ -1275,20 +1318,18 @@ fn sweep(tx: &Transaction, goal: &str) -> Result<()> {
     Ok(())
 }
 /// Work that is good. It is done now, or once it has landed on the goal branch.
-fn complete(tx: &Transaction, id: &str, t: &Task, land: i64) -> Result<()> {
+fn complete(tx: &Transaction, id: &str, t: &Task, how: &str) -> Result<()> {
     if t.kind == "work" && t.apart && goal(tx, id)?.isolate {
-        let sql = "UPDATE tasks SET land=? WHERE goal=? AND n=?";
-        tx.execute(sql, params![land, id, t.n])?;
-        return shift(tx, id, t.n, "checking");
+        return enter(tx, id, t.n, "checking", how);
     }
-    done(tx, id, t, land)
+    done(tx, id, t, how)
 }
-fn done(tx: &Transaction, id: &str, t: &Task, land: i64) -> Result<()> {
+fn done(tx: &Transaction, id: &str, t: &Task, how: &str) -> Result<()> {
     scores::note(tx, id, t, "passed")?;
     shift(tx, id, t.n, "done")?;
-    let text = match land {
-        LAND_ACCEPTED => t.title.clone(),
-        LAND_UNREVIEWED => format!("{}: accepted without review", t.title),
+    let text = match how {
+        ACCEPTED => t.title.clone(),
+        UNREVIEWED => format!("{}: accepted without review", t.title),
         _ => format!("{}: {}", t.title, t.result),
     };
     event(tx, id, t.n, "task.done", &text)
@@ -1330,9 +1371,9 @@ fn restore(tx: &Transaction, id: &str, n: i64, run: &str, why: &str) -> Result<(
     let [runner, run, session, apart] = &before[..] else {
         return Ok(());
     };
+    shift(tx, id, n, "todo")?;
     let sql = "UPDATE tasks SET runner=?,run=?,session=?,apart=?='1' WHERE goal=? AND n=?";
     tx.execute(sql, params![runner, run, session, apart, id, n])?;
-    shift(tx, id, n, "todo")?;
     let text = format!("{}: {why}", t.title);
     event(tx, id, n, "task.returned", &text)
 }
@@ -1361,7 +1402,7 @@ fn fail(tx: &Transaction, goal: &str, t: &Task, reason: &str, feedback: &str) ->
         drafts::consider(tx, goal, t)?
     }
     tx.execute(
-        "UPDATE tasks SET attempts=attempts+1,feedback=?,land=0 WHERE goal=? AND n=?",
+        "UPDATE tasks SET attempts=attempts+1,feedback=? WHERE goal=? AND n=?",
         params![feedback, goal, t.n],
     )?;
     let (state, kind) = match (t.attempts + 1 < MAX_ATTEMPTS, t.kind.as_str()) {
@@ -1378,18 +1419,18 @@ fn fail(tx: &Transaction, goal: &str, t: &Task, reason: &str, feedback: &str) ->
         return watch::settle(tx, goal, &Found::Error(feedback.into()));
     }
     let t = task(tx, goal, t.target)?;
-    if t.state != "checking" || t.land > 0 {
+    if !t.reviewed() {
         return Ok(());
     }
-    let why = format!("{UNREVIEWED} {feedback}");
-    let sql = "UPDATE tasks SET feedback=?,unreviewed=1 WHERE goal=? AND n=?";
+    let why = format!("{NO_REVIEW} {feedback}");
+    let sql = "UPDATE tasks SET feedback=? WHERE goal=? AND n=?";
     tx.execute(sql, params![why, goal, t.n])?;
-    shift(tx, goal, t.n, "failed")?;
+    enter(tx, goal, t.n, "failed", UNREVIEWED)?;
     event(tx, goal, t.n, "task.failed", &format!("{}: {why}", t.title))
 }
 /// Have work reviewed again that nobody could check.
 fn recheck(tx: &Transaction, goal: &str, n: i64) -> Result<()> {
-    let sql = "UPDATE tasks SET feedback='',unreviewed=0 WHERE goal=? AND n=?";
+    let sql = "UPDATE tasks SET feedback='' WHERE goal=? AND n=?";
     tx.execute(sql, params![goal, n])?;
     shift(tx, goal, n, "checking")?;
     let sql =
@@ -1444,8 +1485,8 @@ fn postpone(tx: &Transaction, goal: &str, t: &Task, at: i64, reason: &str) -> Re
 /// Accept work whose review the human ended without a verdict.
 fn unreviewed(tx: &Transaction, goal: &str, n: i64) -> Result<()> {
     let t = task(tx, goal, n)?;
-    if t.state == "checking" && t.land == 0 {
-        complete(tx, goal, &t, LAND_UNREVIEWED)?
+    if t.reviewed() {
+        complete(tx, goal, &t, UNREVIEWED)?
     }
     Ok(())
 }
@@ -1453,7 +1494,7 @@ fn unreviewed(tx: &Transaction, goal: &str, n: i64) -> Result<()> {
 /// task that works will bring one more.
 fn admit(tx: &Transaction, id: &str) -> Result<()> {
     let g = goal(tx, id)?;
-    if !g.follow && !g.approve {
+    if g.mode == Mode::Ask {
         return Ok(());
     }
     let sql =
@@ -1523,16 +1564,14 @@ fn goal_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "base": r.get::<_, String>("base")?,
         "branch": branch(r)?,
         "merged": r.get::<_, bool>("delivered")?,
-        "decide": r.get::<_, String>("decide")?,
-        "follow": r.get::<_, String>("follow")?,
-        "approve": r.get::<_, String>("approve")?,
+        "mode": r.get::<_, String>("mode")?,
         "budget": r.get::<_, i64>("budget")?,
         "held": r.get::<_, i64>("held")?,
         "rest": r.get::<_, i64>("rest")?,
         "items": r.get::<_, i64>("items")?,
         "trying": r.get::<_, i64>("trying")?,
         "assumptions": r.get::<_, i64>("assumptions")?,
-        "trust": r.get::<_, bool>("trust")?,
+        "trust": r.get::<_, String>("trust")? == "yes",
         "shared": r.get::<_, i64>("shared")?,
         "watch": decode::<Value>(r.get::<_, Option<String>>("watch")?.unwrap_or_default()),
         "kind": r.get::<_, String>("kind")?,
@@ -1577,8 +1616,8 @@ fn task_json(r: &Row, full: bool) -> rusqlite::Result<Value> {
         "after":t.after,"attempts":t.attempts,"runner":t.runner,"session":session,
         "result":cut(&t.result,160),"feedback":cut(&t.feedback,160),"question":t.question,
         "options":t.options,"answer":t.answer,"target":t.target,"updated":t.updated,
-        "commit":t.commit,"landing":t.land>0,"origin":r.get::<_, String>("origin")?,"run":t.run,
-        "unreviewed":t.unreviewed,"unlanded":!t.made.is_empty() || t.kept,
+        "commit":t.commit,"landing":t.lands(),"origin":r.get::<_, String>("origin")?,"run":t.run,
+        "unreviewed":t.unreviewed(),"unlanded":!t.made.is_empty() || t.kept,
         "who":r.get::<_, Option<String>>("called")?}),
     )
 }
@@ -1915,11 +1954,31 @@ pub struct Managed {
     pub state: String,
     pub error: String,
 }
-/// Bring a database of version 1 here: new tables, and into each what the old one had of its columns.
-fn upgrade(db: &Connection) -> Result<()> {
+/// What an `old_` table of version 1 or 2 has to lose before its rows fit into the new one.
+const FIT: &str = "
+ALTER TABLE old_goals RENAME COLUMN trust TO trusts;
+UPDATE old_goals SET discard=0 WHERE state!='done';
+UPDATE old_watches SET state='doubt' WHERE strikes>0 AND minutes>0 AND state IN ('','fails');
+UPDATE old_tasks SET \"commit\"='' WHERE state!='done';
+UPDATE old_drafts SET state='over' WHERE state IN ('used','kept','none');
+UPDATE old_accounts SET reason='',absent=0 WHERE hold=0;";
+/// And what became of the columns that it no longer has. Rules of its own for what starts without the
+/// human mean that the goal asks.
+const FILL: &str = "
+UPDATE goals SET mode=CASE WHEN o.follow='ask' OR o.approve='ask' THEN 'ask' WHEN o.decide='decide'
+  THEN 'decide' ELSE 'start' END,
+ trust=CASE WHEN o.trusts THEN 'yes' WHEN o.trust_asked AND o.state='suggested' THEN 'asked' ELSE 'no' END
+ FROM old_goals o WHERE o.id=goals.id;
+UPDATE tasks SET phase=CASE o.state WHEN 'checking' THEN CASE o.land WHEN 1 THEN 'land' WHEN 2
+  THEN 'accepted' WHEN 3 THEN 'unreviewed' ELSE '' END WHEN 'failed' THEN iif(o.unreviewed,'unreviewed','')
+  WHEN 'cancelled' THEN iif(o.gone,'gone','') ELSE '' END
+ FROM old_tasks o WHERE o.goal=tasks.goal AND o.n=tasks.n;
+UPDATE outcomes SET session=coalesce((SELECT session FROM tasks WHERE run=outcomes.run),'') WHERE session='';";
+/// Bring an older database here: new tables, and into each what the old one had of its columns.
+fn upgrade(db: &Connection, version: i64) -> Result<()> {
     // The last column that version 1 got.
     let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('watches') WHERE name='seen')";
-    if !db.query_row(sql, [], |r| r.get(0))? {
+    if version == 1 && !db.query_row(sql, [], |r| r.get(0))? {
         return Err("tyrant.db is from an early version of Tyrant. Start the version of commit 09c9bb3 once, and then this one.".into());
     }
     let tx = db.unchecked_transaction()?;
@@ -1935,6 +1994,7 @@ fn upgrade(db: &Connection) -> Result<()> {
     for t in &tables {
         tx.execute_batch(&format!("ALTER TABLE {t} RENAME TO old_{t}"))?
     }
+    tx.execute_batch(FIT)?;
     tx.execute_batch(SCHEMA)?;
     for t in &tables {
         let both = list(&format!(
@@ -1948,9 +2008,7 @@ fn upgrade(db: &Connection) -> Result<()> {
             ))?
         }
     }
-    tx.execute_batch(
-        "UPDATE outcomes SET session=coalesce((SELECT session FROM tasks WHERE run=outcomes.run),'')",
-    )?;
+    tx.execute_batch(FILL)?;
     for t in &tables {
         tx.execute_batch(&format!("DROP TABLE old_{t}"))?
     }
@@ -1995,8 +2053,8 @@ impl Store {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA trusted_schema=OFF;")?;
         match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
             0 => db.execute_batch(&format!("BEGIN;{SCHEMA}COMMIT;"))?,
-            1 => upgrade(&db)?,
-            2 => (),
+            old @ (1 | 2) => upgrade(&db, old)?,
+            3 => (),
             _ => return Err("tyrant.db was written by a newer version of Tyrant".into()),
         }
         Ok(Self {
@@ -2072,7 +2130,7 @@ impl Store {
         }
         if g.suggested {
             // What the human did not ask for does nothing by itself, now or once it started.
-            (g.decide, g.follow, g.approve) = (false, false, false);
+            g.mode = Mode::Ask;
             (g.trust, g.trust_asked) = (false, g.trust);
             if let Some(w) = &mut g.watch {
                 w.minutes = 0
@@ -2118,17 +2176,20 @@ impl Store {
             };
             let runners = e.runners.as_ref().unwrap_or(&old.runners);
             reachable(runners, true, e.write.unwrap_or(old.write), isolate)?;
+            // The folder became a repository after the goal was created.
+            if let Some(p) = place.filter(|_| old.base_commit.is_empty()) {
+                let sql = "UPDATE goals SET base=?,base_commit=?,folder=? WHERE id=?";
+                tx.execute(sql, params![p.branch, p.commit, p.folder, id])?;
+            }
             tx.execute(
                 "UPDATE goals SET title=coalesce(?2,title),brief=coalesce(?3,brief),write=coalesce(?4,write),
                  max_agents=coalesce(?5,max_agents),review=coalesce(?6,review),runners=coalesce(?7,runners),
                  isolate=?8,\"check\"=coalesce(?9,\"check\"),commands=coalesce(?10,commands),
-                 decide=coalesce(?11,decide),follow=coalesce(?12,follow),approve=coalesce(?13,approve),
-                 budget=coalesce(?14,budget),trust=coalesce(?15,trust) WHERE id=?1",
+                 mode=coalesce(?11,mode),budget=coalesce(?12,budget),trust=coalesce(?13,trust) WHERE id=?1",
                 params![id, e.title, e.brief, e.write, e.max_agents, e.review,
                     e.runners.as_ref().map(|r| json!(r).to_string()), isolate, e.check,
                     e.commands.as_ref().map(|c| json!(c).to_string()),
-                    e.decide.map(|on| choice(on, "decide")), e.follow.map(|on| choice(on, "run")),
-                    e.approve.map(|on| choice(on, "auto")), e.budget, e.trust],
+                    e.mode.map(Mode::name), e.budget, e.trust.map(|yes| trust(yes, false))],
             )?;
             if e.brief.as_ref().is_some_and(|b| *b != old.brief) {
                 tx.execute("UPDATE goals SET theirs=0 WHERE id=?", [id])?;
@@ -2149,11 +2210,6 @@ impl Store {
                 if new.vision != old.vision && !new.vision.is_empty() {
                     watch::again(tx, &new.vision, 0, true)?;
                 }
-            }
-            // The folder became a repository after the goal was created.
-            if let Some(p) = place.filter(|_| old.base_commit.is_empty()) {
-                let sql = "UPDATE goals SET base=?,base_commit=?,folder=? WHERE id=?";
-                tx.execute(sql, params![p.branch, p.commit, p.folder, id])?;
             }
             if e.runners.is_some() {
                 saved::fitting(tx)?
@@ -2179,7 +2235,7 @@ impl Store {
         let waits = |t: &&Task| match t.state.as_str() {
             "cancelled" => false,
             "done" => work.iter().any(|(run, _)| *run == t.run),
-            _ => t.land == 0 && (t.kept || newest(&work, t.n).is_some()),
+            _ => !t.lands() && (t.kept || newest(&work, t.n).is_some()),
         };
         let open = tasks.iter().filter(waits);
         let kept = open.clone().filter(|t| t.state != "done");
@@ -2405,12 +2461,12 @@ impl Store {
                         &t
                     };
                     let there = !target.apart || left.contains(&target.run);
-                    if target.unreviewed && target.state == "failed" && there {
+                    if target.unreviewed() && there {
                         recheck(tx, id, target.n)?;
                         out.done += 1;
                         continue;
                     }
-                    if t.kind == "review" && (target.state != "checking" || target.land > 0) {
+                    if t.kind == "review" && !target.reviewed() {
                         refused = Some("This review is no longer needed.")
                     }
                 } else if lands && newest(&work, n).is_none() {
@@ -2429,15 +2485,13 @@ impl Store {
                     continue;
                 }
                 out.done += 1;
-                let sql = "UPDATE tasks SET land=0,unreviewed=0 WHERE goal=? AND n=?";
-                tx.execute(sql, params![id, n])?;
-                if t.unreviewed && action == "retry" {
+                if t.unreviewed() && action == "retry" {
                     // There is nothing to say to the agent that does it again.
                     let sql = "UPDATE tasks SET feedback='' WHERE goal=? AND n=?";
                     tx.execute(sql, params![id, n])?;
                 }
                 if lands {
-                    complete(tx, id, &t, LAND_ACCEPTED)?
+                    complete(tx, id, &t, ACCEPTED)?
                 } else {
                     if action == "accept" {
                         scores::note(tx, id, &t, "passed")?
@@ -2613,7 +2667,7 @@ impl Store {
             let mut windows = a.windows.clone();
             windows.retain(|w| w.left.is_none_or(|left| left >= 1.));
             tx.execute(
-                "UPDATE accounts SET hold=0,windows=? WHERE machine=? AND agent=? AND profile=?",
+                "UPDATE accounts SET hold=0,reason='',absent=0,windows=? WHERE machine=? AND agent=? AND profile=?",
                 params![json!(windows).to_string(), machine, agent, profile],
             )?;
             Ok(())
@@ -2986,7 +3040,7 @@ impl Store {
             let sql = "SELECT json_array(runner,run,session,apart||'') FROM tasks WHERE goal=? AND n=?";
             let before: String = tx.query_row(sql, params![id, n], |r| r.get(0))?;
             tx.execute(
-                "UPDATE tasks SET starts=starts+1,runner=?,run=?,session=?,apart=?,checked=?,gone=0,
+                "UPDATE tasks SET starts=starts+1,runner=?,run=?,session=?,apart=?,checked=?,
                  before=? WHERE goal=? AND n=?",
                 params![json!(runner).to_string(), run, known, g.isolate && t.kind == "work", check, before, id, n],
             )?;
@@ -3106,7 +3160,7 @@ impl Store {
             }
             let target = match t.target {
                 0 => None,
-                n => Some(task(tx, id, n)?).filter(|t| t.state == "checking" && t.land == 0),
+                n => Some(task(tx, id, n)?).filter(Task::reviewed),
             };
             let summary = if r.unreported {
                 format!("{} (no report): {}", t.title, r.summary)
@@ -3175,7 +3229,7 @@ impl Store {
                     };
                     let known = ruled.is_some();
                     let earlier = earlier.or(ruled).filter(|_| t.repeats < MAX_REPEATS);
-                    let alone = earlier.is_none() && g.decide && !t.told;
+                    let alone = earlier.is_none() && g.mode == Mode::Decide && !t.told;
                     let answer = match &earlier {
                         Some(answer) => answer,
                         None if alone => UNATTENDED,
@@ -3217,7 +3271,7 @@ impl Store {
 
     /// Goals with work that lands, worktrees to tidy, or a look that is due.
     pub fn chores(&self) -> Result<Vec<String>> {
-        let sql = "SELECT goal FROM tasks WHERE state='checking' AND land>0
+        let sql = "SELECT goal FROM tasks WHERE state='checking' AND phase!=''
             UNION SELECT id FROM goals WHERE sweep>0";
         let db = self.db.lock().unwrap();
         let mut all: Vec<String> = collect(&db, sql, [], |r| r.get(0))?;
@@ -3227,7 +3281,7 @@ impl Store {
     /// The goal's next work to land, in the order it was finished.
     pub fn landing(&self, id: &str) -> Result<Option<Landing>> {
         let db = self.db.lock().unwrap();
-        let sql = "SELECT * FROM tasks WHERE goal=? AND state='checking' AND land>0
+        let sql = "SELECT * FROM tasks WHERE goal=? AND state='checking' AND phase!=''
             ORDER BY updated,n LIMIT 1";
         let Some(t) = db.query_row(sql, [id], task_row).optional()? else {
             return Ok(None);
@@ -3236,21 +3290,21 @@ impl Store {
         Ok(Some(Landing {
             n: t.n,
             trees: self.trees(id, &g),
-            check: due(&g, t.land).into(),
+            check: due(&g, &t.phase).into(),
             checked: t.checked,
             made: t.made,
             run: t.run,
             starts: t.starts,
             title: t.title,
-            land: t.land,
+            phase: t.phase,
         }))
     }
     /// Whether the human has not decided otherwise about this work meanwhile, or replaced the check.
     pub fn lands(&self, l: &Landing) -> bool {
         let db = self.db.lock().unwrap();
         let t = task(&db, &l.trees.goal, l.n);
-        let same = goal(&db, &l.trees.goal).is_ok_and(|g| due(&g, l.land) == l.check);
-        same && t.is_ok_and(|t| t.state == "checking" && t.land == l.land)
+        let same = goal(&db, &l.trees.goal).is_ok_and(|g| due(&g, &l.phase) == l.check);
+        same && t.is_ok_and(|t| t.lands() && t.phase == l.phase)
     }
     /// The work is good. `advance` puts it on the goal branch, unless the human decided otherwise
     /// meanwhile: then the answer is false. `tip` is the new commit, empty if nothing was merged.
@@ -3265,16 +3319,16 @@ impl Store {
         self.write(|tx| {
             let t = task(tx, id, l.n)?;
             // The human may also have changed the check, which has to pass first then.
-            let same = due(&goal(tx, id)?, l.land) == l.check;
-            if t.state != "checking" || t.land != l.land || !same {
+            let same = due(&goal(tx, id)?, &l.phase) == l.check;
+            if !t.lands() || t.phase != l.phase || !same {
                 return Ok(false);
             }
             advance()?;
-            let sql = "UPDATE tasks SET \"commit\"=?,land=0,made='',kept=0 WHERE goal=? AND n=?";
-            tx.execute(sql, params![commit, id, l.n])?;
             let sql = "UPDATE goals SET tip=?1 WHERE id=?2 AND ?1!=''";
             tx.execute(sql, params![tip, id])?;
-            done(tx, id, &t, l.land)?;
+            done(tx, id, &t, &l.phase)?;
+            let sql = "UPDATE tasks SET \"commit\"=?,made='',kept=0 WHERE goal=? AND n=?";
+            tx.execute(sql, params![commit, id, l.n])?;
             sweep(tx, id)?;
             finish(tx, id)?;
             Ok(true)
@@ -3286,11 +3340,11 @@ impl Store {
         let id = &l.trees.goal;
         self.write(|tx| {
             let mut t = task(tx, id, l.n)?;
-            if t.state != "checking" || t.land != l.land {
+            if !t.lands() || t.phase != l.phase {
                 return Ok(());
             }
             // The human replaced the check while it ran, and the next look runs the new one.
-            if reason == "check" && due(&goal(tx, id)?, l.land) != l.check {
+            if reason == "check" && due(&goal(tx, id)?, &l.phase) != l.check {
                 return Ok(());
             }
             if beyond {
@@ -3302,7 +3356,7 @@ impl Store {
     }
     pub fn sweep(&self, id: &str) -> Result<Option<Sweep>> {
         let db = self.db.lock().unwrap();
-        let sql = "SELECT sweep,state='done',merged!='' AND merged=tip,state='done' AND discard
+        let sql = "SELECT sweep,state='done',merged!='' AND merged=tip,discard
             FROM goals WHERE id=?";
         let (stamp, done, delivered, discard) = db.query_row(sql, [id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -3337,8 +3391,8 @@ impl Store {
     pub fn gone(&self, id: &str, ns: &[i64]) -> Result<()> {
         let db = self.db.lock().unwrap();
         for n in ns {
-            let sql = "UPDATE tasks SET gone=1 WHERE goal=? AND n=? AND state='cancelled'";
-            db.execute(sql, params![id, n])?;
+            let sql = "UPDATE tasks SET phase=? WHERE goal=? AND n=? AND state='cancelled'";
+            db.execute(sql, params![TIDIED, id, n])?;
         }
         Ok(())
     }
@@ -3620,8 +3674,8 @@ fn said(state: &str) -> &'static str {
     }
 }
 /// The check that work has to pass to land, also if nobody may edit any more.
-fn due(g: &Goal, land: i64) -> &str {
-    if land == LAND_ACCEPTED { "" } else { &g.check }
+fn due<'a>(g: &'a Goal, phase: &str) -> &'a str {
+    if phase == ACCEPTED { "" } else { &g.check }
 }
 /// The commit of a task's newest attempt that did not land.
 fn newest(work: &[(String, String)], n: i64) -> Option<&str> {
@@ -3668,14 +3722,20 @@ fn remember(
     tx.execute(sql, params![newest(work, t.n), kept, id, t.n])?;
     Ok(())
 }
-fn choice(on: bool, name: &'static str) -> &'static str {
-    if on { name } else { "ask" }
+/// What only the human gives. An agent can ask for it.
+fn trust(yes: bool, asked: bool) -> &'static str {
+    match (yes, asked) {
+        (true, _) => "yes",
+        (_, true) => "asked",
+        _ => "no",
+    }
 }
 fn note_json(r: &Row) -> rusqlite::Result<Value> {
     Ok(json!({"at":r.get::<_, i64>(0)?,"task":r.get::<_, i64>(1)?,"text":r.get::<_, String>(2)?}))
 }
 fn put_state(tx: &Transaction, id: &str, state: &str) -> Result<()> {
-    let sql = "UPDATE goals SET state=?1 WHERE id=?2 AND state!=?1";
+    let sql = "UPDATE goals SET state=?1,discard=0,trust=iif(trust='asked','no',trust)
+        WHERE id=?2 AND state!=?1";
     if tx.execute(sql, params![state, id])? > 0 {
         event(tx, id, 0, "goal.state", &format!("Goal is now {state}"))?;
         sweep(tx, id)?
@@ -3723,13 +3783,13 @@ fn create(
     let state = if g.suggested { "suggested" } else { "active" };
     tx.execute(
         "INSERT INTO goals(id,title,brief,cwd,state,write,max_agents,review,runners,created,
-         isolate,\"check\",commands,base,base_commit,folder,decide,follow,approve,budget,author,
-         trust,trust_asked,kind,vision,labels)
-         VALUES(?1,?2,?3,?4,?20,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?21,?22,?23,?24,?25,?26)",
+         isolate,\"check\",commands,base,base_commit,folder,mode,budget,author,
+         trust,kind,vision,labels)
+         VALUES(?1,?2,?3,?4,?18,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?19,?20,?21,?22,?23)",
         params![id, g.title, g.brief, g.cwd, g.write, g.max_agents, g.review, json!(g.runners).to_string(), at,
             isolate, g.check, json!(g.commands).to_string(), place.branch, place.commit, place.folder,
-            choice(g.decide, "decide"), choice(g.follow, "run"), choice(g.approve, "auto"), g.budget, state, g.by,
-            g.trust, g.trust_asked, g.kind, g.vision, json!(g.labels).to_string()],
+            g.mode.name(), g.budget, state, g.by,
+            trust(g.trust, g.trust_asked), g.kind, g.vision, json!(g.labels).to_string()],
     )?;
     event(tx, id, 0, "goal.created", &g.title)?;
     visions::check(tx, g)?;
@@ -4795,7 +4855,7 @@ mod tests {
             &s,
             &id,
             Edit {
-                decide: Some(true),
+                mode: Some(Mode::Decide),
                 ..Default::default()
             },
         );
@@ -4878,7 +4938,7 @@ mod tests {
             &s,
             &id,
             Edit {
-                follow: Some(true),
+                mode: Some(Mode::Start),
                 budget: Some(3),
                 ..Default::default()
             },
@@ -4912,7 +4972,7 @@ mod tests {
             &s,
             &id,
             Edit {
-                follow: Some(false),
+                mode: Some(Mode::Ask),
                 ..Default::default()
             },
         );
@@ -4921,7 +4981,7 @@ mod tests {
             &s,
             &id,
             Edit {
-                follow: Some(true),
+                mode: Some(Mode::Start),
                 budget: Some(4),
                 ..Default::default()
             },
@@ -4933,40 +4993,27 @@ mod tests {
     }
     #[test]
     fn only_what_was_allowed_starts_by_itself() {
-        // A plan is not a follow-up.
+        // Plans and follow-ups go together.
         let (s, id) = setup(false, true, &[]);
-        set(
-            &s,
-            &id,
-            Edit {
-                follow: Some(true),
-                budget: Some(9),
-                ..Default::default()
-            },
-        );
         begin(&s, &id);
         end(&s, &id, 1, more(2));
         assert_eq!(states_of(&s, &id), ["done", "proposed", "proposed"]);
         assert_eq!(s.overview(8, None).unwrap()["inbox"][0]["kind"], "plan");
-        set(
-            &s,
-            &id,
-            Edit {
-                approve: Some(true),
-                ..Default::default()
-            },
-        );
+        let mode = |mode| {
+            set(
+                &s,
+                &id,
+                Edit {
+                    mode: Some(mode),
+                    budget: Some(9),
+                    ..Default::default()
+                },
+            )
+        };
+        mode(Mode::Start);
         assert_eq!(states_of(&s, &id), ["done", "todo", "todo"]);
         assert_eq!(events(&s, &id, "plan.started"), 1);
-        // Nor the other way round.
-        set(
-            &s,
-            &id,
-            Edit {
-                follow: Some(false),
-                ..Default::default()
-            },
-        );
+        mode(Mode::Ask);
         begin(&s, &id);
         end(&s, &id, 2, more(1));
         assert_eq!(states_of(&s, &id), ["done", "done", "todo", "proposed"]);
@@ -4976,7 +5023,7 @@ mod tests {
             &s,
             &id,
             Edit {
-                approve: Some(true),
+                mode: Some(Mode::Start),
                 budget: Some(6),
                 ..Default::default()
             },
@@ -5406,7 +5453,7 @@ mod tests {
             states_of(&s, &id),
             ["checking", "checking", "checking", "todo", "todo", "todo"]
         );
-        assert!(!get(&s, &id, 1).unreviewed);
+        assert!(!get(&s, &id, 1).unreviewed());
     }
     fn checking() -> (Store, String) {
         let (s, id) = setup(true, false, &[new("a", &[])]);
@@ -5680,6 +5727,87 @@ mod tests {
         assert_eq!(all(&s.db.lock().unwrap()), all(&new.db.lock().unwrap()));
     }
     #[test]
+    fn a_database_of_version_2_has_only_states_that_exist() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("goals/v2.sql")).unwrap();
+        let goals = [
+            ("g1", "active", "decide", "run", "auto", 0, 1, 0),
+            ("g2", "active", "ask", "run", "auto", 1, 0, 1),
+            ("g3", "suggested", "ask", "ask", "ask", 0, 1, 0),
+            // Rules of its own.
+            ("g4", "done", "decide", "ask", "auto", 0, 0, 1),
+        ];
+        for (id, state, decide, follow, approve, trust, asked, discard) in goals {
+            let sql = "INSERT INTO goals(id,title,brief,cwd,state,write,max_agents,review,runners,created,
+                decide,follow,approve,trust,trust_asked,discard) VALUES(?,'','','/work',?,0,1,0,'[]',1,?,?,?,?,?,?)";
+            let row = params![id, state, decide, follow, approve, trust, asked, discard];
+            db.execute(sql, row).unwrap();
+        }
+        let tasks = [
+            ("checking", 0, 0, 0, ""),
+            ("checking", 1, 0, 0, "land"),
+            ("checking", 2, 0, 1, "accepted"),
+            ("checking", 3, 1, 0, "unreviewed"),
+            ("failed", 1, 1, 0, "unreviewed"),
+            ("failed", 0, 0, 1, ""),
+            ("cancelled", 1, 1, 1, "gone"),
+            ("todo", 2, 1, 1, ""),
+        ];
+        for (i, (state, land, unreviewed, gone, _)) in tasks.iter().enumerate() {
+            let sql = "INSERT INTO tasks(goal,n,title,brief,kind,state,created,updated,land,unreviewed,gone,\"commit\")
+                VALUES('g1',?,'','','work',?,1,1,?,?,?,'c')";
+            let row = params![i as i64 + 1, state, land, unreviewed, gone];
+            db.execute(sql, row).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO watches(goal,minutes,task,aims,state,strikes) VALUES('g1',60,'','[{\"text\":\"a\"}]','fails',1);
+             INSERT INTO drafts(saved,goal,n,state,was,how,at,failed,tasks) VALUES(1,'g1',1,'made','a','b',1,3,6),
+              (1,'g1',1,'kept','a','b',1,3,6),(1,'g1',1,'none','a','',1,3,6);
+             INSERT INTO outcomes(run,at,goal,n,agent,model,session,result,seconds) VALUES('g1-1-1',1,'g1',1,'Codex','','s1','failed',1);
+             INSERT INTO accounts(agent,profile,reason,absent) VALUES('Codex','','old',1);",
+        )
+        .unwrap();
+        let s = Store::init(db, "/trees".into(), 10).unwrap();
+        for (i, (.., phase)) in tasks.iter().enumerate() {
+            let t = get(&s, "g1", i as i64 + 1);
+            assert_eq!((t.phase.as_str(), t.commit.as_str()), (*phase, ""), "{i}");
+        }
+        assert_eq!(s.sessions().unwrap()["s1"], ("g1".into(), 1));
+        let db = s.db.lock().unwrap();
+        let list = |sql: &str| -> Vec<String> { collect(&db, sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(
+            list("SELECT mode||' '||trust||' '||discard FROM goals ORDER BY id"),
+            ["decide no 0", "start yes 0", "ask asked 0", "ask no 1"]
+        );
+        assert_eq!(list("SELECT state FROM drafts"), ["made", "over", "over"]);
+        assert_eq!(list("SELECT state FROM watches"), ["doubt"]);
+        assert_eq!(list("SELECT reason FROM accounts"), [""]);
+        drop(db);
+        // Nothing else can be written.
+        for bad in [
+            "tasks SET state='later' WHERE n=8",
+            "tasks SET phase='land' WHERE n=8",
+            "tasks SET state='running' WHERE n=8",
+            "tasks SET phase='gone' WHERE n=6",
+            "tasks SET state='done' WHERE n=2",
+            "tasks SET kind='review' WHERE n=1",
+            "tasks SET \"commit\"='c' WHERE n=1",
+            "goals SET state='active' WHERE id='g3'",
+            "goals SET discard=1 WHERE id='g1'",
+            "goals SET isolate=1 WHERE id='g1'",
+            "goals SET merged='c' WHERE id='g1'",
+            "goals SET mode='run' WHERE id='g1'",
+            "goals SET kind='vision',vision='g2' WHERE id='g1'",
+            "watches SET aims='[]'",
+            "drafts SET how='' WHERE state='made'",
+            "accounts SET absent=1",
+        ] {
+            let error = s.db.lock().unwrap().execute(&format!("UPDATE {bad}"), []);
+            let error = error.expect_err(bad).to_string();
+            assert!(error.contains("CHECK"), "{bad}: {error}")
+        }
+    }
+    #[test]
     fn a_database_from_before_version_1_was_complete_is_left_alone() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("goals/v1.sql")).unwrap();
@@ -5694,7 +5822,8 @@ mod tests {
     /// A goal that is isolated, without a repository behind it.
     fn apart(review: bool) -> (Store, String) {
         let (s, id) = setup(review, false, &[new("a", &[])]);
-        let sql = "UPDATE goals SET isolate=1,write=1,folder='app',\"check\"='make'";
+        let sql =
+            "UPDATE goals SET isolate=1,base_commit='c0',write=1,folder='app',\"check\"='make'";
         s.write(|tx| Ok(tx.execute(sql, [])?)).unwrap();
         (s, id)
     }
@@ -5790,7 +5919,10 @@ mod tests {
         let l = s.landing(&id).unwrap().unwrap();
         s.returned(&l, "failed", "Disk full", true).unwrap();
         let t = get(&s, &id, 1);
-        assert_eq!((t.state.as_str(), t.attempts, t.land), ("failed", 1, 0));
+        assert_eq!(
+            (t.state.as_str(), t.attempts, t.phase.as_str()),
+            ("failed", 1, "")
+        );
     }
     #[test]
     fn a_failed_check_is_a_failed_attempt() {
@@ -5818,9 +5950,7 @@ mod tests {
             write: true,
             max_agents: 9,
             runners: vec![runner("Codex", "")],
-            decide: true,
-            follow: true,
-            approve: true,
+            mode: Mode::Decide,
             budget: 200,
             suggested: true,
             by: "Codex session 1".into(),
@@ -5861,9 +5991,7 @@ mod tests {
             (&g["maxAgents"], &g["by"]),
             (&json!(4), &json!("Codex session 1"))
         );
-        for key in ["decide", "follow", "approve"] {
-            assert_eq!(g[key], "ask", "{key}")
-        }
+        assert_eq!(g["mode"], "ask");
         for state in ["paused", "done"] {
             let error = s.set_state(&id, state, false).unwrap_err().to_string();
             assert_eq!(error, UNDECIDED)
@@ -6567,7 +6695,9 @@ mod tests {
         for decides in [false, true] {
             for review in [false, true] {
                 let (s, id) = many(10, None, |g| {
-                    (g.decide, g.follow, g.approve) = (decides, decides, decides);
+                    if decides {
+                        g.mode = Mode::Decide
+                    }
                     g.review = review
                 });
                 let v = s.overview(8, None).unwrap();
@@ -6891,10 +7021,10 @@ mod tests {
     #[test]
     fn a_rule_answers_the_same_question_elsewhere() {
         let (s, id) = setup(false, false, &[new("a", &[]), new("b", &[])]);
-        let place = |cwd: &str, folder: &str, decide| {
+        let place = |cwd: &str, folder: &str, decides| {
             let g = Goal {
                 cwd: cwd.into(),
-                decide,
+                mode: if decides { Mode::Decide } else { Mode::Ask },
                 ..goal(&s.db.lock().unwrap(), &id).unwrap()
             };
             let id = s.create(&g, None, false, &[new("a", &[])]).unwrap();
@@ -7159,7 +7289,7 @@ mod tests {
         let (s, _) = setup(false, false, &[]);
         {
             let db = s.db.lock().unwrap();
-            let sql = "INSERT INTO tasks(goal,n,title,brief,kind,state,created,updated) VALUES('g',?,'','',?,'done',1,1)";
+            let sql = "INSERT INTO tasks(goal,n,title,brief,kind,target,state,created,updated) VALUES('g',?1,'','',?2,?2='review','done',1,1)";
             for (n, kind) in [(1, "work"), (2, "work"), (3, "review"), (4, "work")] {
                 db.execute(sql, params![n, kind]).unwrap();
             }

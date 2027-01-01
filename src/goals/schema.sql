@@ -1,6 +1,7 @@
 -- Everything Tyrant remembers about goals. Times are in ms. Text in [] or {} is JSON.
 -- What can be worked out from other columns has none of its own. Where one looks as if it could, the
--- comment says why not. A change here needs a new user_version and a step in `upgrade`.
+-- comment says why not. What cannot be true together is refused by a CHECK. A change here needs a new
+-- user_version and a step in `upgrade`.
 
 -- GOALS AND TASKS
 
@@ -13,7 +14,7 @@ CREATE TABLE goals(
  title TEXT NOT NULL,
  brief TEXT NOT NULL,
  cwd TEXT NOT NULL,
- state TEXT NOT NULL,                       -- suggested, active, paused, done
+ state TEXT NOT NULL CHECK(state IN ('suggested','active','paused','done')),
  created INTEGER NOT NULL,
  -- Who does it, and how.
  runners TEXT NOT NULL,                     -- [{agent, profile, model, machine}]
@@ -23,15 +24,14 @@ CREATE TABLE goals(
  review INTEGER NOT NULL,                   -- another agent reads the work first
  "check" TEXT NOT NULL DEFAULT '',          -- a command that has to pass before work counts
  commands TEXT NOT NULL DEFAULT '[]',       -- what Claude Code may run without asking
- trust INTEGER NOT NULL DEFAULT 0,          -- Claude Code follows the project's own settings
+ trust TEXT NOT NULL DEFAULT 'no' CHECK(trust IN ('no','asked','yes')),
+                                            -- Claude Code follows the project's own settings. An agent
+                                            -- that suggests a goal can only ask for that
  -- What it does without the human.
- decide TEXT NOT NULL DEFAULT 'ask',        -- or 'decide': agents choose instead of asking
- approve TEXT NOT NULL DEFAULT 'ask',       -- or 'auto': the tasks of a plan start by themselves
- follow TEXT NOT NULL DEFAULT 'ask',        -- or 'run': so do those that finished work proposes
- budget INTEGER NOT NULL DEFAULT 200,       -- as long as there are fewer tasks than this
+ mode TEXT NOT NULL DEFAULT 'ask' CHECK(mode IN ('ask','start','decide')), -- see `Mode`
+ budget INTEGER NOT NULL DEFAULT 200,       -- tasks start by themselves only below this
  -- An agent suggested it.
  author TEXT NOT NULL DEFAULT '',           -- who
- trust_asked INTEGER NOT NULL DEFAULT 0,    -- it asked for `trust`, which only the human gives
  theirs INTEGER NOT NULL DEFAULT 0,         -- it wrote the brief, which is quoted. Ends with an edit, unlike `author`
  -- Git.
  folder TEXT NOT NULL DEFAULT '',           -- `cwd` inside of its repository
@@ -43,7 +43,12 @@ CREATE TABLE goals(
  discard INTEGER NOT NULL DEFAULT 0,        -- it is done, and work that did not land may go
  -- For the page.
  each_task TEXT NOT NULL DEFAULT '',        -- the instruction for every `item`
- seen_assumptions INTEGER NOT NULL DEFAULT 0); -- when the human last read them
+ seen_assumptions INTEGER NOT NULL DEFAULT 0, -- when the human last read them
+ CHECK(kind='' OR kind='vision' AND vision=''), -- a vision is part of none
+ CHECK(trust!='asked' OR state='suggested'),
+ CHECK(NOT discard OR state='done'),
+ CHECK(NOT isolate OR base_commit!=''),
+ CHECK(merged='' OR tip!=''));
 
 -- When a goal is done, see `Watch`. None if the human says so.
 CREATE TABLE watches(
@@ -51,18 +56,19 @@ CREATE TABLE watches(
  aims TEXT NOT NULL DEFAULT '[]',           -- [{text, command, taste, live}]
  minutes INTEGER NOT NULL,                  -- test again after so many. 0 tests until it is done
  task TEXT NOT NULL,                        -- without aims: what an agent does each time
- state TEXT NOT NULL DEFAULT '',            -- doubt, fails, stuck, ask, merge, holds
+ state TEXT NOT NULL DEFAULT '' CHECK(state IN ('','doubt','fails','stuck','ask','merge','holds')),
+                                            -- '' is not tested yet, and doubt one failure, which may be chance
  results TEXT NOT NULL DEFAULT '[]',        -- [{aim, met, text}] of the last test
  text TEXT NOT NULL DEFAULT '',             -- why it is stuck
  at INTEGER NOT NULL DEFAULT 0,             -- the last test
  next INTEGER NOT NULL DEFAULT 0,           -- and when it is due again
- strikes INTEGER NOT NULL DEFAULT 0,        -- failures in a row. One alone may be chance
  rounds INTEGER NOT NULL DEFAULT 0,         -- tasks in a row that did not help
  tested TEXT NOT NULL DEFAULT '',           -- the `tip` that passed, so that a merge ends the goal
  -- The answers of older tasks are about aims that have changed since. These two still count.
  last INTEGER NOT NULL DEFAULT 0,           -- the last task it started
  judge INTEGER NOT NULL DEFAULT 0,          -- the last one that judged
- seen INTEGER NOT NULL DEFAULT 0);          -- goals of a vision reached when it last looked for more
+ seen INTEGER NOT NULL DEFAULT 0,           -- goals of a vision reached when it last looked for more
+ CHECK(iif(aims='[]',task!='' AND minutes>0,task='')));
 
 -- Goals an agent suggested for a vision and nobody wanted, so that none suggests them again.
 CREATE TABLE discarded(vision TEXT NOT NULL,title TEXT NOT NULL);
@@ -70,17 +76,18 @@ CREATE TABLE discarded(vision TEXT NOT NULL,title TEXT NOT NULL);
 CREATE TABLE tasks(
  goal TEXT NOT NULL,
  n INTEGER NOT NULL,
- kind TEXT NOT NULL,                        -- plan, work, review, judge, discover, improve
+ kind TEXT NOT NULL CHECK(kind IN ('plan','work','review','judge','discover','improve')),
  title TEXT NOT NULL,
  brief TEXT NOT NULL,
- state TEXT NOT NULL,                       -- see `STATES`
+ state TEXT NOT NULL,
+ phase TEXT NOT NULL DEFAULT '',            -- more about some states, see `LAND`
  created INTEGER NOT NULL,
  updated INTEGER NOT NULL,                  -- when `state` last changed
  "after" TEXT NOT NULL DEFAULT '[]',        -- the tasks it waits for
  target INTEGER NOT NULL DEFAULT 0,         -- the task that a review is about
  who INTEGER NOT NULL DEFAULT 0,            -- the saved agent that does it
  item TEXT NOT NULL DEFAULT '',             -- what it is about, of many
- origin TEXT NOT NULL DEFAULT '',           -- plan, work, each or watch. '' for the human
+ origin TEXT NOT NULL DEFAULT '' CHECK(origin IN ('','plan','work','each','watch')), -- '' for the human
  theirs INTEGER NOT NULL DEFAULT 0,         -- an agent wrote the brief, which is quoted. Any origin can have that
  -- The newest attempt. Earlier ones are in `outcomes`.
  runner TEXT NOT NULL DEFAULT '',           -- {agent, profile, model, machine}
@@ -94,7 +101,6 @@ CREATE TABLE tasks(
  -- What came of it.
  result TEXT NOT NULL DEFAULT '',
  feedback TEXT NOT NULL DEFAULT '',         -- what was wrong, for the next attempt
- unreviewed INTEGER NOT NULL DEFAULT 0,     -- it failed only because nobody could review it
  question TEXT NOT NULL DEFAULT '',
  options TEXT NOT NULL DEFAULT '[]',
  answer TEXT NOT NULL DEFAULT '',
@@ -102,13 +108,21 @@ CREATE TABLE tasks(
  told INTEGER NOT NULL DEFAULT 0,           -- it was told once to decide by itself
  -- Git.
  apart INTEGER NOT NULL DEFAULT 0,          -- the attempt had a worktree. `isolate` may have changed since
- land INTEGER NOT NULL DEFAULT 0,           -- how it lands, see `LAND`
  checked TEXT NOT NULL DEFAULT '',          -- the check it passed already, which then need not run again
  "commit" TEXT NOT NULL DEFAULT '',         -- the merge that landed it
  made TEXT NOT NULL DEFAULT '',             -- the newest commit that did not land, missed if it disappears
  kept INTEGER NOT NULL DEFAULT 0,           -- a worktree of it holds more than its branch
- gone INTEGER NOT NULL DEFAULT 0,           -- cancelled, and nothing is left to tidy
- PRIMARY KEY(goal,n));
+ PRIMARY KEY(goal,n),
+ -- Every state there is.
+ CHECK(state IN ('proposed','todo','running','asking','done') AND phase=''
+  OR state='checking' AND phase IN ('','land','accepted','unreviewed') -- '' is under review, and the others land:
+                                            -- as good work, as the human said, or without a review
+  OR state='failed' AND phase IN ('','unreviewed') -- only because nobody could review it
+  OR state='cancelled' AND phase IN ('','gone')), -- nothing is left to tidy
+ CHECK((kind='review')=(target>0)),
+ CHECK((origin='each')=(item!='')),
+ CHECK(state!='running' OR run!=''),
+ CHECK("commit"='' OR state='done'));
 CREATE INDEX tasks_goal ON tasks(goal,state,updated);
 CREATE INDEX tasks_state ON tasks(state,updated);
 CREATE INDEX tasks_session ON tasks(session,goal,n) WHERE session!='';
@@ -140,7 +154,7 @@ CREATE TABLE outcomes(
  agent TEXT NOT NULL,
  model TEXT NOT NULL,
  session TEXT NOT NULL DEFAULT '',
- result TEXT NOT NULL,                      -- passed, rejected, check, conflict, failed, limited, asked, cancelled
+ result TEXT NOT NULL CHECK(result IN ('passed','rejected','check','conflict','failed','limited','asked','cancelled')),
  why TEXT NOT NULL DEFAULT '',              -- what a failed one was told
  seconds INTEGER NOT NULL);
 CREATE INDEX outcomes_at ON outcomes(at);
@@ -192,12 +206,11 @@ CREATE TABLE drafts(
  saved INTEGER NOT NULL,
  goal TEXT NOT NULL,
  n INTEGER NOT NULL,
- state TEXT NOT NULL,                       -- asked, made, used, kept (as it was), none
+ state TEXT NOT NULL CHECK(state IN ('asked','made','over')),
  was TEXT NOT NULL,                         -- a draft is only good for the instructions it was made from
  how TEXT NOT NULL DEFAULT '',
- at INTEGER NOT NULL,
- failed INTEGER NOT NULL,                   -- so many
- tasks INTEGER NOT NULL);                   -- of these were the reason
+ at INTEGER NOT NULL,                       -- when `state` last changed
+ CHECK(state!='made' OR how!=''));
 
 -- ACCOUNTS AND OTHER MACHINES
 
@@ -211,7 +224,8 @@ CREATE TABLE accounts(
  hold INTEGER NOT NULL DEFAULT 0,           -- nothing starts before this
  reason TEXT NOT NULL DEFAULT '',
  absent INTEGER NOT NULL DEFAULT 0,         -- because the agent is not installed, and not for a limit
- PRIMARY KEY(machine,agent,profile));
+ PRIMARY KEY(machine,agent,profile),
+ CHECK(hold>0 OR reason='' AND NOT absent));
 
 CREATE TABLE machines(
  name TEXT PRIMARY KEY,
@@ -226,7 +240,7 @@ CREATE TABLE away(
  n INTEGER NOT NULL,
  machine TEXT NOT NULL,                     -- its task may be on another one by now,
  agent TEXT NOT NULL,                       -- or with another agent
- state TEXT NOT NULL,                       -- new, sent, going, stop, over, kept
+ state TEXT NOT NULL CHECK(state IN ('new','sent','going','stop','over','kept')),
  spec TEXT NOT NULL);                       -- what to run there, until it does
 
 -- Where a goal has a repository on another machine, to be removed with it.
@@ -256,4 +270,4 @@ CREATE TABLE managed(
  error TEXT NOT NULL,
  PRIMARY KEY(agent,native));
 
-PRAGMA user_version=2;
+PRAGMA user_version=3;

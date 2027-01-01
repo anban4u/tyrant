@@ -917,11 +917,11 @@ fn tidy(store: &Store, runs: &Path, s: &Sweep) -> Result<()> {
         all.any(|t| t.target == n)
     };
     let needed = |t: &Task| {
-        busy(&t.state) && (t.state == "running" || t.land > 0 || !s.discard || reads(t.n))
+        busy(&t.state) && (t.state == "running" || t.lands() || !s.discard || reads(t.n))
     };
     // A cancelled run may not have made its worktree yet.
     let here = |t: &&Task| t.runner.as_ref().is_none_or(|r| r.machine.is_empty());
-    let stopped = s.tasks.iter().filter(|t| t.state == "cancelled" && !t.gone);
+    let stopped = s.tasks.iter().filter(|t| t.untidy());
     let stopped = stopped.filter(here);
     let names: BTreeSet<&String> = places
         .iter()
@@ -2068,13 +2068,15 @@ mod tests {
         let gone = || {
             s.decide(2, "cancel").ok();
             let all = s.store.sweep(&s.id).unwrap().unwrap().tasks;
-            all.iter().map(|t| t.gone).collect::<Vec<_>>()
+            all.iter()
+                .map(|t| t.state == "cancelled" && !t.untidy())
+                .collect::<Vec<_>>()
         };
         assert_eq!(gone(), [true, false]);
         // It may leave something again after a retry.
         s.decide(1, "retry").unwrap();
         s.attempt("a.txt", json!({"status":"failed"}));
-        assert!(!s.store.sweep(&s.id).unwrap().unwrap().tasks[0].gone);
+        assert_eq!(s.store.sweep(&s.id).unwrap().unwrap().tasks[0].phase, "");
     }
     #[test]
     fn an_agent_that_cannot_start_costs_no_attempt() {

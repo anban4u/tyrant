@@ -2,8 +2,8 @@ use crate::{
     agents::{self, Jobs},
     connect, files,
     goals::{
-        self, Aim, Decided, Each, Edit, Goal, NewTask, RuleEdit, Runner, Saved, Seen, VISION, View,
-        Watch, Which, labels,
+        self, Aim, Decided, Each, Edit, Goal, Mode, NewTask, RuleEdit, Runner, Saved, Seen, VISION,
+        View, Watch, Which, labels,
     },
     library::{self, Library, Organization, Session},
     tree::Stat,
@@ -222,15 +222,6 @@ fn commands(v: &Value) -> Result<Vec<String>, String> {
         return Err(error.into());
     }
     Ok(list)
-}
-/// "ask", or the name of the other choice.
-fn choice(v: &Value, name: &str) -> Result<Option<bool>, String> {
-    match v.as_str() {
-        None if v.is_null() => Ok(None),
-        Some("ask") => Ok(Some(false)),
-        Some(s) if s == name => Ok(Some(true)),
-        _ => Err("Invalid goal settings".into()),
-    }
 }
 fn numbers(v: &Value) -> Result<Vec<i64>, String> {
     serde_json::from_value(v.clone()).map_err(|_| "Invalid task numbers".into())
@@ -788,9 +779,13 @@ impl App {
                 .map(|v| text(v, 0, 2000, "Use a check of up to 2,000 characters"))
                 .transpose()?,
             commands: some("commands").map(commands).transpose()?,
-            decide: choice(&b["decide"], "decide")?,
-            follow: choice(&b["follow"], "run")?,
-            approve: choice(&b["approve"], "auto")?,
+            mode: some("mode")
+                .map(|v| {
+                    v.as_str()
+                        .and_then(Mode::of)
+                        .ok_or("Use the mode ask, start or decide")
+                })
+                .transpose()?,
             trust: flag(&b["trust"])?,
             vision: some("vision")
                 .map(|v| text(v, 0, 20, "Unknown vision"))
@@ -839,9 +834,7 @@ impl App {
                     runners: e.runners.ok_or("Choose at least one agent")?,
                     check: e.check.unwrap_or_default(),
                     commands: e.commands.unwrap_or_default(),
-                    decide: e.decide.unwrap_or(false),
-                    follow: e.follow.unwrap_or(false),
-                    approve: e.approve.unwrap_or(false),
+                    mode: e.mode.unwrap_or_default(),
                     budget: e.budget.unwrap_or(200),
                     suggested: flag(&b["suggested"])?.unwrap_or(false),
                     trust: e.trust.unwrap_or(false),

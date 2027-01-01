@@ -518,7 +518,7 @@ def matters(width):
     """Groups of the same question and failure, finished goals and assumptions, for the browser check."""
     ask=create(f'Pick a region {width}',*['[fake:ask]']*12,maxAgents=16)
     failed=create(f'Reach the server {width}',*['[fake:error:Cannot connect to port {n}]']*6)
-    alone=create(f'Translate the docs {width}','[fake:ask]','[fake:ask:Which tone should the text have?]',decide='decide',follow='run',approve='auto')
+    alone=create(f'Translate the docs {width}','[fake:ask]','[fake:ask:Which tone should the text have?]',mode='decide')
     settle(ask,*['asking']*12)
     settle(failed,*['failed']*6)
     settle(alone,'done','done')
@@ -1380,7 +1380,7 @@ def better(root,data):
         [card]=proposals()
         assert card['was']==how and card['how'].startswith('Look at the source, and say where.')
         out=tyrant('inbox')
-        assert 'Saved agent  Check claims' in out and '3 of its last 3 tasks failed the first time. It guessed' in out
+        assert 'Saved agent  Check claims' in out and 'Its tasks keep failing the first time. It guessed' in out
         assert api('agents')['agents'][0]['how']==how
         goal(action='use-draft',draft=card['draft'])
         goal(400,action='use-draft',draft=card['draft'])
@@ -1457,7 +1457,7 @@ def kept(root,data):
         seen(h,'doubt')
         look(h)
         settle(h,'done')
-        until(lambda:watch(h)['state']=='fails' and watch(h)['next']>0)
+        until(lambda:watch(h)['state']=='doubt' and watch(h)['next']>0)
         until(lambda:edit(data,'UPDATE watches SET next=0 WHERE goal=?',[(h,)]) or watch(h)['state']=='stuck')
         assert states(h)==['done'] and inbox(h)[0]['kind']=='watch' and inbox(h)[0]['rounds']==1
         assert 'Not met after 1 try. echo bad; exit 1: Exit 1. bad' in tyrant('inbox') and f'aims {h} --now' in tyrant('inbox')
@@ -1714,7 +1714,7 @@ def card(id_,kind):
 def attention(root,data):
     """The same matter reaches the human once, and some goals settle small things by themselves."""
     with served(root,'--max-agents','64'):
-        for bad in (dict(decide='yes'),dict(follow='auto'),dict(approve=True),dict(budget=0),dict(budget=10001)):
+        for bad in (dict(mode='yes'),dict(mode=True),dict(budget=0),dict(budget=10001)):
             goal(400,action='create',title='x',cwd='.',runners=[CODEX],**bad)
         # Sixty tasks ask the same. One answer is enough, now and for later tasks.
         g=create('Region',*['[fake:ask]']*60,maxAgents=64)
@@ -1731,7 +1731,7 @@ def attention(root,data):
         v=api('goal',id=g)
         assert v['tasks'][60]['result']=='Region: eu' and any((e['task'],e['kind'],e['text'])==(61,'task.answered','Same answer as before: eu') for e in v['events'])
         # A goal that decides by itself finishes, and says what it assumed.
-        g=create('Alone','[fake:ask]',decide='decide')
+        g=create('Alone','[fake:ask]',mode='decide')
         settle(g,'done')
         v=api('goal',id=g)
         assert v['goal']['assumptions']==1 and [a['text'] for a in v['assumed']]==['Assumption: Alone 1 is about the region eu']
@@ -1743,7 +1743,7 @@ def attention(root,data):
         spec=json.loads((data/'runs'/(g+'-2-1')/'spec.json').read_text())
         assert '\n- Decision: Always use us\n' in spec['prompt'] and 'Task 1: Assumption: Alone 1' in spec['prompt'] and 'The human is not available. If something' in spec['prompt']
         # Work that keeps growing stops at the limit, and goes on when the human raises it.
-        g=create('Grow','[fake:grow]',follow='run',budget=15)
+        g=create('Grow','[fake:grow]',mode='start',budget=15)
         until(lambda:states(g).count('done')==15)
         time.sleep(1.2)
         now=states(g)
@@ -1754,7 +1754,7 @@ def attention(root,data):
         until(lambda:states(g).count('done')==20)
         assert goal(action='cancel',id=g,ns=[t['n'] for t in tasks(g) if t['state']=='proposed'])['done']==21
         # A plan that starts at once.
-        g=create('Plan',plan=True,brief='[fake:plan]',approve='auto')
+        g=create('Plan',plan=True,brief='[fake:plan]',mode='start')
         settle(g,*['done']*4)
         assert not any(e['kind']=='plan.approved' for e in api('goal',id=g)['events'])
         # Finished goals share a card.
@@ -1928,7 +1928,7 @@ def cli(root,data):
         i=card(g,'goal')
         assert (i['title'],i['goalTitle'],i['text'],i['count'],i['write'],i['plan'],i['by'])==('An agent suggests a goal','Port the tests','All of them',2,True,False,'Claude Code session '+A)
         v=api('goal',id=g)['goal']
-        assert (v['state'],v['decide'],v['follow'],v['approve'],v['maxAgents'])==('suggested','ask','ask','ask',4)
+        assert (v['state'],v['mode'],v['maxAgents'])==('suggested','ask',4)
         assert tyrant('wait',g,code=2,CLAUDECODE='1').startswith('The human has not started this goal yet.')
         assert 'Suggested goal' in tyrant('inbox') and 'suggested' in tyrant('list')
         # Everything it would run, with what a terminal would hide.
@@ -2150,7 +2150,7 @@ def each(root,data):
             goal(400,action='create',title='x',cwd='.',runners=[CODEX],each=dict(dict(task='Do {item}'),**bad))
         # Three are tried, and nothing else starts until the human has seen them, in any mode.
         names=[f'page {i}' for i in range(1,301)]
-        g=every('Pages','Look at {item}',names+['page 7',' '],decide='decide',follow='run',approve='auto')
+        g=every('Pages','Look at {item}',names+['page 7',' '],mode='decide')
         assert api('goal',id=g)['goal']['budget']==300 and not inbox(g)
         until(lambda:inbox(g))
         i=card(g,'tried')
@@ -2365,7 +2365,7 @@ def demo(port):
             g=add('Translate the help pages','All 40 help pages in German, with the same structure.',[
                 job('Translate the glossary first','Translated 64 terms. The other pages use them.',notes=['Assumption: product names stay in English, because the logo and the menus do too.']),
                 job('Translate the setup pages','Translated 12 pages.',notes=['Assumption: readers are addressed formally ("Sie"), as on the current German home page.']),
-                job('Translate the billing pages','Translated 9 pages.',notes=['Assumption: amounts keep the English number format until the shop itself changes.'])],decide='decide',follow='run',approve='auto')
+                job('Translate the billing pages','Translated 9 pages.',notes=['Assumption: amounts keep the English number format until the shop itself changes.'])],mode='decide')
             reach(g,lambda s:set(s)=={'done'})
             # A task that gave up.
             add('Cut the nightly build time in half','The nightly build takes 48 minutes. Find where the time goes and bring it under 24.',[

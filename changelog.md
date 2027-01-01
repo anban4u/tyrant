@@ -4,6 +4,11 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 12:09 Only states that exist can be stored, and the database refuses the rest
+  (`src/goals/schema.sql`, version 3). `decide`, `follow` and `approve` are one `mode`:
+  `ask`, `start` or `decide`, also in the API and the JSON of goals. A goal with another
+  mix asks from now on. Flags that only meant something in one state of a task are its
+  `phase`. The card of a saved agent no longer counts the failures; the task does.
 - 11:56 One file describes the whole database (`src/goals/schema.sql`), and what follows from
   other columns is no longer stored: 1 table, 1 trigger and 13 columns less. The first
   start moves a database of version 1 to version 2. An older Tyrant refuses it after that.

@@ -86,8 +86,8 @@ pub(super) fn consider(tx: &Transaction, id: &str, t: &Task) -> Result<()> {
     };
     let n = insert(tx, id, "improve", "todo", 0, &new)?;
     tx.execute(
-        "INSERT INTO drafts(saved,goal,n,state,was,at,failed,tasks) VALUES(?,?,?,'asked',?,?,?,?)",
-        params![t.who, id, n, s.how, now(), all.len() as i64, of as i64],
+        "INSERT INTO drafts(saved,goal,n,state,was,at) VALUES(?,?,?,'asked',?,?)",
+        params![t.who, id, n, s.how, now()],
     )?;
     event(tx, id, n, "task.added", &new.title)
 }
@@ -107,7 +107,7 @@ pub(super) fn finished(tx: &Transaction, id: &str, t: &Task, r: &Report) -> Resu
     let (state, how) = if good.is_some() {
         ("made", how)
     } else {
-        ("none", "")
+        ("over", "")
     };
     tx.execute(sql, params![state, how, now(), id, t.n])?;
     let sql = "UPDATE tasks SET result=? WHERE goal=? AND n=?";
@@ -138,13 +138,13 @@ pub(super) fn ended(tx: &Transaction, saved: i64, how: &str) -> Result<()> {
           AND o.result NOT IN ('limited','asked','cancelled') WHERE s.id=? GROUP BY s.id"
     );
     tx.execute(&sql, [saved])?;
-    let sql = "UPDATE drafts SET state='used',at=? WHERE saved=? AND state='made' AND was!=?";
+    let sql = "UPDATE drafts SET state='over',at=? WHERE saved=? AND state='made' AND was!=?";
     tx.execute(sql, params![now(), saved, how])?;
     Ok(())
 }
 /// The proposals that wait for the human.
 pub(super) fn cards(c: &Connection) -> Result<Vec<(i64, Value)>> {
-    let sql = "SELECT d.id,s.id agent,s.name,d.was,d.how,t.result,d.at,d.failed,d.tasks FROM drafts d
+    let sql = "SELECT d.id,s.id agent,s.name,d.was,d.how,t.result,d.at FROM drafts d
         JOIN saved s ON s.id=d.saved JOIN tasks t ON t.goal=d.goal AND t.n=d.n WHERE d.state='made' AND NOT s.gone AND s.how=d.was ORDER BY d.at,d.id";
     collect(c, sql, [], |r| {
         let (id, at): (i64, i64) = (r.get(0)?, r.get(6)?);
@@ -152,8 +152,7 @@ pub(super) fn cards(c: &Connection) -> Result<Vec<(i64, Value)>> {
             at,
             json!({"kind":"better","key":id,"draft":id,"agentId":r.get::<_, i64>(1)?,
                 "title":r.get::<_, String>(2)?,"was":r.get::<_, String>(3)?,"how":r.get::<_, String>(4)?,
-                "text":clip(&r.get::<_, String>(5)?, 1000),"at":at,"failed":r.get::<_, i64>(7)?,
-                "of":r.get::<_, i64>(8)?,"task":0,"count":1,"options":[]}),
+                "text":clip(&r.get::<_, String>(5)?, 1000),"at":at,"task":0,"count":1,"options":[]}),
         ))
     })
 }
@@ -170,7 +169,7 @@ impl Store {
             if used {
                 return saved::rework(tx, saved, &how);
             }
-            let sql = "UPDATE drafts SET state='kept',at=? WHERE id=?";
+            let sql = "UPDATE drafts SET state='over',at=? WHERE id=?";
             tx.execute(sql, params![now(), draft])?;
             Ok(())
         })
@@ -223,6 +222,8 @@ mod tests {
             ok: true,
             ..Default::default()
         };
+        // What counts is when it was, in ms, and no agent is as fast as this.
+        std::thread::sleep(Duration::from_millis(2));
         s.finalize(id, start.n, &end).unwrap();
         t
     }

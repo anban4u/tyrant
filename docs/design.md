@@ -123,7 +123,8 @@ operator manages; sessions are detail underneath it.
 - **Durable state, disposable processes.** Goals, tasks, notes and an event
   log live in SQLite at `~/.tyrant/tyrant.db`. One file has every table and says
   what each column is for (`src/goals/schema.sql`). What follows from other columns
-  is not stored. Each attempt runs in its own
+  is not stored, and the database refuses what cannot be true together. More about a
+  state is its `phase`: a task that is `checking` is under review or lands. Each attempt runs in its own
   directory under `~/.tyrant/runs/` through `tyrant worker --run DIR`, which
   writes the agent's output and exit code there and outlives the server. After
   a restart the dispatcher adopts runs that are still going and finalizes those

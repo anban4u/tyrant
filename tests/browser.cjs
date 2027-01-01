@@ -532,22 +532,16 @@ const width = Number(process.argv[3]);
       // The three ways to work while the human is away.
       await click('#goalHead [data-do=settings]');
       assert.equal(await page.inputValue('#goalMode'), 'decide');
-      assert.equal(await page.locator('#goalMode option:not([hidden])').count(), 3);
-      await page.selectOption('#goalMode', 'run');
+      assert.equal(await page.locator('#goalMode option').count(), 3);
+      await page.selectOption('#goalMode', 'start');
       await page.fill('#goalBudget', '40');
       await page.locator('#awayField').scrollIntoViewIfNeeded();
       await targets('#goalDialog');
       await shot('away');
       await click('#saveGoal');
       await page.waitForSelector('#goalHead :text("starts work by itself · at most 40 tasks")');
-      await page.evaluate((id) => window.eval('goalAction')('update', { id, approve: 'ask' }), ids.alone);
-      await page.waitForSelector('#goalHead :text("own rules while you are away")');
-      await click('#goalHead [data-do=settings]');
-      assert.equal(await page.inputValue('#goalMode'), 'custom');
-      await click('#saveGoal');
-      await page.waitForSelector('#goalDialog', { state: 'hidden' });
       const { goal } = await api('goal', { id: ids.alone });
-      assert.deepEqual([goal.decide, goal.follow, goal.approve, goal.budget], ['ask', 'run', 'ask', 40]);
+      assert.deepEqual([goal.mode, goal.budget], ['start', 40]);
       await click('#newGoal');
       assert.equal(await page.inputValue('#goalMode'), 'ask');
       assert.ok(!(await page.locator('#budgetField').isVisible()));
@@ -786,7 +780,7 @@ const width = Number(process.argv[3]);
       const claims = of('Check claims'),
         cause = of('Find the cause');
       await claims.waitFor();
-      assert.match(await claims.innerText(), /3 of its last 3 tasks failed the first time\. It guessed/);
+      assert.match(await claims.innerText(), /Its tasks keep failing the first time\. It guessed/);
       assert.equal(await claims.locator('del').innerText(), 'Look at the source.');
       assert.equal(await claims.locator('ins').innerText(), 'Look at the source, and say where.');
       assert.match(await claims.locator('.rewrite').innerText(), /\nNever guess\.$/);
@@ -1583,7 +1577,7 @@ const width = Number(process.argv[3]);
     );
     await more();
     await page.fill('#modelRows input >> nth=0', '');
-    await page.selectOption('#goalMode', 'run');
+    await page.selectOption('#goalMode', 'start');
     await page.fill('#goalBudget', '90');
     await click('#saveGoal');
     await page.waitForSelector('#goalError:text("not a Git repository")');
@@ -1612,7 +1606,7 @@ const width = Number(process.argv[3]);
     // What the last goal used is still set, except what belongs to that goal alone.
     assert.deepEqual(
       [await page.inputValue('#goalMode'), await page.inputValue('#goalBudget'), await page.inputValue('#goalCheck')],
-      ['run', '90', ''],
+      ['start', '90', ''],
     );
     assert.equal(await page.innerText('#moreLine'), '5 agents at once · no allowed commands · default models');
     await until(() => page.$$eval('#folders option', (all) => all.some((o) => o.value.endsWith('/workspace/lately'))));
@@ -1677,7 +1671,7 @@ const width = Number(process.argv[3]);
         ...(await Promise.all(['#goalName', '#goalTasks', '#goalCheck', '#goalCommands', '#goalMode', '#goalBudget', '#goalAgents'].map((id) => page.inputValue(id)))),
         ...(await Promise.all(['#goalWrite', '#goalIsolate', '#goalReview', '#startTasks'].map((id) => page.isChecked(id)))),
       ],
-      ['Handle rate limits ' + width, 'Describe the limits\nWait and try again\nTest the retries', 'test -f app/client.py', 'cargo test\nnpm run lint', 'run', '90', '5', true, true, false, true],
+      ['Handle rate limits ' + width, 'Describe the limits\nWait and try again\nTest the retries', 'test -f app/client.py', 'cargo test\nnpm run lint', 'start', '90', '5', true, true, false, true],
     );
     assert.match(await page.inputValue('#goalFolder'), /\/workspace\/client$/);
     await shot('duplicate');

@@ -61,7 +61,6 @@ pub enum Found {
     Error(String),
 }
 /// One failure may be chance, and a second look costs nothing.
-const STRIKES: i64 = 2;
 const AGAIN: i64 = 60_000;
 /// How often work may start without the definition being met in between, before the human is asked.
 /// Agents that may not edit can only say why a command fails, and do so once.
@@ -261,7 +260,7 @@ pub(super) fn merged(tx: &Transaction, id: &str) -> Result<()> {
 /// the human said about it.
 pub(super) fn again(tx: &Transaction, id: &str, next: i64, fresh: bool) -> Result<bool> {
     // One failure is enough to go on after the human looked at it.
-    let sql = "UPDATE watches SET next=?2,strikes=iif(state='stuck',1,0),rounds=0,state='',
+    let sql = "UPDATE watches SET next=?2,rounds=0,state=iif(state='stuck' AND minutes>0,'doubt',''),
         results=iif(?3,(SELECT json_group_array(json(r.value)) FROM json_each(results) r
          WHERE NOT aims->('$['||(r.value->>'aim')||']')->>'taste'),results) WHERE goal=?1 AND (aims!='[]' OR NOT ?3)";
     Ok(tx.execute(sql, params![id, next, fresh])? > 0)
@@ -400,21 +399,19 @@ fn gap(g: &Goal, w: &Watch, missed: &[&Seen], round: i64) -> String {
 pub(super) fn settle(tx: &Transaction, id: &str, found: &Found) -> Result<()> {
     let g = goal(tx, id)?;
     let Some(w) = &g.watch else { return Ok(()) };
-    let sql = "SELECT w.state,strikes,rounds,last,g.tip,isolate AND tip!='' AND tip!=merged,seen
+    let sql = "SELECT w.state,rounds,last,g.tip,isolate AND tip!='' AND tip!=merged,seen
         FROM watches w JOIN goals g ON g.id=w.goal WHERE goal=?";
-    type Known = (String, i64, i64, i64, String, bool, i64);
-    let (was, strikes, rounds, last, tip, unmerged, seen): Known =
-        tx.query_row(sql, [id], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-            ))
-        })?;
+    type Known = (String, i64, i64, String, bool, i64);
+    let (was, rounds, last, tip, unmerged, seen): Known = tx.query_row(sql, [id], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    })?;
     let vision = g.kind == VISION;
     let at = now();
     let later = if w.minutes > 0 {
@@ -422,12 +419,12 @@ pub(super) fn settle(tx: &Transaction, id: &str, found: &Found) -> Result<()> {
     } else {
         NEVER
     };
-    let note = |state: &str, next: i64, strikes: i64, rounds: i64, text: &str| {
-        let sql = "UPDATE watches SET state=?,next=?,strikes=?,rounds=?,text=?,at=? WHERE goal=?";
-        tx.execute(sql, params![state, next, strikes, rounds, text, at, id])
+    let note = |state: &str, next: i64, rounds: i64, text: &str| {
+        let sql = "UPDATE watches SET state=?,next=?,rounds=?,text=?,at=? WHERE goal=?";
+        tx.execute(sql, params![state, next, rounds, text, at, id])
     };
     let stuck = |text: &str| -> Result<()> {
-        note("stuck", later, 0, rounds, text)?;
+        note("stuck", later, rounds, text)?;
         match was.as_str() {
             "stuck" => Ok(()),
             _ => event(tx, id, 0, "watch.stuck", clip(text, 300).as_str()),
@@ -473,7 +470,7 @@ pub(super) fn settle(tx: &Transaction, id: &str, found: &Found) -> Result<()> {
             } else {
                 MERGED
             };
-            note("merge", at + wait * 60_000, 0, rounds, "")?;
+            note("merge", at + wait * 60_000, rounds, "")?;
             return Ok(());
         }
         Found::Error(e) => return stuck(&format!("Tyrant could not test it. {e}")),
@@ -481,7 +478,7 @@ pub(super) fn settle(tx: &Transaction, id: &str, found: &Found) -> Result<()> {
             if full {
                 return stuck(&limit);
             }
-            note("", later, 0, 0, "")?;
+            note("", later, 0, "")?;
             let title = line(w.task.lines().next().unwrap_or(""));
             let text = format!(
                 "{}\n\nAn agent gets this task every {}. If an earlier result is above, say what changed since. If nothing needs to be done, say so in one sentence.",
@@ -510,21 +507,21 @@ pub(super) fn settle(tx: &Transaction, id: &str, found: &Found) -> Result<()> {
             if full {
                 return stuck(&limit);
             }
-            note(&was, 0, strikes, rounds, "")?;
+            note(&was, 0, rounds, "")?;
             let n = add("judge", "Is it done?", question(tx, id, &g, w)?)?;
             tx.execute("UPDATE watches SET judge=? WHERE goal=?", params![n, id])?;
             return Ok(());
         }
         if (0..w.aims.len()).any(|i| taste(i) && !all.iter().any(|s| s.aim == i && s.met)) {
-            note("ask", NEVER, 0, rounds, "")?;
+            note("ask", NEVER, rounds, "")?;
             return event(tx, id, 0, "watch.asked", "All that can be verified is true");
         }
         if unmerged {
-            note("merge", at + MERGED * 60_000, 0, 0, "")?;
+            note("merge", at + MERGED * 60_000, 0, "")?;
             let sql = "UPDATE watches SET tested=? WHERE goal=?";
             tx.execute(sql, params![tip, id])?;
         } else {
-            note("holds", later, 0, 0, "")?;
+            note("holds", later, 0, "")?;
         }
         if matches!(was.as_str(), "holds" | "merge") {
             return Ok(());
@@ -554,11 +551,10 @@ pub(super) fn settle(tx: &Transaction, id: &str, found: &Found) -> Result<()> {
     let most = if g.write || !commands { ROUNDS } else { 1 };
     if was == "stuck" && !human {
         // Work starts again once it passed, or the human says so.
-        note("stuck", later, 0, rounds, &text)?;
-    } else if commands && w.minutes > 0 && strikes + 1 < STRIKES {
+        note("stuck", later, rounds, &text)?;
+    } else if commands && w.minutes > 0 && was != "doubt" {
         let next = at + AGAIN.min(w.minutes * 60_000);
-        let state = if was == "fails" { "fails" } else { "doubt" };
-        note(state, next, strikes + 1, rounds, &text)?;
+        note("doubt", next, rounds, &text)?;
     } else if full {
         stuck(&limit)?
     } else if vision {
@@ -568,7 +564,7 @@ pub(super) fn settle(tx: &Transaction, id: &str, found: &Found) -> Result<()> {
                 "None of its goals was reached since the last look. {text}"
             ));
         }
-        note("fails", 0, 0, rounds + 1, &text)?;
+        note("fails", 0, rounds + 1, &text)?;
         tx.execute("UPDATE watches SET seen=? WHERE goal=?", params![met, id])?;
         let lead = gap(&g, w, &missed, 1);
         let lead = lead.rsplit_once("\n\n").map_or("", |(lead, _)| lead);
@@ -579,7 +575,7 @@ pub(super) fn settle(tx: &Transaction, id: &str, found: &Found) -> Result<()> {
         stuck(&text)?
     } else {
         // The next test comes as soon as the work is over.
-        note("fails", 0, 0, rounds + 1, &text)?;
+        note("fails", 0, rounds + 1, &text)?;
         event(tx, id, 0, "watch.fails", "Not every aim is met")?;
         let first = missed
             .first()

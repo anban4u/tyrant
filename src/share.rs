@@ -558,6 +558,9 @@ mod tests {
         db.execute("INSERT INTO accounts(agent,profile) VALUES('x','x')", [])
             .unwrap();
         let mut marked = 0;
+        // The canaries are no states that exist.
+        db.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
         for table in &tables {
             let columns: Vec<String> = db
                 .prepare("SELECT name FROM pragma_table_info(?) WHERE type='TEXT'")

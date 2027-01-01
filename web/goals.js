@@ -663,7 +663,7 @@ const cards = {
     main: '“' + i.title + '” could work better',
     list:
       '<p class="soft">' +
-      esc(i.failed + ' of its last ' + i.of + ' tasks failed the first time. ' + i.text) +
+      esc('Its tasks keep failing the first time. ' + i.text) +
       '</p><p class="rewrite">' +
       rewrite(i.was, i.how) +
       '</p>',
@@ -1688,10 +1688,8 @@ function renderHead() {
     g.isolate ? 'each task in its own copy' : '',
     g.review ? (g.kind === 'vision' ? 'every task of its goals reviewed' : 'every task reviewed') : '',
     g.trust ? 'uses the project’s own Claude settings' : '',
-    { ask: '', run: 'starts work by itself', decide: 'decides by itself', custom: 'own rules while you are away' }[
-      modeOf(g)
-    ],
-    modeOf(g) === 'ask' ? '' : 'at most ' + plural(g.budget, 'task') + (g.watch?.minutes ? ' a day' : ''),
+    { ask: '', start: 'starts work by itself', decide: 'decides by itself' }[g.mode],
+    g.mode === 'ask' ? '' : 'at most ' + plural(g.budget, 'task') + (g.watch?.minutes ? ' a day' : ''),
     g.by ? 'suggested by ' + g.by : '',
   ];
   paint(
@@ -1868,7 +1866,7 @@ function renderSide() {
     '</small></li>';
   $('notesTab').textContent = 'Shared notes · ' + notes.length;
   $('assumptionsTab').textContent = 'Assumptions · ' + assumed.length;
-  $('assumptionsTab').hidden = !assumed.length && board.goal.decide !== 'decide' && side !== 'assumptions';
+  $('assumptionsTab').hidden = !assumed.length && board.goal.mode !== 'decide' && side !== 'assumptions';
   for (const name of sides) {
     const id = name + 'Tab',
       on = name === side;
@@ -2234,27 +2232,19 @@ const lines = (id) =>
 $('moreOptions').oninput = showMore;
 // The browser cannot point at a field that is folded.
 $('goalForm').addEventListener('invalid', () => ($('moreOptions').open = true), true);
-/* While you are away: what each choice sets. */
-const modes = {
-  ask: { decide: 'ask', follow: 'ask', approve: 'ask' },
-  run: { decide: 'ask', follow: 'run', approve: 'auto' },
-  decide: { decide: 'decide', follow: 'run', approve: 'auto' },
-};
-const modeOf = (g) =>
-  Object.keys(modes).find((m) => Object.entries(modes[m]).every(([key, v]) => g[key] === v)) || 'custom';
+/* While you are away: what each choice means. */
 const modeHelp = {
   ask: '',
-  run: 'Plans and follow-up tasks start without your approval. Merging stays with you.',
+  start: 'Plans and follow-up tasks start without your approval. Merging stays with you.',
   decide:
     'Where something is unclear, agents choose what is easiest to undo and list it for you. Merging stays with you.',
-  custom: 'This goal has settings that this list does not name. They stay as they are.',
 };
 function showMode() {
   const m = $('goalMode').value;
   $('modeHelp').textContent = modeHelp[m];
   $('modeHelp').hidden = $('budgetField').hidden = m === 'ask';
   $('planText').textContent =
-    'A plan: an agent proposes the tasks' + (modes[m]?.approve === 'auto' ? ' and they start at once' : ' and I approve them');
+    'A plan: an agent proposes the tasks' + (m === 'ask' ? ' and I approve them' : ' and they start at once');
 }
 $('goalMode').onchange = showMode;
 /* Done when: the aims. */
@@ -2569,8 +2559,7 @@ function openGoalDialog(goal = null, from = null) {
   $('goalFolder').required = !goal;
   $('goalRoot').textContent = 'Workspace root · ' + settings.root;
   $('goalAgents').value = base.maxAgents || last.agents || 4;
-  $('goalMode').value = base.decide ? modeOf(base) : modes[last.mode] ? last.mode : 'ask';
-  $('customMode').hidden = $('goalMode').value !== 'custom';
+  $('goalMode').value = base.mode || (last.mode in modeHelp ? last.mode : 'ask');
   $('goalBudget').value = base.budget || last.limit || 200;
   showMode();
   $('goalWrite').checked = !!base.write;
@@ -2661,8 +2650,7 @@ $('goalForm').onsubmit = (e) => {
       check: $('goalCheck').value.trim(),
       commands: lines('goalCommands'),
       trust: $('goalTrust').checked,
-      // Rules without a name are kept, also in a copy.
-      ...(modes[$('goalMode').value] || (({ decide, follow, approve }) => ({ decide, follow, approve }))(edited || copied)),
+      mode: $('goalMode').value,
       budget: Number($('goalBudget').value),
       watch: readDone(),
       ...(formKind !== 'vision' && {
@@ -2704,7 +2692,6 @@ $('goalForm').onsubmit = (e) => {
       runners,
       agents: data.maxAgents,
       limit: data.budget,
-      // A mode without a name belongs to one goal.
       mode: $('goalMode').value,
     });
     for (const field of drafted) $(field).value = '';
