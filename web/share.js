@@ -100,23 +100,27 @@ const listMarkup = ({ goals }) =>
       goals
         .map(
           (g) =>
-            '<a class="goalRow panel" data-key="' +
+            '<a class="goalRow" data-key="' +
             esc(g.id) +
             '" href="/g/' +
             esc(g.id) +
-            '"><span class="goalTop"><strong>' +
+            '"><strong>' +
             esc(g.title) +
             '</strong>' +
-            pill(stateOf(g)) +
-            '</span>' +
             bar(g) +
-            '<span class="stats">' +
-            progress(g) +
-            '</span></a>',
+            '<span class="count">' +
+            g.counts.done +
+            ' of ' +
+            live(g) +
+            ' done' +
+            (g.counts.running ? ' · ' + g.counts.running + ' running' : '') +
+            '</span>' +
+            pill(stateOf(g)) +
+            '</a>',
         )
         .join('') +
       '</div>'
-    : '<p class="panel nothing">Nothing is shared with you right now.</p>');
+    : '<p class="nothing">Nothing is shared with you right now.</p>');
 
 const groups = [
   ['Running', ['running', 'checking']],
@@ -148,15 +152,17 @@ function taskMarkup(t) {
     t.n +
     '" aria-expanded="' +
     open +
-    '"><span class="num">#' +
-    t.n +
-    '</span><span class="taskText"><strong>' +
+    '"><span class="dot ' +
+    states[t.state][0] +
+    '" role="img" aria-label="' +
+    states[t.state][1] +
+    '"></span><span class="taskText"><strong>' +
     esc(t.title) +
-    '</strong>' +
-    (t.finished ? '<span class="line">Finished ' + ago(t.finished) + '</span>' : '') +
-    '</span><span class="taskChips">' +
-    pill(states[t.state]) +
-    '</span></button>' +
+    '</strong></span><span class="taskMeta">' +
+    (t.finished ? '<span>' + ago(t.finished) + '</span>' : '') +
+    '<span class="num">#' +
+    t.n +
+    '</span></span></button>' +
     (open
       ? '<div class="taskBody">' +
         (known
@@ -172,24 +178,24 @@ function goalMarkup({ goal: g, tasks, notes, changes }) {
   const count = (of) => of.reduce((n, s) => n + g.counts[s], 0),
     total = live(g) + g.counts.cancelled;
   return (
-    '<div id="goalHead" class="panel"><nav class="crumb" aria-label="Breadcrumb"><a href="/" data-key="crumb">Goals</a> <i aria-hidden="true">›</i></nav><div class="goalTitle"><h1>' +
+    '<div id="goalHead"><div class="goalTop"><nav class="crumb" aria-label="Breadcrumb"><a href="/" data-key="crumb">Goals</a></nav><div class="goalTitle"><h1>' +
     esc(g.title) +
     '</h1><div class="goalActs">' +
-    pill(stateOf(g)) +
     (changes ? '<button id="showDiff" data-key="diff">Show code changes</button>' : '') +
     '</div></div>' +
     bar(g) +
     '<div class="stats">' +
     progress(g) +
-    '</div>' +
+    pill(stateOf(g)) +
+    '</div></div>' +
     (g.brief ? '<div class="text">' + rich(g.brief) + '</div>' : '') +
-    '</div><div class="columns"><div id="tasks"><div id="taskGroups">' +
+    '</div><div id="tasks"><div id="taskGroups">' +
     groups
       .map(([name, of]) => [name, of, tasks.filter((t) => of.includes(t.state))])
       .filter(([, , own]) => own.length)
       .map(
         ([name, of, own]) =>
-          '<section class="taskGroup panel"><div class="groupHead"><h2>' +
+          '<section class="taskGroup"><div class="groupHead"><h2>' +
           name +
           '</h2><span>' +
           count(of) +
@@ -198,14 +204,14 @@ function goalMarkup({ goal: g, tasks, notes, changes }) {
           '</ul></section>',
       )
       .join('') +
-    (tasks.length ? '' : '<p class="panel nothing">There are no tasks yet.</p>') +
+    (tasks.length ? '' : '<p class="nothing">There are no tasks yet.</p>') +
     '</div>' +
     (tasks.length < total
       ? '<small>Showing ' + tasks.length + ' of ' + plural(total, 'task') + '.</small>'
       : '') +
     '</div>' +
     (notes
-      ? '<aside id="goalSide" class="panel" aria-labelledby="notesTitle"><h2 id="notesTitle">Shared notes</h2><ul id="sideList">' +
+      ? '<aside id="goalSide" aria-labelledby="notesTitle"><h2 id="notesTitle">Shared notes</h2><ul id="sideList">' +
         notes
           .map(
             (n) =>
@@ -220,8 +226,7 @@ function goalMarkup({ goal: g, tasks, notes, changes }) {
         '</ul>' +
         (notes.length ? '' : '<small>Nothing yet.</small>') +
         '</aside>'
-      : '') +
-    '</div>'
+      : '')
   );
 }
 function render() {
@@ -247,7 +252,7 @@ function lost(e) {
   $('diffDialog').close();
   connected();
   paint(
-    '<div class="panel nothing"><p>' +
+    '<div class="nothing"><p>' +
       (e.status === 404
         ? 'This goal is no longer shared with you.</p><p><a href="/">All goals shared with you</a>'
         : 'Open this through your Tailscale network. Tyrant could not see who you are.') +

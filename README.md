@@ -67,7 +67,7 @@ on them and starts work only when they break.
 
 ## Let a vision find the goals
 
-Press **New vision**, say why it matters and add its aims. An agent compares them with
+Press **New**, then **Vision**, say why it matters and add its aims. An agent compares them with
 what is there and suggests goals, each with aims of its own. No goal starts until you
 press **Start**. When those goals are reached, it looks again, until the vision is.
 
@@ -75,7 +75,8 @@ press **Start**. When those goals are reached, it looks again, until the vision 
 
 ## What reaches you
 
-Everything that needs you is a card in **Needs you**, and the rest stays out of your way.
+Everything that needs you is in **Needs you**, one decision open at a time, and the rest
+stays out of your way.
 
 - **One card per matter.** If 40 agents ask the same question, you answer once, and
   that answer can become a standing rule.

@@ -114,16 +114,51 @@ function tone(s) {
   if (['Ready', 'Idle', 'Open'].includes(s.state)) return 's2';
   return ['Offline', 'Failed', 'Disconnected', 'Interrupted'].includes(s.state) ? 's4' : 's3';
 }
-const tag = (s) =>
-  s.state ? '<span class="tag ' + tone(s) + '">' + esc(s.state) + '</span>' : '<span></span>';
+/** Whether a state says something about now. What is over is only history. */
+const telling = (s) => s.state && tone(s) !== 's3';
+const DOTS =
+  '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="currentColor"><circle cx="3.5" cy="9" r="1.5"/><circle cx="9" cy="9" r="1.5"/><circle cx="14.5" cy="9" r="1.5"/></svg>';
+/* Menus. They close once something was chosen, and the keyboard goes on from their button. */
+document.addEventListener(
+  'click',
+  (e) => {
+    for (const menu of document.querySelectorAll('.menu[open]')) {
+      const chosen = menu.contains(e.target) && e.target.closest('.menuBody :is(button, a)');
+      if (menu.contains(e.target) && !chosen) continue;
+      if (chosen) menu.querySelector('summary').focus({ preventScroll: true });
+      menu.open = false;
+    }
+  },
+  true,
+);
+document.addEventListener(
+  'keydown',
+  (e) => {
+    const menu = document.querySelector('.menu[open]');
+    if (!menu || e.isComposing) return;
+    const items = [...menu.querySelectorAll('.menuBody :is(button, a)')].filter((b) => b.offsetParent),
+      step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (e.key === 'Escape') {
+      menu.querySelector('summary').focus({ preventScroll: true });
+      menu.open = false;
+    } else if (step && menu.contains(document.activeElement))
+      items.at((items.indexOf(document.activeElement) + step + (step < 0 && !items.includes(document.activeElement))) % items.length).focus();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  },
+  true,
+);
 // Replace markup only when it changed, keeping the scroll position and keyboard focus.
 function paint(box, html) {
   if (box._html === html) return;
   const top = box.scrollTop,
+    open = !!box.querySelector('.menu[open]'),
     key = box.contains(document.activeElement) ? document.activeElement.dataset.key : '';
   box.innerHTML = html;
   box._html = html;
   box.scrollTop = top;
+  if (open) box.querySelector('.menu')?.setAttribute('open', '');
   if (key) box.querySelector('[data-key="' + CSS.escape(key) + '"]')?.focus({ preventScroll: true });
 }
 const parentOf = (s) => (s.parent ? byId.get([s.host, s.agent, s.parent].join(':')) : undefined);
@@ -246,8 +281,13 @@ function rail() {
       ) +
       (active ? '<button id="clearFilters" data-key="clear">Clear filters</button>' : ''),
   );
-  $('filters').textContent = 'Filters' + (active ? ' · ' + active : '');
-  $('viewName').textContent = views[filters.view][0];
+  $('filters').classList.toggle('on', active > 0);
+  $('viewName').textContent =
+    Object.entries(filters)
+      .filter(([kind, v]) => v && kind !== 'view')
+      .map(([, v]) => v)
+      .join(' · ') || views[filters.view][0];
+  $('viewTitle').hidden = !active && !matched && !settings.scanning;
 }
 function category(s) {
   switch ($('by').value) {
@@ -330,28 +370,28 @@ function rowMarkup(s) {
     selected +
     '" title="' +
     esc(s.title) +
-    '"><span class="spread">' +
-    tag(s) +
-    '<small>' +
-    (s.pinned ? '<span class="pin" role="img" aria-label="Pinned">★</span>' : '') +
-    esc(age(s.when)) +
-    '</small></span><strong>' +
+    '"><span class="dot ' +
+    (telling(s) ? tone(s) : '') +
+    '"></span><span class="sessionText"><strong>' +
     esc(s.title) +
     '</strong><span class="sub">' +
     [
-      s.child || s.parent ? 'Subagent' : '',
+      telling(s) && s.state,
+      (s.child || s.parent) && 'Subagent',
       s.project,
       s.agent,
       shownProfile(s),
-      s.model,
-      s.host === 'Local' ? '' : s.host,
+      s.host !== 'Local' && s.host,
     ]
       .filter(Boolean)
       .map(esc)
       .join(' · ') +
     '</span>' +
     chips(s, $('by').value !== 'group' && !!s.group) +
-    '</button>' +
+    '</span><small>' +
+    (s.pinned ? '<span class="pin" role="img" aria-label="Pinned">★</span>' : '') +
+    esc(age(s.when)) +
+    '</small></button>' +
     kidsMarkup(s) +
     '</div>'
   );
@@ -385,8 +425,6 @@ function list() {
       !collapsed.has(label) +
       '"><svg class="chevron" aria-hidden="true" width="10" height="10" viewBox="0 0 10 10"><path d="M3.5 2l3 3-3 3"/></svg><span class="name">' +
       esc(label) +
-      '</span><span class="count">· ' +
-      results.length +
       '</span></button>';
     if (collapsed.has(label)) return;
     const limit = limits.get(label) || PAGE;
@@ -414,23 +452,25 @@ function list() {
 }
 // Goal workers in progress, then the machines.
 function connected() {
-  const running = overview?.running ?? 0;
-  const peers = Object.entries(settings.peers || {}).map(([n, up]) => n + (up ? ' online' : ' offline'));
-  const status = [
-    settings.readOnly ? 'Read only' : '',
-    overview ? running + (running === 1 ? ' agent running' : ' agents running') : 'Local',
-    ...peers,
-    ...(settings.warnings || []),
-  ]
-    .filter(Boolean)
-    .join(' · ');
-  $('connection').textContent = settings.scanning && mode === 'sessions' ? 'Indexing…' : status;
-  $('connection').title = status;
-  $('connection').className = 'ok';
+  const running = overview?.running ?? 0,
+    wrong = [
+      ...(overview ? troubles(overview) : []),
+      ...Object.entries(settings.peers || {}).flatMap(([name, up]) => (up ? [] : name + ' offline')),
+      ...(settings.warnings || []),
+    ];
+  const indexing = settings.scanning && mode === 'sessions',
+    more = [wrong.length > 1 ? wrong.length + ' problems' : wrong[0], settings.readOnly && 'read only'].filter(Boolean);
+  // A phone has room for the number only.
+  paint(
+    $('connection'),
+    indexing ? 'Indexing…' : running + '<span> running' + more.map((text) => ' · ' + esc(text)).join('') + '</span>',
+  );
+  $('connection').title = ['Machines and accounts', ...wrong].join('\n');
+  $('connection').className = 'bare ' + (wrong.length ? 'ok warn' : running ? 'ok busy' : 'ok');
 }
 function disconnected() {
-  $('connection').textContent = 'Disconnected · retrying';
-  $('connection').className = 'fail';
+  paint($('connection'), 'Offline<span> · retrying</span>');
+  $('connection').className = 'bare fail';
 }
 async function refresh(wanted, manual = false) {
   const serial = ++listRequest;
@@ -445,7 +485,7 @@ async function refresh(wanted, manual = false) {
     matched = query ? new Set(result.sessions.map((s) => s.id)) : null;
     setSessions((everything || result).sessions.map(normalize));
     $('rex').hidden = !result.rex;
-    $('new').hidden = $('newGoal').hidden = $('newVision').hidden = result.readOnly;
+    $('newMenu').hidden = result.readOnly;
     connected();
     rail();
     list();
@@ -520,21 +560,7 @@ function header() {
     showingUsage = !$('usagePanel').hidden;
   paint(
     $('top'),
-    '<div class="spread"><div class="row"><button class="back" id="back" data-key="back">‹ All</button>' +
-      tag(s) +
-      '<small>' +
-      (s.managed ? 'Managed by Tyrant' : s.host === 'Local' ? 'Observed' : 'Remote history') +
-      '</small></div><div class="row"><button id="pin" data-key="pin" class="' +
-      (s.pinned ? 'pinned' : '') +
-      '" aria-label="' +
-      (s.pinned ? 'Unpin' : 'Pin') +
-      ' session"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24"><path d="M12 3l2.7 5.6 6.1.8-4.5 4.3 1.1 6.1L12 16.9 6.6 19.8l1.1-6.1L3.2 9.4l6.1-.8z"/></svg></button><button id="organize" data-key="organize">Organize</button>' +
-      (s.managed && !settings.readOnly && !['Starting', 'Running', 'Needs you'].includes(s.state)
-        ? '<button id="forget" data-key="forget" title="Its history stays">Stop managing</button>'
-        : '') +
-      '<button id="details" data-key="details" aria-controls="usagePanel" aria-pressed="' +
-      showingUsage +
-      '">Account &amp; usage</button></div></div>' +
+    '<button class="back bare" id="back" data-key="back">‹ All</button>' +
       (parent
         ? '<div class="lineage"><span>Subagent of</span> <button id="parent" data-key="parent">' +
           esc(parent.title) +
@@ -543,26 +569,30 @@ function header() {
       (s.goal
         ? '<a class="goalLink" data-key="goal" href="#/goal/' +
           esc(s.goal) +
-          '">' +
+          '/' +
+          s.task +
+          '">‹ ' +
           esc((overview?.goals.find((g) => g.id === s.goal)?.title || s.goal) + ' #' + s.task) +
           '</a>'
         : '') +
-      '<h1>' +
+      '<div class="spread"><h1>' +
       esc(s.title) +
-      '</h1><div class="meta">' +
-      [
-        [s.agent, s.model].filter(Boolean).join(' · '),
-        shownProfile(s) && shownProfile(s) + ' profile',
-        s.host,
-        s.count + ' messages' + (s.tools ? ' · ' + s.tools + ' tool calls' : ''),
-      ]
-        .filter(Boolean)
-        .map((v) => '<span>' + esc(v) + '</span>')
-        .join('') +
-      '<span class="session-path" title="' +
-      esc(s.native) +
-      '">' +
+      '</h1><details class="menu" id="sessionMenu"><summary data-key="menu" aria-label="More actions">' +
+      DOTS +
+      '</summary><div class="menuBody"><button id="pin" data-key="pin">' +
+      (s.pinned ? 'Unpin' : 'Pin') +
+      '</button><button id="organize" data-key="organize">Organize</button><button id="details" data-key="details" aria-controls="usagePanel" aria-pressed="' +
+      showingUsage +
+      '">Account and usage</button>' +
+      (s.managed && !settings.readOnly && !['Starting', 'Running', 'Needs you'].includes(s.state)
+        ? '<button id="forget" data-key="forget" title="Its history stays">Stop managing</button>'
+        : '') +
+      '</div></details></div><div class="meta">' +
+      (telling(s) ? '<span class="pill ' + tone(s) + '">' + esc(s.state) + '</span>' : '') +
+      '<span title="' +
       esc(s.cwd || s.native) +
+      '">' +
+      esc([s.project, s.agent, s.model, shownProfile(s), s.host !== 'Local' && s.host].filter(Boolean).join(' · ')) +
       '</span></div>' +
       chips(s, !!s.group),
   );
@@ -680,25 +710,22 @@ function composer(t) {
       ? 'Queues for the next turn. A closed thread will stay closed. Avoid secrets in CLI arguments.'
       : action === 'steer'
         ? 'Adds instructions to this running turn.'
-        : 'Continues this conversation.';
+        : '';
     html =
-      '<div class="box"><textarea id="prompt" rows="2" aria-label="Prompt" placeholder="Message ' +
+      '<div class="box"><textarea id="prompt" rows="1" aria-label="Prompt" placeholder="Message ' +
       esc(s.agent) +
       '…">' +
       esc(drafts.get(s.id)) +
-      '</textarea><div class="spread"><div id="composeNote"><span>' +
-      note +
-      '</span> <span>' +
-      esc(s.host + ' / ' + s.project) +
-      '</span></div><div class="row">' +
+      '</textarea><div class="row">' +
       (action === 'steer'
         ? '<button class="buttonDanger" data-action="interrupt">Interrupt</button>'
         : '') +
       '<button class="primary" data-action="' +
       action +
       '">' +
-      { send: 'Send', steer: 'Steer now', queue: 'Queue next' }[action] +
-      '</button></div></div></div>';
+      { send: 'Send', steer: 'Steer', queue: 'Queue' }[action] +
+      '</button></div></div>' +
+      (note ? '<p id="composeNote">' + note + '</p>' : '');
   } else {
     const note =
       s.managed && s.busy
@@ -937,8 +964,7 @@ $('by').onchange = () => {
   refresh();
 };
 $('shortcut').textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K';
-const railSheet = matchMedia('(max-width: 1099px)'),
-  usageSheet = matchMedia('(max-width: 1199px)');
+const usageSheet = matchMedia('(max-width: 1199px)');
 function toggleRail(open) {
   document.body.classList.toggle('filters', open);
   $('filters').setAttribute('aria-expanded', open);
@@ -946,10 +972,10 @@ function toggleRail(open) {
 }
 $('filters').onclick = () => toggleRail(true);
 $('closeRail').onclick = () => toggleRail(false);
-railSheet.onchange = () => {
-  document.body.classList.remove('filters');
-  $('filters').setAttribute('aria-expanded', false);
-};
+document.addEventListener('click', (e) => {
+  if (document.body.classList.contains('filters') && e.target.isConnected && !e.target.closest('#rail, #filters'))
+    toggleRail(false);
+});
 document.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'k' && !document.querySelector('dialog[open]')) {
     e.preventDefault();
@@ -1139,7 +1165,7 @@ function closeUsage() {
   $('usagePanel').hidden = true;
   if (!current) return;
   header();
-  if (focused) $('details').focus();
+  if (focused) $('sessionMenu').querySelector('summary').focus();
 }
 function toggleUsage() {
   if (!$('usagePanel').hidden) return closeUsage();
@@ -1231,9 +1257,13 @@ async function showDetails(s, refresh = false) {
           quotaWindows(r.windows, true) +
           '</div></details>'
         : '') +
-      '<div class="sub threadId">Session · ' +
+      '<dl class="facts"><dt>Folder</dt><dd class="session-path">' +
+      esc(s.cwd || 'Unknown') +
+      '</dd><dt>Session</dt><dd class="threadId">' +
       esc(s.native) +
-      '</div>';
+      '</dd><dt>Length</dt><dd>' +
+      esc(s.count + ' messages' + (s.tools ? ' · ' + s.tools + ' tool calls' : '')) +
+      '</dd></dl>';
     $('checked').textContent = a.checked
       ? 'Checked ' + fullDate(a.checked * 1000)
       : 'Saved history only';

@@ -36,7 +36,7 @@ How a goal runs:
 
 | To do this | Do this |
 | --- | --- |
-| Clear your decisions quickly | On Command: J / K to move between cards, 1 to 9 to choose, Enter to type an answer |
+| Clear your decisions quickly | On Command one card is open at a time. J / K open the next or the last one, 1 to 9 choose, Enter types an answer |
 | Catch up after a break | Read the "Since you were last here" bar on Command |
 | See why a task failed, or what it found | Open the goal and click the task. "Open transcript" shows the whole conversation |
 | Slow down or stop | "Pause" starts no new agents and lets running ones finish. "Cancel task" stops one agent |
@@ -91,7 +91,7 @@ tyrant goal confirm ID --missing "3: too loud"  # or without --missing, if all i
 
 A vision is one level up: "A tool people love". It has a brief that every agent on its
 goals reads, and a definition of done of its own, with the same kinds of aims. Press
-**New vision**, or:
+**New**, then **Vision**, or:
 
 ```sh
 tyrant goal vision "A tool people love" --aim "A stranger is productive in ten minutes" --taste "It feels fast"
@@ -104,7 +104,7 @@ tyrant goal new "Fast start" --vision ID --label "first use"
 - **You decide.** A goal that was found waits in the inbox until you press Start. One
   that you discard is not suggested again.
 - **It stops by itself.** If no goal was reached since the last look, or no agent finds
-  another one, you get a card. **Look for goals now** looks again at any time.
+  another one, you get a card. **Look for more** looks again at any time.
 - **Labels** group goals: a goal can have several, and agents reuse those that exist.
   The page of a vision is grouped by them, and Command can be filtered.
 
@@ -156,7 +156,7 @@ tyrant goal new "Type hints" --edit --check "mypy src" \
 
 ## A library of agents
 
-Under **Agents** on Command you keep agents to use again. Each is a way of
+Under **Saved agents** in the menu at the top (⋯) you keep agents to use again. Each is a way of
 working: what it is good for, how it works, whether it may edit files and, if you
 like, which provider and model it needs. "Add five to start with" gives you
 *Find the cause*, *Check claims*, *Cover with tests*, *Make it smaller* and
@@ -173,7 +173,7 @@ like, which provider and model it needs. "Add five to start with" gives you
   would change, and you use it, edit it first or keep what you have. The record
   starts again with each version, next to the one before, and **Go back** returns
   to that. If the instructions were not the reason, you are not asked.
-- In **New agent** they set up a conversation: the instructions follow your task.
+- In **New**, then **Session**, they set up a conversation: the instructions follow your task.
 - Only you can change the library. Reviews do not use it yet.
 
 ## Your attention
@@ -194,7 +194,7 @@ like, which provider and model it needs. "Add five to start with" gives you
 - **Always yours:** merging into your branch and raising that limit.
 - **Scorecard.** See how often each agent and model passes the first time, how
   long it takes and what goes wrong, to decide whom to trust with what.
-- **Notifications.** Press the bell to be told about new decisions while the
+- **Notifications.** Turn on **Notify me** in the menu to be told about new decisions while the
   Tyrant page is open in the background.
 
 ## Limits
@@ -267,7 +267,7 @@ boundary, because any program you run could call Tyrant's local API.
 
 ### Run agents there
 
-On Command, press **Add machine** and enter a name that `ssh NAME` accepts
+Click the number of running agents at the top, press **Add machine** and enter a name that `ssh NAME` accepts
 without a password. Then tick that machine's agents when you create a goal.
 
 The other machine needs `git`, signed-in agent CLIs, and the `tyrant` binary on
@@ -301,7 +301,7 @@ conversations, read-only. This is separate from running agents there.
 
 If you run Claude Code under more than one config directory (`~/.claude`,
 `~/.claude-work`, a custom `$CLAUDE_CONFIG_DIR`), Tyrant scans all of them. Each
-session is matched to the account of its own profile, and "New agent" lets you
+session is matched to the account of its own profile, and a new session lets you
 choose which profile to start under. A goal uses one of them: ticking another
 Claude account replaces the first.
 
@@ -312,17 +312,17 @@ Claude account replaces the first.
 | To do this | Do this |
 | --- | --- |
 | Find a conversation | Type in the search box (Cmd/Ctrl+K). It searches titles, projects, labels and message text |
-| Narrow the list | Use the left rail: Needs you, Live, Pinned, Managed, or a group, label, account or machine |
-| Change how the list is sectioned | "Group by": attention, group, status, agent, account, project, machine or model |
+| Narrow the list | Press the filter button next to the search: Needs you, Live, Pinned, Managed, or a group, label, account or machine |
+| Change how the list is sectioned | "Group by", in the same place: attention, group, status, agent, account, project, machine or model |
 | Read a conversation | Click its row. Each message has a Copy button |
 | See a session's subagents | Click "N subagents" under its row. They stay collapsed until you do |
-| Rename, pin, group or label | "Organize" on the open session, or the star to pin. This never changes the agent's own files |
-| Check account and limits | "Account & usage": who is signed in, the plan, how much of each limit is left and when it resets |
-| Start an agent | "New agent": choose Codex or Claude Code, a working directory and a prompt |
+| Rename, pin, group or label | The menu (⋯) of the open session: **Pin** or **Organize**. This never changes the agent's own files |
+| Check account and limits | **Account and usage** in that menu: who is signed in, the plan, how much of each limit is left and when it resets |
+| Start an agent | **New**, then **Session**: choose Codex or Claude Code, a working directory and a prompt |
 | Follow up | Type in the box under a session Tyrant started. While a Codex turn is running you can steer or interrupt it |
 | Answer an approval request | A Codex session that needs you shows the directory and exact command. Allow it once or decline it there |
 
-Sessions started outside Tyrant are shown as "Observed": you can read, search
+Sessions started outside Tyrant are not under its control: you can read, search
 and organize them. Tyrant only sends prompts to sessions it started itself, or
 to a Codex thread you name by its exact thread ID.
 
@@ -416,7 +416,7 @@ rebuild.
   starts MCP servers that a project configures. Goal agents ignore those, and
   only read the project's `CLAUDE.md` or `AGENTS.md`. Turn on "Use this project's
   own Claude settings" for a goal only if you trust the repository. Sessions
-  you start with **New agent** do use the project's settings.
+  you start with **New**, then **Session**, do use the project's settings.
 - **One user per computer.** Any user account on the same computer can open
   Tyrant's page and act as you. Do not run it on a shared computer.
 - **Prompts never go astray.** A prompt goes only to a session Tyrant started,
@@ -440,7 +440,7 @@ rebuild.
 | "Another Tyrant process is using this data directory" | Tyrant is already running. Stop it, or give the second one its own `--data-dir` |
 | No conversations appear | Run `tyrant check`. If it counts none, the agents keep their history somewhere other than the locations above |
 | "Access expired. Reload Tyrant." | Tyrant was restarted. Reload the page |
-| "New agent" is missing | Tyrant was started with `--read-only` |
+| The **New** button is missing | Tyrant was started with `--read-only` |
 | Claude limits are empty | Install the status-line wrapper, then send one message in that Claude session |
 | A machine says to update Tyrant there | Both sides need the same version. Copy the new binary to that machine |
 | A machine says "Tyrant is not installed there" | Copy the binary to `~/.tyrant/bin/tyrant` on that machine. It must be built for its system |

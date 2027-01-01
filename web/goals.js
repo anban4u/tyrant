@@ -40,7 +40,7 @@ function aimsMarkup(g, ask = [], only = false) {
   const seen = new Map((g.watch?.results || []).map((r) => [r.aim, r]));
   const row = (a, i) => {
     const r = seen.get(i),
-      by = a.taste ? 'You judge' : a.command ? '' : 'An agent verifies';
+      by = a.taste ? 'You judge' : '';
     return (
       '<li class="' +
       (r ? (r.met ? 'met' : 'short') : '') +
@@ -63,7 +63,6 @@ function aimsMarkup(g, ask = [], only = false) {
   const all = aimsOf(g).map((a, i) => (!only || ask.includes(i) ? row(a, i) : ''));
   return all.length ? '<ul class="aims">' + all.join('') + '</ul>' : '';
 }
-const labelsMarkup = (g) => (g.labels || []).map((l) => '<span class="label">' + esc(l) + '</span>').join('');
 const runsMarkup = (g, more = []) =>
   '<dl class="runs">' +
   [...runsOf(g).map(([name, all]) => [name, all, 'code']), ...more]
@@ -97,6 +96,23 @@ function agentName(r) {
   return r.agent + (r.agent === 'Claude Code' && profiles.length > 1 ? ' · ' + profileName(r.profile) : '');
 }
 const runnerName = (r) => agentName(r) + (r.machine ? ' on ' + r.machine : '');
+/** A folder as the human knows it: below the workspace root, or in full. */
+const folderName = (cwd) =>
+  cwd === settings.root
+    ? cwd.split('/').filter(Boolean).at(-1) || cwd
+    : cwd.startsWith(settings.root + '/')
+      ? cwd.slice(settings.root.length + 1)
+      : cwd;
+const menu = (label, items) =>
+  items
+    ? '<details class="menu"><summary data-key="menu" aria-label="' +
+      label +
+      '">' +
+      DOTS +
+      '</summary><div class="menuBody">' +
+      items +
+      '</div></details>'
+    : '';
 
 /* Lists that update in place */
 
@@ -137,6 +153,8 @@ function sync(box, items) {
     made._html = html;
     fill(made);
     if (el) {
+      // What is hidden cannot take the focus.
+      if (el.matches('.open')) made.classList.add('open');
       if (el.querySelector('details[open]')) made.querySelector('details')?.setAttribute('open', '');
       const active = document.activeElement;
       const twin =
@@ -194,7 +212,7 @@ function route() {
   [mode, goalId, goalPart] = next;
   // It is about the goal that was here.
   $('shareDialog').close();
-  $('library').hidden = $('search').hidden = mode !== 'sessions';
+  $('library').hidden = mode !== 'sessions';
   $('command').hidden = mode !== 'command';
   $('goalView').hidden = mode !== 'goal';
   for (const a of $('modes').children) {
@@ -202,8 +220,6 @@ function route() {
     if (active) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   }
-  $('new').classList.toggle('primary', mode === 'sessions');
-  $('newGoal').classList.toggle('primary', mode !== 'sessions');
   if (mode === 'sessions') {
     refresh();
     loadOverview();
@@ -260,6 +276,7 @@ async function loadOverview() {
   document.title = (overview.inboxTotal ? '(' + overview.inboxTotal + ') ' : '') + 'Tyrant';
   noteVisit(overview.digest);
   noteCards();
+  renderAccounts();
   if (!mode) route();
   else if (mode === 'command') renderCommand();
 }
@@ -613,29 +630,28 @@ const cards = {
     change: TRIED,
   }),
   goal: (i) => ({
-    pill: pill('s1', 'Suggestion'),
-    main: i.visionTitle ? 'A goal for “' + i.visionTitle + '”' : 'An agent suggests a goal',
+    pill: pill('s1', 'Suggested goal'),
+    where: i.visionTitle || i.by,
+    main: i.goalTitle,
     list:
       (i.text ? '<p class="soft">' + esc(i.text) + '</p>' : '') +
-      (aimsOf(i).length ? '<div><p class="soft">Done when</p>' + aimsMarkup(i) + '</div>' : '') +
-      (i.labels?.length ? '<div>' + labelsMarkup(i) + '</div>' : '') +
-      runsMarkup(i, [
-        ['Folder', [i.cwd]],
-        ['Agents', [joined([...new Set(i.runners.map(runnerName))])]],
-      ]),
+      (aimsOf(i).length ? '<div><h4>Done when</h4>' + aimsMarkup(i) + '</div>' : '') +
+      (runsOf(i).length ? runsMarkup(i) : ''),
     more: [
+      'In ' + folderName(i.cwd),
+      joined([...new Set(i.runners.map(runnerName))]),
       [i.count > i.plan && plural(i.count - i.plan, 'task'), i.plan && (i.count > i.plan ? 'a' : 'A') + 'n agent plans the work']
         .filter(Boolean)
         .join(' and '),
       reach(i, 'wants to edit files'),
-      i.by && 'from ' + i.by,
+      i.visionTitle && i.by && 'from ' + i.by,
       i.trustAsked && 'asked to use the project’s own Claude settings, which is off',
     ]
       .filter(Boolean)
       .join(' · '),
     change: actButton('active', 'Start', 'primary'),
-    visit: actButton('open', 'Open'),
-    last: actButton('discard', 'Discard'),
+    visit: actButton('discard', 'Discard'),
+    last: actButton('open', 'Details'),
   }),
   stuck: (i) => ({
     pill: pill('s4', 'No agent'),
@@ -746,8 +762,9 @@ const cards = {
         },
   approval: (i) => ({
     pill: pill('s0', 'Approval'),
+    main: 'Allow this once?',
     code: i.text,
-    more: i.cwd,
+    more: 'In ' + folderName(i.cwd),
     change: actButton('allow', 'Allow once', 'primary') + actButton('decline', 'Decline'),
     visit: actButton('session', 'Open session'),
   }),
@@ -787,27 +804,49 @@ function rewrite(was, now) {
 }
 function cardMarkup(i) {
   const c = cards[i.kind](i);
-  const actions = canChange() ? c.change + (c.visit || '') + (c.last || '') : c.visit || '';
+  const actions = canChange() ? c.change + (c.visit || '') + (c.last || '') : (c.visit || '') + (c.last || '');
   return (
-    '<article class="card panel" tabindex="-1"><div class="cardHead">' +
+    '<article class="card" tabindex="-1"><h3><button class="cardTitle" data-key="title"><span>' +
+    esc(c.main) +
+    '</span>' +
+    CHEVRON +
+    '</button></h3><div class="cardHead">' +
     c.pill +
     '<span class="where">' +
-    (i.goal
-      ? '<a href="#/goal/' + esc(i.goal) + '">' + esc(i.goalTitle) + '</a>'
-      : i.session || i.draft
-        ? '<span>' + esc(i.title) + '</span>'
-        : '') +
-    (i.task && i.count === 1 ? '<i aria-hidden="true">›</i><span>#' + i.task + ' ' + esc(i.title) + '</span>' : '') +
-    '</span></div>' +
-    (c.main ? '<p class="main">' + esc(c.main) + '</p>' : '') +
+    (c.where
+      ? '<span>' + esc(c.where) + '</span>'
+      : i.goal && i.kind !== 'goal'
+        ? '<a href="#/goal/' + esc(i.goal) + (i.task && i.count === 1 ? '/' + i.task : '') + '">' + esc(i.goalTitle) + '</a>'
+        : i.session || i.draft
+          ? '<span>' + esc(i.title) + '</span>'
+          : '') +
+    (i.task && i.count === 1 ? '<span class="taskName">' + esc(i.title) + '</span>' : '') +
+    '</span></div><div class="cardBody">' +
     (c.code ? '<code>' + esc(c.code) + '</code>' : '') +
     (c.list || '') +
     (c.more ? '<p class="soft">' + esc(c.more) + '</p>' : '') +
     (c.fold || '') +
     (actions ? '<div class="acts">' + actions + '</div>' : '') +
-    '</article>'
+    '</div></article>'
   );
 }
+// One card is open at a time. The next one takes its place when it is gone.
+let openCard = '',
+  openAt = 0;
+function showCard(key = openCard) {
+  const all = [...$('inbox').children],
+    found = all.findIndex((el) => el.dataset.key === key);
+  openAt = found >= 0 ? found : Math.max(0, Math.min(openAt, all.length - 1));
+  openCard = all[openAt]?.dataset.key || '';
+  for (const el of all) {
+    const on = el.dataset.key === openCard;
+    el.classList.toggle('open', on);
+    el.querySelector('.cardTitle').setAttribute('aria-expanded', on);
+  }
+}
+$('inbox').addEventListener('click', (e) => {
+  if (e.target.closest('.cardTitle')) showCard(e.target.closest('.card').dataset.key);
+});
 function renderInbox() {
   const box = $('inbox'),
     at = [...box.children].findIndex((el) => el.contains(document.activeElement));
@@ -816,6 +855,7 @@ function renderInbox() {
     box,
     [...inbox].map(([key, i]) => [key, cardMarkup(i)]),
   );
+  showCard();
   // The focused card is gone. Continue with the one that took its place.
   if (at >= 0 && !box.contains(document.activeElement))
     (box.children[Math.min(at, box.children.length - 1)] || $('command')).focus({
@@ -823,12 +863,13 @@ function renderInbox() {
     });
   const total = overview.inboxTotal,
     busy = overview.goals.filter((g) => g.counts.running).length;
-  $('needsCount').textContent = total ? plural(total, 'decision') : '';
-  $('keys').hidden = !total || !canChange();
+  $('needsCount').textContent = total || '';
+  $('inbox').hidden = !total;
+  $('keys').hidden = !canChange();
   paint(
     $('inboxNote'),
     total > inbox.size
-      ? '<p class="soft">Showing the first ' + inbox.size + ' of ' + total + ' decisions.</p>'
+      ? '<p class="soft">Showing the first ' + inbox.size + ' of ' + total + '.</p>'
       : total
         ? ''
         : '<div class="calm"><strong>Nothing needs you.</strong><p>' +
@@ -862,6 +903,7 @@ function renderBell() {
     denied: 'Notifications are blocked for this page. Allow them in the settings of your browser.',
   }[allowed()];
   $('bell').setAttribute('aria-pressed', watching());
+  $('bellState').textContent = watching() ? 'On' : 'Off';
   $('bell').title = why || (watching() ? 'Notifications are on' : 'Notify me when something needs a decision');
   return why;
 }
@@ -893,9 +935,9 @@ function tell() {
   if (!news.length || !watching()) return;
   const [i] = news,
     { main, code } = cards[i.kind](i),
-    text = news.length > 1 ? plural(news.length, 'new decision') : main || code;
+    text = news.length > 1 ? plural(news.length, 'new decision') : code || main;
   const n = new Notification(text.length > 120 ? text.slice(0, 119) + '…' : text, {
-    body: news.length > 1 ? '' : i.goalTitle || (i.session ? i.title : ''),
+    body: news.length > 1 ? '' : i.kind === 'goal' ? 'Suggested goal' : i.goalTitle || (i.session ? i.title : ''),
     icon: '/logo.svg',
     tag: 'tyrant',
   });
@@ -976,7 +1018,7 @@ function accountMarkup(a) {
         ? ''
         : pill('s0', 'Saving the last ' + reserve + '% for you');
   return (
-    '<article class="account panel' +
+    '<article class="account' +
     (state ? ' stuck' : '') +
     '" tabindex="-1"><div class="accountHead"><strong class="name">' +
     esc(agentName(a)) +
@@ -1041,40 +1083,26 @@ const troubles = ({ machines, accounts }) => [
         : runnerName(a) + ' at its limit until ' + clock(limitsOf(a).back),
     ),
 ];
-const TROUBLES = 3;
-let hostsOpen = localStorage.tyrantMachines === 'open';
-$('hostsToggle').onclick = () => {
-  hostsOpen = !hostsOpen;
-  localStorage.tyrantMachines = hostsOpen ? 'open' : 'closed';
+$('connection').onclick = $('openHosts').onclick = () => {
+  $('hostsDialog').showModal();
   renderAccounts();
 };
 function renderAccounts() {
-  const { machines, accounts } = overview,
-    any = accounts.length + machines.length > 0,
-    wrong = troubles(overview);
+  if (!overview) return;
+  const { machines, accounts } = overview;
   $('addMachine').hidden = !canChange();
-  $('accounts').hidden = false;
-  $('trouble').textContent = overview.trouble;
   $('hostsText').textContent = [
     machines.length ? plural(machines.length + 1, 'machine') : 'This computer',
     accounts.length && plural(accounts.length, 'account'),
+    overview.running + ' of ' + overview.capacity + ' agents running',
   ]
     .filter(Boolean)
     .join(' · ');
   paint(
     $('hostsTrouble'),
-    wrong
-      .slice(0, TROUBLES)
-      .map((text) => '<span class="pill s4" title="' + esc(text) + '">' + esc(text) + '</span>')
-      .join('') +
-      (wrong.length > TROUBLES ? '<small>and ' + (wrong.length - TROUBLES) + ' more</small>' : ''),
+    [...troubles(overview), ...(settings.warnings || [])].map((text) => '<p class="pill s4">' + esc(text) + '</p>').join(''),
   );
-  $('hostsToggle').hidden = !any;
-  $('hostsToggle').textContent = hostsOpen ? 'Hide' : 'Show';
-  $('hostsToggle').setAttribute('aria-label', (hostsOpen ? 'Hide' : 'Show') + ' machines and accounts');
-  $('hostsToggle').setAttribute('aria-expanded', hostsOpen);
-  $('accountRows').hidden = !hostsOpen || !any;
-  if (!hostsOpen) return $('accountRows').replaceChildren();
+  if (!$('hostsDialog').open) return;
   const of = (name) =>
     accounts.filter((a) => a.machine === name).map((a) => [accountKey(a), accountMarkup(a)]);
   const here = accounts.reduce((n, a) => n + (a.machine ? 0 : a.running), 0);
@@ -1159,16 +1187,6 @@ const live = (g) => g.total - g.counts.cancelled;
 const quiet = (g) => g.kind === 'vision' || (g.watch?.minutes && !live(g));
 /** The goals of each vision. */
 const goalsOf = (vision) => (overview?.goals || []).filter((g) => g.vision === vision);
-function leadText(all) {
-  const reached = all.filter((g) => g.state === 'done' || g.watch?.state === 'holds').length,
-    suggested = all.filter((g) => g.state === 'suggested').length,
-    open = all.length - reached - suggested;
-  return (
-    [open && plural(open, 'goal') + ' open', reached && reached + ' reached', suggested && suggested + ' suggested']
-      .filter(Boolean)
-      .join(' · ') || 'No goals yet'
-  );
-}
 function bar(g) {
   const c = g.counts,
     all = live(g);
@@ -1203,72 +1221,54 @@ function goalPill(g) {
   return g.finished ? pill('s0', 'Finished') : '';
 }
 const sharePill = (g) => (g.shared ? pill('s3', 'Shared with ' + g.shared) : '');
+/** The one thing to know about a goal in a list: what it waits for, or how far it is. */
+function standing(g) {
+  const c = g.counts,
+    all = aimsOf(g).length,
+    met = g.watch?.met ?? 0;
+  const news = (g.state === 'active' && waitPill(g)) || (g.watch?.state === 'fails' && g.state === 'active' && !c.asking && !c.failed && !c.proposed ? '' : goalPill(g));
+  if (news) return news;
+  if (quiet(g)) return '<span class="count">' + (all ? met + ' of ' + plural(all, 'aim') : g.kind === 'vision' ? '' : 'Kept alive') + '</span>';
+  return live(g) ? '<span class="count">' + c.done + ' of ' + live(g) + '<span class="sr"> tasks done</span></span>' : '<span class="count">No tasks yet</span>';
+}
 function goalMarkup(g, look = '') {
   const busy = g.counts.running + g.counts.checking,
-    vision = g.kind === 'vision';
+    vision = g.kind === 'vision',
+    all = aimsOf(g).length,
+    met = g.watch?.met ?? 0;
   return (
-    '<a class="goalRow panel ' +
+    '<a class="goalRow ' +
     (vision ? 'vision' : look) +
     '" href="#/goal/' +
     esc(g.id) +
-    '"><span class="goalTop"><strong>' +
+    '"><strong><span>' +
     esc(g.title) +
-    '</strong>' +
-    labelsMarkup(g) +
-    (vision ? pill('s1', 'Vision') : '') +
-    goalPill(g) +
-    waitPill(g) +
-    sharePill(g) +
     '</span>' +
-    (quiet(g)
-      ? '<span class="stats"><b>' +
-        esc([metText(g), vision ? leadText(goalsOf(g.id)) : watchText(g)].filter(Boolean).join(' · ')) +
-        '</b>'
-      : bar(g) +
-        '<span class="stats"><b>' +
-        g.counts.done +
-        ' of ' +
-        live(g) +
-        ' done' +
-        (metText(g) && ' · ' + metText(g)) +
-        (busy ? ' · ' + busy + ' running' : '') +
-        '</b>') +
-    (g.last
-      ? '<span class="last"><span class="name">' +
-        esc(g.last) +
-        '</span><span>&nbsp;· ' +
-        esc(ago(g.lastAt)) +
-        '</span></span>'
-      : '') +
-    '</span></a>'
+    (busy ? '<i class="dot s1" role="img" aria-label="' + busy + ' running" title="' + busy + ' running"></i>' : '') +
+    '</strong>' +
+    (vision
+      ? '<span class="steps" aria-hidden="true">' +
+        Array.from({ length: Math.min(all, 8) }, (_, i) => '<i' + (i < met ? ' class="met"' : '') + '></i>').join('') +
+        '</span>'
+      : quiet(g) || !live(g) || g.finished || g.state === 'done' || g.state === 'suggested'
+        ? ''
+        : bar(g)) +
+    standing(g) +
+    '</a>'
   );
 }
 // More goals than this get a filter, and rows past the other number wait to be asked for.
 const MANY = 12,
   SHOWN = 50;
-let allGoals = false,
-  chosenLabel = '';
+let allGoals = false;
 function renderGoals() {
   // A suggestion is only a card until the human agrees.
   const agreed = overview.goals.filter((g) => g.state !== 'suggested'),
     open = agreed.filter((g) => g.state !== 'done'),
-    done = overview.goals.filter((g) => g.state === 'done'),
-    paused = open.filter((g) => g.state === 'paused').length,
-    active = open.length - paused;
+    done = overview.goals.filter((g) => g.state === 'done');
   const row = (g) => [g.id, goalMarkup(g)];
-  $('goalsCount').textContent = [active && active + ' active', paused && paused + ' paused']
-    .filter(Boolean)
-    .join(' · ');
-  $('slots').textContent = overview.running + ' of ' + overview.capacity + ' agent slots in use';
-  const labels = [...new Set(open.flatMap((g) => g.labels))].sort((a, b) => a.localeCompare(b));
-  paint(
-    $('goalLabel'),
-    '<option value="">All labels</option>' + labels.map((l) => '<option>' + esc(l) + '</option>').join(''),
-  );
-  $('goalLabel').value = chosenLabel = labels.includes(chosenLabel) ? chosenLabel : '';
-  $('goalLabel').hidden = !labels.length;
   const wanted = $('goalFilter').value.trim().toLowerCase(),
-    fits = (g) => g.title.toLowerCase().includes(wanted) && (!chosenLabel || g.labels.includes(chosenLabel));
+    fits = (g) => [g.title, ...g.labels].some((text) => text.toLowerCase().includes(wanted));
   // Each vision, and below it the goals that lead there.
   const visions = new Map(open.filter((g) => g.kind === 'vision').map((v) => [v.id, []])),
     found = [],
@@ -1278,12 +1278,14 @@ function renderGoals() {
     const below = visions.get(v.id);
     if (below && (below.length || fits(v))) found.push([v.id, v], ...below.map((g) => [g.id, g, 'below']));
   }
+  const visionCount = found.length;
   found.push(...alone.map((g) => [g.id, g]));
-  const shown = allGoals ? found : found.slice(0, SHOWN),
-    filtered = wanted || chosenLabel;
-  $('goalFind').hidden = open.length <= MANY && !filtered && !labels.length;
-  $('goalShown').textContent = filtered ? found.length + ' of ' + open.length : '';
-  sync($('goalRows'), shown.map(([id, g, look]) => [id, goalMarkup(g, look)]));
+  const shown = allGoals ? found : found.slice(0, SHOWN);
+  $('goalFind').hidden = open.length <= MANY && !wanted;
+  $('goalShown').textContent = wanted ? found.length + ' of ' + open.length : '';
+  const markup = shown.map(([id, g, look]) => [id, goalMarkup(g, look)]);
+  if (visionCount && shown.length > visionCount) markup.splice(visionCount, 0, ['other', '<h3>Other goals</h3>']);
+  sync($('goalRows'), markup);
   $('moreGoals').hidden = shown.length === found.length;
   $('moreGoals').textContent = 'Show all ' + found.length;
   $('noGoals').hidden = agreed.length > 0;
@@ -1291,25 +1293,18 @@ function renderGoals() {
   $('doneToggle').hidden = !done.length;
   paint(
     $('doneToggle'),
-    CHEVRON +
-      'Done goals (' +
-      done.length +
-      ')',
+    CHEVRON + done.length + ' done',
   );
   const show = $('doneToggle').getAttribute('aria-expanded') === 'true';
   $('doneRows').hidden = !show || !done.length;
   sync($('doneRows'), show ? done.map(row) : []);
 }
 $('goalFilter').oninput = renderGoals;
-$('goalLabel').onchange = () => {
-  chosenLabel = $('goalLabel').value;
-  renderGoals();
-};
 $('moreGoals').onclick = () => {
   allGoals = true;
   renderGoals();
   // The button is gone, so the keyboard goes on with the first new row.
-  $('goalRows').children[SHOWN]?.focus({ preventScroll: true });
+  $('goalRows').querySelectorAll('a')[SHOWN]?.focus({ preventScroll: true });
 };
 $('doneToggle').onclick = () => {
   const open = $('doneToggle').getAttribute('aria-expanded') !== 'true';
@@ -1318,8 +1313,8 @@ $('doneToggle').onclick = () => {
 };
 function renderCommand() {
   if (!overview || pressing()) return;
+  $('trouble').textContent = overview.trouble;
   renderInbox();
-  renderAccounts();
   renderGoals();
 }
 document.addEventListener('keydown', (e) => {
@@ -1331,7 +1326,8 @@ document.addEventListener('keydown', (e) => {
     step = { j: 1, ArrowDown: 1, k: -1, ArrowUp: -1 }[e.key.length === 1 ? e.key.toLowerCase() : e.key];
   if (step && all.length) {
     e.preventDefault();
-    const next = all[card ? Math.max(0, Math.min(all.indexOf(card) + step, all.length - 1)) : 0];
+    const next = all[card ? Math.max(0, Math.min(all.indexOf(card) + step, all.length - 1)) : openAt];
+    showCard(next.dataset.key);
     next.focus({ preventScroll: true });
     next.scrollIntoView({ block: 'nearest' });
   } else if (card && /^[1-9]$/.test(e.key) && !e.repeat) {
@@ -1348,14 +1344,19 @@ document.addEventListener('keydown', (e) => {
 
 /* One goal */
 
-const LIMIT = 20;
+const LIMIT = 20,
+  // More tasks than this are shown one group at a time.
+  FEW = 20;
 let board = null,
   sought = 0,
   openTask = 0,
   reveal = 0,
   full = null,
   fetching = '',
-  side = 'activity',
+  // What is shown below the goal: its tasks, or one of `sides`. In a long goal, one group of tasks.
+  side = 'tasks',
+  picked = '',
+  workOpen = false,
   briefOpen = false,
   runsOpen = false,
   goalAsked = 0,
@@ -1368,8 +1369,9 @@ function showGoal() {
   board = full = null;
   openTask = reveal = sought = 0;
   fetching = '';
-  side = 'activity';
-  briefOpen = runsOpen = false;
+  side = 'tasks';
+  picked = '';
+  workOpen = briefOpen = runsOpen = false;
   unfolded.clear();
   pages.clear();
   $('taskFilter').value = '';
@@ -1454,46 +1456,40 @@ function secondLine(t) {
     case 'failed':
       return t.feedback;
     case 'running': {
-      const { machine } = t.runner;
+      const { machine } = t.runner,
+        quietly = t.quiet ? 'No output for ' + t.quiet + 'm' : '';
       if (lostAt(t))
         return 'Lost contact with ' + machine + ' ' + ago(lostAt(t)) + '. The agent keeps working there.';
-      return (
-        'Running' +
-        (machine ? ' on ' + machine : '') +
-        ' · ' +
-        (age(t.updated) === 'now' ? 'just now' : age(t.updated)) +
-        (t.quiet ? ' · No output for ' + t.quiet + 'm' : '')
-      );
+      return [machine && 'Running on ' + machine, quietly].filter(Boolean).join(' · ');
     }
     case 'checking':
       return t.landing ? 'Joining the work of the other tasks' : 'Being reviewed';
     case 'todo':
       return t.ready
-        ? 'Ready to start'
+        ? ''
         : 'Waits on ' + t.waits.map((n) => '#' + n).join(', ');
     case 'done':
       return t.result;
     case 'proposed':
-      return isRest(t) && board.goal.trying ? 'Waits until the first items were tried' : t.brief;
+      // The title says all that is special about an item.
+      return !isRest(t) ? t.brief : board.goal.trying ? 'Waits until the first items were tried' : '';
   }
   return '';
 }
-function taskChips(t) {
+const kinds = { plan: 'Plan', review: 'Review', improve: 'Improve', judge: 'Test', discover: 'Discover' };
+/** Who does a task, and since when. */
+function taskMeta(t) {
   const { runners } = board.goal;
-  const runner = t.runner || (runners.length === 1 ? runners[0] : null);
-  const waiting = ['todo', 'proposed'].includes(t.state);
-  const [tone, label] =
-    (t.state === 'todo' && !t.ready) || isRest(t)
-      ? ['s3', 'Waiting']
-      : t.landing
-        ? ['s1', 'Landing']
-        : stateChips[t.state];
-  return (
-    (t.who ? pill('s3', t.who) : '') +
-    (runner ? pill('s3', runnerName(runner)) : waiting && !t.who ? pill('s3', 'Any') : '') +
-    (t.kind === 'plan' ? pill('s3', 'Plan') : t.kind === 'review' ? pill('s3', 'Review') : t.kind === 'improve' ? pill('s3', 'Improve') : t.kind === 'judge' ? pill('s3', 'Test') : t.kind === 'discover' ? pill('s3', 'Discover') : '') +
-    pill(tone, label)
-  );
+  return [
+    kinds[t.kind],
+    t.who,
+    // A goal uses one account of a provider, so its name says enough here.
+    t.runner && (runners.length > 1 || t.runner.machine) && t.runner.agent + (t.runner.machine ? ' on ' + t.runner.machine : ''),
+    ['running', 'checking', 'done'].includes(t.state) && (age(t.updated) === 'now' ? 'just now' : age(t.updated)),
+  ]
+    .filter(Boolean)
+    .map((text, i, all) => '<span' + (i < all.length - 1 ? ' class="who"' : '') + '>' + esc(text) + '</span>')
+    .join('');
 }
 const offers = {
   asking: ['accept', 'cancel'],
@@ -1561,16 +1557,20 @@ function taskMarkup(t) {
     t.n +
     '" aria-expanded="' +
     open +
-    '"><span class="num">#' +
-    t.n +
-    '</span><span class="taskText"><strong>' +
+    '"><span class="dot ' +
+    (isRest(t) ? 's3' : stateChips[t.state][0]) +
+    '" role="img" aria-label="' +
+    stateChips[t.state][1] +
+    '"></span><span class="taskText"><strong>' +
     // An instruction may name the item only further down.
     esc(t.title + (t.item && !t.title.includes(t.item) ? ' · ' + t.item : '')) +
     '</strong>' +
     (line ? '<span class="line' + (t.state === 'asking' ? ' ask' : lostAt(t) ? ' whole' : '') + '">' + esc(line) + '</span>' : '') +
-    '</span><span class="taskChips">' +
-    taskChips(t) +
-    '</span></button>' +
+    '</span><span class="taskMeta">' +
+    taskMeta(t) +
+    '<span class="num">#' +
+    t.n +
+    '</span></span></button>' +
     (open
       ? taskBody(t)
       : t.state === 'asking' && t.options.length && canChange()
@@ -1585,7 +1585,7 @@ function renderGroups() {
   $('taskFind').hidden = g.total <= 30 && !wanted;
   $('taskShown').textContent = wanted ? countOf(found, Object.keys(found)) + ' of ' + g.total : '';
   const planned = g.counts.proposed - g.rest;
-  const filled = groups
+  const all = groups
     .map(([id, name, states, order]) => ({
       id,
       name: id === 'proposed' && !planned ? 'The other items' : name,
@@ -1593,11 +1593,37 @@ function renderGroups() {
       tasks: board.tasks.filter((t) => states.includes(t.state)).sort(order),
     }))
     .filter((g) => g.tasks.length);
+  const many = g.total > FEW && all.length > 1;
+  if (!all.some((one) => one.id === picked)) picked = all[0]?.id || '';
+  const filled = many ? all.filter((one) => one.id === picked) : all;
+  $('taskGroups').classList.toggle('many', many);
+  const tab = (id, name, count, on) =>
+    '<button role="tab" data-key="' +
+    id +
+    '" data-group="' +
+    id +
+    '" aria-controls="tasks" aria-selected="' +
+    on +
+    '" tabindex="' +
+    (on ? 0 : -1) +
+    '">' +
+    name +
+    ' <small>' +
+    count +
+    '</small></button>';
+  const here = side === 'tasks';
+  paint(
+    $('groupTabs'),
+    many
+      ? all.map((one) => tab(one.id, one.name, one.total, here && one.id === picked)).join('')
+      : tab('tasks', 'Tasks', g.total, here),
+  );
+  $('noTasks').hidden = all.length > 0;
   sync(
     $('taskGroups'),
     filled.map(({ id, name }) => [
       id,
-      '<section class="taskGroup panel" aria-label="' +
+      '<section class="taskGroup" aria-label="' +
         name +
         '"><div class="groupHead"></div><ul></ul><div class="pager"></div></section>',
     ]),
@@ -1629,7 +1655,7 @@ function renderGroups() {
     if (!head.dataset.busy)
       paint(
         head,
-        '<h2 class="cap">' +
+        '<h2>' +
           name +
           '</h2><span class="count">' +
           total +
@@ -1639,7 +1665,6 @@ function renderGroups() {
                 ? actButton('reject-plan', 'Reject all') + actButton('approve-plan', 'Approve all', 'primary')
                 : '') + (g.rest && !g.trying ? TRIED : '')
             : '') +
-          (limit && !unfolded.has(id) && total > limit ? fold(id, 'Show all ' + total) : '') +
           (id === 'cancelled' && !wanted ? fold('cancelled:open', limit ? 'Hide' : 'Show', !!limit) : '') +
           '</span>',
       );
@@ -1662,7 +1687,9 @@ function renderGroups() {
             '</span>' +
             turn('Previous', from - PAGE, from > 0) +
             turn('Next', from + PAGE, from + PAGE < total)
-        : '',
+        : limit && !unfolded.has(id) && total > limit
+          ? fold(id, 'Show all ' + total)
+          : '',
     );
   }
 }
@@ -1670,103 +1697,108 @@ function renderHead() {
   const g = board.goal,
     c = g.counts;
   if ($('goalHead').dataset.busy) return;
-  const [tone, label] = {
-    active: ['s2', 'Active'],
-    paused: ['s3', 'Paused'],
-    done: ['s3', 'Done'],
-    suggested: ['s1', 'Suggested'],
-  }[g.state];
+  const state = { paused: ['s3', 'Paused'], done: ['s3', 'Done'], suggested: ['s1', 'Suggested'] }[g.state];
   const suggested = g.state === 'suggested',
-    vision = g.kind === 'vision';
-  const runs = runsOf(g).length > 0;
+    vision = g.kind === 'vision',
+    may = canChange();
   const { changes: changed } = board,
-    open = changed?.files && !changed.merged && g.base && canChange(),
+    open = changed?.files && !changed.merged && g.base && may,
     ready = open && g.finished;
   const setup = [
-    joined([...new Set(g.runners.map(runnerName))]),
-    vision ? '' : reach(g, 'edits allowed'),
-    g.isolate ? 'each task in its own copy' : '',
-    g.review ? (g.kind === 'vision' ? 'every task of its goals reviewed' : 'every task reviewed') : '',
-    g.trust ? 'uses the project’s own Claude settings' : '',
-    { ask: '', start: 'starts work by itself', decide: 'decides by itself' }[g.mode],
-    g.mode === 'ask' ? '' : 'at most ' + plural(g.budget, 'task') + (g.watch?.minutes ? ' a day' : ''),
-    g.by ? 'suggested by ' + g.by : '',
-  ];
+    ['Agents', joined([...new Set(g.runners.map(runnerName))]) + ', at most ' + g.maxAgents + ' at once'],
+    ['Folder', folderName(g.cwd)],
+    !vision && ['Files', reach(g, 'edits allowed') + (g.isolate ? ', each task in its own copy' : '')],
+    g.review && ['Review', vision ? 'every task of its goals' : 'every task'],
+    g.trust && ['Settings', 'uses the project’s own Claude settings'],
+    g.mode !== 'ask' && [
+      'While away',
+      { start: 'starts work by itself', decide: 'decides by itself' }[g.mode] +
+        ', at most ' +
+        plural(g.budget, 'task') +
+        (g.watch?.minutes ? ' a day' : ''),
+    ],
+    g.labels?.length && ['Labels', g.labels.join(', ')],
+    g.by && ['Suggested by', g.by],
+  ].filter(Boolean);
+  const merge = open ? actButton('merge', 'Merge into ' + esc(g.base), ready ? 'primary' : '') : '',
+    add = vision ? '' : actButton('add-task', 'Add task'),
+    look = g.watch && !vision && g.state === 'active' ? actButton('look', g.watch.aims.length ? 'Test now' : 'Do it now') : '';
+  // One or two buttons that fit the moment. The others are in the menu.
+  const front = !may
+      ? ''
+      : suggested
+        ? actButton('active', 'Start', 'primary') + actButton('discard', 'Discard')
+        : ready
+          ? merge
+          : g.state === 'paused'
+            ? actButton('active', 'Resume', 'primary')
+            : g.state === 'done'
+              ? ''
+              : add,
+    rest = !may
+      ? ''
+      : (ready ? '' : merge) +
+        (front === add ? '' : add) +
+        look +
+        (g.state === 'active' ? actButton('paused', 'Pause') : '') +
+        (suggested ? '' : g.state === 'done' ? actButton('active', 'Reopen') : actButton('done', 'Mark done')) +
+        actButton('settings', 'Settings') +
+        actButton('duplicate', 'Duplicate') +
+        (suggested ? '' : actButton('share', 'Share'));
+  const judging = g.watch?.state === 'ask' && may;
   paint(
     $('goalHead'),
-    '<nav class="crumb" aria-label="Breadcrumb"><a href="#/command" data-key="crumb">Goals</a> <i aria-hidden="true">›</i>' +
+    '<div class="goalTop"><nav class="crumb" aria-label="Breadcrumb"><a href="#/command" data-key="crumb">Goals</a>' +
       (g.vision
-        ? ' <a href="#/goal/' +
+        ? ' <i aria-hidden="true">/</i> <a href="#/goal/' +
           esc(g.vision) +
           '" data-key="vision">' +
           esc(overview?.goals.find((v) => v.id === g.vision)?.title || 'Vision') +
-          '</a> <i aria-hidden="true">›</i>'
+          '</a>'
         : '') +
       '</nav><div class="goalTitle"><h1>' +
       esc(g.title) +
       '</h1><div class="goalActs">' +
-      labelsMarkup(g) +
-      (vision ? pill('s1', 'Vision') : '') +
-      pill(tone, label) +
+      front +
+      menu('More actions', rest) +
+      '</div></div>' +
+      (quiet(g) || suggested || !live(g) ? '' : bar(g)) +
+      '<div class="stats">' +
+      (quiet(g) || !live(g) ? '' : '<b>' + c.done + ' of ' + live(g) + ' done</b>') +
+      (vision ? '<b>' + esc(metText(g) || 'Vision') + '</b>' : '') +
+      (state ? pill(...state) : '') +
       (g.watch && !changed?.merged && g.state === 'active' ? watchPill(g) : '') +
       waitPill(g) +
       (changed?.merged ? pill('s2', 'Merged') : '') +
-      sharePill(g) +
-      (open ? actButton('merge', 'Merge into ' + esc(g.base), ready ? 'primary' : '') : '') +
-      (canChange()
-        ? (g.state === 'active'
-            ? actButton('paused', 'Pause')
-            : g.state === 'paused'
-              ? actButton('active', 'Resume')
-              : '') +
-          (suggested
-            ? actButton('active', 'Start', 'primary') + actButton('discard', 'Discard')
-            : g.state === 'done'
-              ? actButton('active', 'Reopen')
-              : actButton('done', 'Mark done')) +
-          actButton('settings', 'Settings') +
-          actButton('duplicate', 'Duplicate') +
-          (suggested ? '' : actButton('share', 'Share')) +
-          (vision ? '' : actButton('add-task', 'Add task', ready || suggested ? '' : 'primary'))
-        : '') +
-      '</div></div>' +
-      (quiet(g) ? '<div class="stats">' : bar(g) + '<div class="stats"><b>' + c.done + ' of ' + live(g) + ' done</b>') +
-      (vision ? '<span>' + esc(metText(g)) + '</span>' : '<span>' + c.running + ' running of ' + g.maxAgents + ' allowed</span>') +
+      (c.running ? '<span>' + c.running + ' running</span>' : '') +
       (changed?.files ? actButton('diff', changeText(changed), 'quiet') : '') +
-      (g.needs ? '<span class="s0">' + plural(g.needs, 'needs you', 'need you') + '</span>' : '') +
       assumedLink(g.id) +
-      (g.watch
-        ? (watchText(g) && '<span>' + esc(watchText(g)) + '</span>') +
-          (g.state === 'active' && canChange()
-            ? actButton('look', vision ? 'Look for goals now' : g.watch.aims.length ? 'Test now' : 'Do it now', 'quiet')
-            : '')
-        : '') +
-      (g.doneHour ? '<span>' + g.doneHour + ' finished in the last hour</span>' : '') +
-      '<span>' +
-      esc(setup.filter(Boolean).join(' · ')) +
-      '</span>' +
+      (g.watch && watchText(g) ? '<span>' + esc(watchText(g)) + '</span>' : '') +
+      (g.doneHour ? '<span>' + g.doneHour + ' in the last hour</span>' : '') +
+      sharePill(g) +
       // A suggestion shows all of it at once.
-      (runs && !suggested
-        ? '<button class="quiet" id="runsToggle" data-key="runs" aria-expanded="' +
-          runsOpen +
-          '"><span>' +
-          (g.check
-            ? 'Check: ' + esc(visible(g.check))
-            : plural(g.commands.length, 'allowed command')) +
-          '</span></button>'
-        : '') +
+      (suggested
+        ? ''
+        : '<button class="quiet" id="runsToggle" data-key="runs" aria-expanded="' + runsOpen + '">Setup</button>') +
       '</div>' +
+      (suggested || runsOpen
+        ? '<div class="setup"><dl>' +
+          setup.map(([name, text]) => '<dt>' + name + '</dt><dd>' + esc(text) + '</dd>').join('') +
+          '</dl>' +
+          (runsOf(g).length ? runsMarkup(g) : '') +
+          '</div>'
+        : '') +
+      '</div><div class="about">' +
       (aimsOf(g).length
         ? '<section aria-label="Done when"><h2>' +
           (vision ? 'Reached when' : 'Done when') +
           '</h2>' +
-          aimsMarkup(g, g.watch.state === 'ask' && canChange() ? judged(g) : undefined) +
-          (g.watch.state === 'ask' && canChange()
+          aimsMarkup(g, judging ? judged(g) : undefined) +
+          (judging
             ? '<div class="acts">' + actButton('confirm', 'Yes, all of it', 'primary') + actButton('short', 'Not yet') + '</div>'
             : '') +
           '</section>'
         : '') +
-      (suggested ? runsMarkup(g, [['Folder', [g.cwd]]]) : runs && runsOpen ? runsMarkup(g) : '') +
       (g.brief
         ? '<div><p id="briefText" class="' +
           (briefOpen ? '' : 'clamp') +
@@ -1775,18 +1807,26 @@ function renderHead() {
           '</p><button class="quiet" id="briefToggle" data-key="brief" aria-controls="briefText" aria-expanded="' +
           briefOpen +
           '">' +
-          (briefOpen ? 'Hide brief' : 'Show brief') +
+          (briefOpen ? 'Show less' : 'Show more') +
           '</button></div>'
-        : ''),
+        : '') +
+      '</div>',
   );
   fill($('goalHead'));
   fitBrief();
 }
 /** The goals of a vision, grouped by their first label. */
 function renderLeading() {
-  const { id, kind } = board.goal;
-  $('leading').hidden = kind !== 'vision';
-  if (kind !== 'vision') return;
+  const { id, kind, state, counts } = board.goal,
+    vision = kind === 'vision';
+  $('leading').hidden = $('workToggle').hidden = !vision;
+  $('goalBody').classList.toggle('vision', vision);
+  // What agents did to test a vision or to find goals matters only when something went wrong.
+  const shown = !vision || workOpen || side === 'assumptions' || !!openTask || counts.asking + counts.failed > 0;
+  $('work').hidden = !shown;
+  paint($('workToggle'), CHEVRON + 'Tests and searches');
+  $('workToggle').setAttribute('aria-expanded', shown);
+  if (!vision) return;
   const all = goalsOf(id),
     groups = new Map(),
     last = (g) => g.state === 'done';
@@ -1795,16 +1835,22 @@ function renderLeading() {
     groups.set(name, [...(groups.get(name) || []), g]);
   }
   const named = [...groups].sort(([a], [b]) => !a - !b || a.localeCompare(b));
-  $('leadingCount').textContent = leadText(all);
   $('addGoal').hidden = !canChange();
+  $('lookGoals').hidden = !canChange() || state !== 'active';
   sync(
     $('leadingRows'),
     named.flatMap(([name, goals]) => [
       ...(name || named.length > 1 ? [['label:' + name, '<h3>' + esc(name || 'Without a label') + '</h3>']] : []),
       ...goals.map((g) => [g.id, goalMarkup(g)]),
-    ]),
+    ]).concat(all.length ? [] : [['none', '<p class="soft">No goals yet.</p>']]),
   );
 }
+listen($('leading'), () => [$('leading'), goalTarget()]);
+$('workToggle').onclick = () => {
+  workOpen = $('workToggle').getAttribute('aria-expanded') !== 'true';
+  if (!workOpen) openTask = 0;
+  renderGoal();
+};
 $('addGoal').onclick = () => {
   const { id, cwd, runners, maxAgents, review, check } = board.goal;
   openGoalDialog(null, { title: '', brief: '', vision: id, cwd, runners, maxAgents, review, check });
@@ -1864,8 +1910,10 @@ function renderSide() {
     '</span><small>' +
     esc(ago(at, true)) +
     '</small></li>';
-  $('notesTab').textContent = 'Shared notes · ' + notes.length;
-  $('assumptionsTab').textContent = 'Assumptions · ' + assumed.length;
+  $('tasks').hidden = side !== 'tasks';
+  $('sidePanel').hidden = side === 'tasks';
+  $('notesTab').innerHTML = 'Notes <small>' + (notes.length || '') + '</small>';
+  $('assumptionsTab').innerHTML = 'Assumptions <small>' + (assumed.length || '') + '</small>';
   $('assumptionsTab').hidden = !assumed.length && board.goal.mode !== 'decide' && side !== 'assumptions';
   for (const name of sides) {
     const id = name + 'Tab',
@@ -1874,6 +1922,7 @@ function renderSide() {
     $(id).tabIndex = on ? 0 : -1;
     if (on) $('sidePanel').setAttribute('aria-labelledby', id);
   }
+  if (side === 'tasks') return $('sideList').replaceChildren();
   sync(
     $('sideList'),
     activity
@@ -1935,6 +1984,10 @@ function renderGoal() {
   if (openTask && !task && sought !== openTask) {
     sought = openTask;
     loadGoal();
+  }
+  if (task && reveal) {
+    side = 'tasks';
+    picked = groups.find(([, , states]) => states.includes(task.state))[0];
   }
   if (task && (full?.n !== task.n || full.updated !== task.updated)) loadTask(task.n, task.updated);
   renderHead();
@@ -1999,21 +2052,23 @@ $('taskFilter').oninput = () => {
     loadGoal();
   }, 150);
 };
-for (const name of sides) {
-  $(name + 'Tab').onclick = () => {
-    leavePart();
-    side = name;
-    renderSide();
-  };
-  $(name + 'Tab').onkeydown = (e) => {
-    const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
-    if (!step) return;
-    const shown = sides.filter((s) => !$(s + 'Tab').hidden),
-      other = $(shown.at((shown.indexOf(name) + step) % shown.length) + 'Tab');
-    other.click();
-    other.focus();
-  };
-}
+$('goalTabs').onclick = (e) => {
+  const tab = e.target.closest('[role=tab]');
+  if (!tab) return;
+  leavePart();
+  side = sides.find((name) => tab.id === name + 'Tab') || 'tasks';
+  if (groups.some(([id]) => id === tab.dataset.group)) picked = tab.dataset.group;
+  renderGroups();
+  renderSide();
+};
+$('goalTabs').onkeydown = (e) => {
+  const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+  if (!step) return;
+  const tabs = () => [...$('goalTabs').querySelectorAll('[role=tab]:not([hidden])')],
+    at = (tabs().indexOf(document.activeElement) + step) % tabs().length;
+  tabs().at(at).click();
+  tabs().at(at).focus();
+};
 
 /* What changed */
 
@@ -2231,7 +2286,45 @@ const lines = (id) =>
     .filter(Boolean);
 $('moreOptions').oninput = showMore;
 // The browser cannot point at a field that is folded.
-$('goalForm').addEventListener('invalid', () => ($('moreOptions').open = true), true);
+$('goalForm').addEventListener(
+  'invalid',
+  (e) => {
+    for (let box = e.target.closest('details'); box; box = box.parentElement.closest('details')) box.open = true;
+  },
+  true,
+);
+/** What the folded setup says, in the words of the one who chose it. */
+function showSetup() {
+  const vision = formKind === 'vision',
+    runners = readRunners(),
+    n = $('startEach').checked ? items().length : lines('goalTasks').length,
+    leads = $('goalVision').selectedOptions[0];
+  $('setupLine').textContent = [
+    edited ? '' : folderName($('goalFolder').value.trim() || settings.root || ''),
+    runners.length ? joined([...new Set(runners.map(runnerName))]) : 'No agent chosen',
+    vision ? '' : $('goalWrite').checked ? 'may edit files' : 'read-only',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  $('setupMore').textContent = [
+    edited || vision
+      ? ''
+      : $('startPlan').checked
+        ? 'An agent plans the tasks' + ($('goalMode').value === 'ask' ? ' and you approve them' : ' and they start at once')
+        : $('startNone').checked
+          ? 'Tested first'
+          : $('startEach').checked
+            ? 'The same task for ' + plural(n, 'item')
+            : plural(n, 'task') + ' of your own',
+    !vision && leads?.value && 'for “' + leads.text + '”',
+    vision && 'Accounts, review and limits',
+    edited && !vision && !leads?.value && 'Labels, review and limits',
+  ]
+    .filter(Boolean)
+    .join(', ');
+}
+$('goalForm').addEventListener('input', showSetup);
+$('goalForm').addEventListener('change', showSetup);
 /* While you are away: what each choice means. */
 const modeHelp = {
   ask: '',
@@ -2544,6 +2637,8 @@ function openGoalDialog(goal = null, from = null) {
   $('goalForm').classList.toggle('vision', vision);
   $('goalDialogTitle').textContent = goal ? (vision ? 'Vision settings' : 'Goal settings') : 'New ' + noun;
   $('saveGoal').textContent = goal ? 'Save' : 'Create ' + noun;
+  $('nameLabel').textContent = vision ? 'What is the vision?' : 'What do you want?';
+  $('briefLabel').textContent = vision ? 'Why it matters' : 'What agents should know';
   $('goalBrief').placeholder = vision
     ? 'Why does it matter? What is out of bounds? Every agent on its goals reads this.'
     : 'What to do, what not to touch, and which files matter.';
@@ -2599,6 +2694,9 @@ function openGoalDialog(goal = null, from = null) {
     loadLibrary().then(() => offerSaved('goalWho', readRunners(), from?.who || (who.size === 1 ? [...who][0] : '')));
   }
   $('goalError').textContent = '';
+  // Settings are what this is opened for.
+  $('setup').open = !!goal;
+  showSetup();
   $('goalDialog').showModal();
 }
 $('newGoal').onclick = $('firstGoal').onclick = () => openGoalDialog();
@@ -2640,7 +2738,10 @@ $('goalForm').onsubmit = (e) => {
   e.preventDefault();
   submit($('saveGoal'), $('goalError'), async () => {
     const runners = readRunners();
-    if (!runners.length) throw Error('Choose at least one agent.');
+    if (!runners.length) {
+      $('setup').open = true;
+      throw Error('Choose at least one agent.');
+    }
     const data = {
       title: $('goalName').value.trim(),
       brief: $('goalBrief').value,

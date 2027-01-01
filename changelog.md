@@ -4,6 +4,14 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 12:42 A calmer dashboard (`web/`), drawn first with Claude Design. Of what needs the
+  human one card is open, the others are a line each. A goal is a line with one status.
+  The tasks of a long goal are shown one group at a time, and activity and notes wait
+  behind tabs. Creating things is under **New**; machines, accounts, saved agents, rules
+  and the scorecard are in one menu or behind the count of running agents, which also
+  says what is wrong. The form for a goal asks three things and folds the rest into a
+  line that says what it is. Sessions have two columns; filters open when asked for.
+  The page for visitors has the same look.
 - 12:09 Only states that exist can be stored, and the database refuses the rest
   (`src/goals/schema.sql`, version 3). `decide`, `follow` and `approve` are one `mode`:
   `ask`, `start` or `decide`, also in the API and the JSON of goals. A goal with another
