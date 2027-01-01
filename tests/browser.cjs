@@ -1600,6 +1600,9 @@ const width = Number(process.argv[3]);
     assert.match(await refused.locator('.blocked').innerText(), /It was not allowed to run\s+cargo build …[^]*cargo test …[^]*Also for the other goals of “Everything else”/);
     await refused.locator('.blocked').scrollIntoViewIfNeeded();
     await shot('refused');
+    await page.evaluate(() => (navigator.clipboard.writeText = async (text) => (window.copied = text)));
+    await refused.locator('[data-do=resume]:text("Continue in Claude Code")').click();
+    await page.waitForFunction(() => /claude --resume [0-9a-f-]{36}$/.test(window.copied));
     await refused.locator('[data-everywhere]').uncheck();
     await refused.locator('[data-run="cargo fmt"]').uncheck();
     await refused.locator('[data-do=permit]').click();
@@ -1867,6 +1870,7 @@ const width = Number(process.argv[3]);
     await page.keyboard.press('Escape');
     // Its conversation goes on in any terminal.
     await page.evaluate(() => (navigator.clipboard.writeText = async (text) => (window.copied = text)));
+    await page.evaluate(() => (window.copied = ''));
     await row(3).locator('[data-do=resume]').click();
     await page.waitForFunction(() => window.copied);
     assert.match(await page.evaluate(() => window.copied), /^cd \S+\/workspace\/client; (env -u CLAUDE_CONFIG_DIR claude --|CLAUDE_CONFIG_DIR=\S+ claude --|codex )resume [0-9a-f-]{36}$/);

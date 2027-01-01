@@ -485,6 +485,10 @@ const visits = {
 };
 /** Whether the agent of a task can be shown in Rex. */
 const inTerminal = (t) => settings.rex && canChange() && t.runner?.agent && !t.runner.machine;
+const continueButton = (session) =>
+  session
+    ? actButton('resume', 'Continue in ' + esc(session.split(':')[1]), '', ' title="Copies the command for your terminal"')
+    : '';
 /** Two at once in one conversation would not know of each other, so this is for one that rests. */
 async function copyResume(id) {
   try {
@@ -669,6 +673,7 @@ const cards = {
     fold: memberList(i, 'Asked by ' + i.count + ' tasks'),
     more: i.waiting ? plural(i.waiting, 'task waits', 'tasks wait') + ' on this one' : '',
     change: optionButtons(i.options) + answerForm(i.title, i.text, i.scope),
+    last: i.count > 1 ? '' : continueButton(i.talk),
   }),
   plan: (i) => {
     const titles = i.text.split('; ');
@@ -770,7 +775,7 @@ const cards = {
           change:
             (i.unreviewed ? actButton('accept', 'Accept without review') : '') + actButton('retry', 'Retry'),
           visit: actButton('open-task', 'Open task'),
-          last: actButton('cancel', 'Cancel task'),
+          last: continueButton(i.talk) + actButton('cancel', 'Cancel task'),
         },
   'finished-many': (i) => ({
     pill: pill('s2', 'Finished'),
@@ -1006,7 +1011,7 @@ function tell() {
 listen($('inbox'), (b) => {
   const el = b.closest('.card'),
     i = inbox.get(el.dataset.key);
-  return [el, { ...i, n: i.task, rest: i.count, cwd: i.cwd || overview.goals.find((g) => g.id === i.goal)?.cwd }];
+  return [el, { ...i, session: i.session || i.talk, n: i.task, rest: i.count, cwd: i.cwd || overview.goals.find((g) => g.id === i.goal)?.cwd }];
 });
 
 /* Command: the machines and accounts */
@@ -1681,7 +1686,7 @@ function taskBody(t) {
   const visit =
     (board.goal.isolate && t.kind === 'work' && changed ? actButton('diff', 'Show changes') : '') +
     (full.session ? actButton('transcript', 'Open transcript') : '') +
-    (t.state === 'running' ? (inTerminal(t) ? actButton('terminal', 'Watch in terminal') : '') : full.session && !t.runner?.machine ? actButton('resume', 'Continue in ' + t.runner.agent, '', ' title="Copies the command for your terminal"') : '');
+    (t.state === 'running' ? (inTerminal(t) ? actButton('terminal', 'Watch in terminal') : '') : t.runner?.machine ? '' : continueButton(full.session));
   return (
     '<div class="taskBody">' +
     field('Brief', full.brief) +
@@ -1720,7 +1725,7 @@ function taskMarkup(t) {
     (open
       ? taskBody(t)
       : t.state === 'asking' && t.options.length && canChange()
-        ? '<div class="taskBody"><div class="acts">' + blocked(t, goalId) + optionButtons(t.options) + rememberBox(t.question, board.goal.scope) + '</div></div>'
+        ? '<div class="taskBody"><div class="acts">' + blocked(t, goalId) + optionButtons(t.options) + rememberBox(t.question, board.goal.scope) + (t.runner?.machine ? '' : continueButton(t.session)) + '</div></div>'
         : '') +
     '</li>'
   );

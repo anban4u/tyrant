@@ -4,6 +4,7 @@ Changes made by Claude, newest first. Times are local (IST).
 
 ## 2027-01-01
 
+- 15:00 "Continue in Claude Code" and "Continue in Codex" are also on the cards in "Needs you".
 - 14:54 A goal can move to another folder as long as no agent left any work, also if tasks
   failed in the old one.
 - 14:47 "Continue in Claude Code" or "Continue in Codex" on tasks and sessions copies the command

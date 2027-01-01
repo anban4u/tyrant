@@ -153,7 +153,8 @@ const ROWS: &str = "SELECT v.*,coalesce(hour,0) done_hour,
 /// The tasks that wait for the human, oldest first. `cards` groups them.
 const STUCK: &str = "SELECT t.goal,g.title,t.n,t.title,t.state='asking',
  iif(t.state='asking',t.question,t.feedback),t.options,t.attempts,t.updated,t.phase='unreviewed',
- t.made!='' OR t.kept,t.item,t.denied
+ t.made!='' OR t.kept,t.item,t.denied,
+ iif(t.session!='' AND coalesce(t.runner->>'machine','')='','Local:'||(t.runner->>'agent')||':'||t.session,'')
  FROM tasks t JOIN goals g ON g.id=t.goal WHERE t.state IN ('asking','failed') AND g.state!='done'
  ORDER BY t.updated,t.goal,t.n";
 /// Which open tasks come after one that asks. The joins are in this order for goals with many of both.
@@ -1682,7 +1683,7 @@ fn cards(c: &Connection, goals: &[Value]) -> Result<(Vec<Value>, usize)> {
                 let mut card = json!({"kind":if asks { "ask" } else { "failed" },"goal":goal,
                     "key":card_key(&goal, asks, &key.2),"goalTitle":r.get::<_, String>(1)?,"task":n,
                     "title":r.get::<_, String>(3)?,"text":text,"options":options,"at":at,
-                    "denied":decode::<Value>(r.get(12)?)});
+                    "denied":decode::<Value>(r.get(12)?),"talk":r.get::<_, String>(13)?});
                 if !asks {
                     card["attempts"] = json!(r.get::<_, i64>(7)?);
                     card["unreviewed"] = json!(r.get::<_, bool>(9)?)
